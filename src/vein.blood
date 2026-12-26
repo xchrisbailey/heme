@@ -1,9 +1,5 @@
 namespace vein
 
-extern service VeinMacSys {
-    fn ping() -> i32 = "vein_mac_ping"
-}
-
 pub fn main() -> u8 {
     provide { VeinMacSys } {
         let _ = VeinMacSys.ping()

@@ -1,0 +1,45 @@
+namespace vein
+
+test "mac_bridge reads Finder and Safari bundle metadata" {
+    provide { VeinMacSys, MacPlatformLive } {
+        let .Some(finder) = MacPlatform.bundle_meta("/System/Library/CoreServices/Finder.app") else {
+            assert false
+        }
+        assert finder.display_name == "Finder"
+        assert finder.bundle_id == "com.apple.finder"
+        assert finder.mtime_ns > 0i64
+        assert !finder.is_background_only
+
+        let .Some(safari) = MacPlatform.bundle_meta("/Applications/Safari.app") else {
+            assert false
+        }
+        assert safari.display_name == "Safari"
+        assert safari.bundle_id == "com.apple.Safari"
+        assert safari.resolved_path.ends_with("Safari.app")
+
+        assert MacPlatform.bundle_meta("/nonexistent/DoesNotExist.app").is_none()
+    }
+}
+
+test "mac_bridge appearance, running apps, and login item status" {
+    provide { VeinMacSys, MacPlatformLive } {
+        let _dark = MacPlatform.system_is_dark()
+        let _pid = MacPlatform.frontmost_pid()
+        let running = MacPlatform.running_bundle_ids()
+        assert running.len() > 0u64
+        assert MacPlatform.login_item_status() is .RequiresAppBundle
+    }
+}
+
+test "mac_bridge FSEvents watch start, drain, and stop cleanly" {
+    provide { VeinMacSys, MacPlatformLive } {
+        let dirs: Vec<str> = ["/Applications"]
+        let .Some(handle) = MacPlatform.watch_start(dirs.view_of()) else {
+            assert false
+        }
+        assert handle.raw != 0u64
+        assert handle.pipe_fd >= 0
+        MacPlatform.watch_drain(handle.pipe_fd)
+        MacPlatform.watch_stop(handle)
+    }
+}
