@@ -1,0 +1,124 @@
+namespace vein
+
+priv fn test_sample_index() -> AppIndex {
+    AppIndex {
+        apps: [
+            AppEntry.make("Activity Monitor", "", "/System/Applications/Utilities/Activity Monitor.app", "/System/Applications/Utilities/Activity Monitor.app", "com.apple.ActivityMonitor", "Utilities", 1i64)
+            AppEntry.make("Café Notes", "", "/Applications/Cafe.app", "/Applications/Cafe.app", "com.example.cafe", "Applications", 2i64)
+            AppEntry.make("Safari", "", "/Applications/Safari.app", "/Applications/Safari.app", "com.apple.Safari", "Applications", 3i64)
+            AppEntry.make("Save", "", "/Applications/Save.app", "/Applications/Save.app", "com.example.save", "Applications", 4i64)
+            AppEntry.make("SaveToCloud", "", "/Applications/SaveToCloud.app", "/Applications/SaveToCloud.app", "com.example.savetocloud", "Applications", 5i64)
+            AppEntry.make("SuperAppFinder", "", "/Applications/SuperAppFinder.app", "/Applications/SuperAppFinder.app", "com.example.super", "Applications", 6i64)
+            AppEntry.make("Visual Studio Code", "Code", "/Applications/Code.app", "/Applications/Code.app", "com.microsoft.VSCode", "Applications", 7i64)
+        ]
+    }
+}
+
+test "ranker empty query orders by frecency, running, then alphabetical" {
+    let idx = test_sample_index()
+    let frec = FrecencyStore.new()
+    let now: u64 = 10_000u64
+    frec.record_launch("com.apple.Safari", now - 60u64)
+    frec.record_launch("com.apple.Safari", now - 30u64)
+    frec.record_launch("com.microsoft.VSCode", now - 60u64)
+
+    let running: Set<str> = Set.new()
+    running.insert("com.apple.ActivityMonitor")
+
+    let ranker = Ranker.new()
+    let res = ranker.rank("", idx, frec, running, now, 8u64)
+    assert res.len() == 7u64
+    assert idx.apps[res[0].app_idx].name == "Safari"
+    assert idx.apps[res[1].app_idx].name == "Visual Studio Code"
+    assert idx.apps[res[2].app_idx].name == "Activity Monitor"
+    assert idx.apps[res[3].app_idx].name == "Café Notes"
+}
+
+test "ranker prefix beats scattered substring and exact beats frecency" {
+    let idx = test_sample_index()
+    let frec = FrecencyStore.new()
+    let now: u64 = 10_000u64
+    for _i in 0..30u64 {
+        frec.record_launch("com.apple.Safari", now - 30u64)
+    }
+    let running: Set<str> = Set.new()
+    let ranker = Ranker.new()
+
+    let saf = ranker.rank("saf", idx, frec, running, now, 8u64)
+    assert saf.len() >= 2u64
+    assert idx.apps[saf[0].app_idx].name == "Safari"
+    assert saf[0].match_positions.len() == 3u64
+    assert saf[0].match_positions[0] == 0u64
+    assert saf[0].match_positions[1] == 1u64
+    assert saf[0].match_positions[2] == 2u64
+
+    // Exact match "save" beats high-frecency "Safari" (which doesn't match "save" anyway)
+    // and beats prefix "SaveToCloud".
+    let save_res = ranker.rank("save", idx, frec, running, now, 8u64)
+    assert save_res.len() == 2u64
+    assert idx.apps[save_res[0].app_idx].name == "Save"
+
+    // Close tie "sa": high-frecency Safari beats Save & SaveToCloud.
+    let sa = ranker.rank("sa", idx, frec, running, now, 8u64)
+    assert sa.len() >= 3u64
+    assert idx.apps[sa[0].app_idx].name == "Safari"
+}
+
+test "ranker supports acronyms, alt_name, smart-case, and unicode" {
+    let idx = test_sample_index()
+    let frec = FrecencyStore.new()
+    let running: Set<str> = Set.new()
+    let ranker = Ranker.new()
+
+    let vsc = ranker.rank("vsc", idx, frec, running, 1000u64, 5u64)
+    assert vsc.len() >= 1u64
+    assert idx.apps[vsc[0].app_idx].name == "Visual Studio Code"
+
+    let am = ranker.rank("am", idx, frec, running, 1000u64, 5u64)
+    assert am.len() >= 1u64
+    assert idx.apps[am[0].app_idx].name == "Activity Monitor"
+
+    let code = ranker.rank("code", idx, frec, running, 1000u64, 5u64)
+    assert code.len() >= 1u64
+    assert idx.apps[code[0].app_idx].name == "Visual Studio Code"
+
+    // Smart-case: uppercase "VSC" still matches "Visual Studio Code" (exact case)
+    // whereas "S" does not match lowercase-only characters.
+    let upper = ranker.rank("VSC", idx, frec, running, 1000u64, 5u64)
+    assert upper.len() >= 1u64
+    assert idx.apps[upper[0].app_idx].name == "Visual Studio Code"
+    let bad_case = ranker.rank("SAFARI", idx, frec, running, 1000u64, 5u64)
+    assert bad_case.is_empty()
+
+    // Unicode name match
+    let cafe = ranker.rank("caf", idx, frec, running, 1000u64, 5u64)
+    assert cafe.len() >= 1u64
+    assert idx.apps[cafe[0].app_idx].name == "Café Notes"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn score_zero_alloc_check(
+    mut r: Ranker,
+    query: str,
+    idx: AppIndex,
+    frec: FrecencyStore,
+    running: Set<str>,
+    now_s: u64,
+) -> u64 {
+    r.score_candidates(query, idx, frec, running, now_s)
+    r.candidate_count()
+}
+
+test "ranker warm score_candidates performs zero heap allocations on 250 apps" {
+    let idx = build_synthetic_catalog_250()
+    let frec = FrecencyStore.new()
+    frec.record_launch("com.vein.bench.app0", 1000u64)
+    let running: Set<str> = Set.new()
+    running.insert("com.vein.bench.app1")
+
+    let ranker = Ranker.new()
+    // Warm buffers once
+    ranker.score_candidates("saf", idx, frec, running, 1050u64)
+    let count = score_zero_alloc_check(mut ranker, "saf", idx, frec, running, 1050u64)
+    assert count > 0u64
+}
