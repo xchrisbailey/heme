@@ -43,3 +43,10 @@ test "mac_bridge FSEvents watch start, drain, and stop cleanly" {
         MacPlatform.watch_stop(handle)
     }
 }
+
+test "mac_bridge menubar_create returns None headless and poll_action handles invalid fd" {
+    provide { VeinMacSys, MacPlatformLive } {
+        assert MacPlatform.menubar_create(true).is_none()
+        assert MacPlatform.menubar_poll_action(-1) is .None
+    }
+}

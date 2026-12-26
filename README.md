@@ -6,7 +6,7 @@ A dead-fast, native-feeling macOS application launcher written in [Blood](https:
 - **Sub-millisecond search:** Warm, zero-alloc-per-candidate fuzzy + frecency ranker (`~1 µs` median over 250 apps via `blood bench`) backed by `pkg/fuzzy`.
 - **Native app icons:** Uses Blood's Metal icon atlas (`IconKind.File` + startup `IconKind.Prewarm` + `evict_icon` on updates) for `.icns` and Asset Catalog icons without hitching.
 - **Live directory watching:** `FSEventStream` self-pipe watcher wakes the event loop on app installs, updates, and removals while keeping idle CPU near zero.
-- **Accessory process:** Runs with `LSUIElement = true` (no Dock icon), direct `NSWorkspace` / `NSRunningApplication` launching (no `/usr/bin/open` fork/exec), and `SMAppService` launch-at-login.
+- **Accessory process:** Runs with `LSUIElement = true` (no Dock icon), an optional macOS menu bar icon (`Open Vein`, `Settings…`, `Quit Vein`), direct `NSWorkspace` / `NSRunningApplication` launching (no `/usr/bin/open` fork/exec), and `SMAppService` launch-at-login.
 
 ## Requirements
 
@@ -69,6 +69,7 @@ Stored at `$XDG_CONFIG_HOME/vein/config.toml` (or `~/.config/vein/config.toml`).
 # Vein configuration
 hotkey = "opt+space"
 launch_at_login = false
+show_menu_bar_icon = true
 theme = "system" # "system", "dark", or "light"
 max_results = 8  # clamped to 4..=15
 extra_dirs = []
@@ -79,7 +80,7 @@ Frecency data is persisted at `~/Library/Application Support/vein/frecency.json`
 
 ## Manual macOS Desktop Checklist
 
-1. Launch `open dist/Vein.app` — confirm no Dock icon appears (`LSUIElement`) and idle CPU is ~0%.
+1. Launch `open dist/Vein.app` — confirm no Dock icon appears (`LSUIElement`), the menu bar icon appears (with **Open Vein**, **Settings…**, and **Quit Vein**), and idle CPU is ~0%.
 2. Press `⌥ Space` on a normal Space and over a **fullscreen app** — confirm centered Liquid Glass overlay on the pointer's display with cursor focused and app icons rendered cleanly.
 3. Type partial/acronym queries (`saf`, `term`, `find`, `vsc`) — confirm instant ranking, arrow-key navigation, and `↵` launching/focusing apps.
 4. Press `Esc` — confirm focus returns cleanly to the previously active app.

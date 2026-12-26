@@ -523,3 +523,174 @@ void vein_mac_watch_stop(uint64_t handle) {
     }
     free(ctx);
 }
+
+@interface VeinMenuBarController : NSObject
+@property (nonatomic, strong) NSStatusItem *statusItem;
+@property (nonatomic, assign) int pipeRd;
+@property (nonatomic, assign) int pipeWr;
+- (void)emitAction:(uint8_t)code;
+- (void)onOpen:(id)sender;
+- (void)onSettings:(id)sender;
+- (void)onQuit:(id)sender;
+@end
+
+@implementation VeinMenuBarController
+- (void)emitAction:(uint8_t)code {
+    if (self.pipeWr < 0) {
+        return;
+    }
+    ssize_t rc = write(self.pipeWr, &code, 1u);
+    (void)rc;
+}
+
+- (void)onOpen:(id)sender {
+    (void)sender;
+    [self emitAction:(uint8_t)VEIN_MENU_ACT_OPEN];
+}
+
+- (void)onSettings:(id)sender {
+    (void)sender;
+    [self emitAction:(uint8_t)VEIN_MENU_ACT_SETTINGS];
+}
+
+- (void)onQuit:(id)sender {
+    (void)sender;
+    [self emitAction:(uint8_t)VEIN_MENU_ACT_QUIT];
+}
+@end
+
+uint64_t vein_mac_menubar_create(int32_t visible, int32_t *out_pipe_fd) {
+    if (out_pipe_fd) {
+        *out_pipe_fd = -1;
+    }
+    if (!out_pipe_fd || NSApp == nil) {
+        return 0u;
+    }
+
+    int fds[2] = { -1, -1 };
+    if (pipe(fds) != 0) {
+        return 0u;
+    }
+    if (!set_nonblock_cloexec(fds[0]) || !set_nonblock_cloexec(fds[1])) {
+        close(fds[0]);
+        close(fds[1]);
+        return 0u;
+    }
+
+    @autoreleasepool {
+        VeinMenuBarController *ctrl = [[VeinMenuBarController alloc] init];
+        if (!ctrl) {
+            close(fds[0]);
+            close(fds[1]);
+            return 0u;
+        }
+        ctrl.pipeRd = fds[0];
+        ctrl.pipeWr = fds[1];
+
+        NSStatusItem *item = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
+        if (!item) {
+            close(fds[0]);
+            close(fds[1]);
+            return 0u;
+        }
+
+        NSStatusBarButton *btn = item.button;
+        if (btn) {
+            NSImage *img = [NSImage imageWithSystemSymbolName:@"bolt.fill"
+                                     accessibilityDescription:@"Vein"];
+            if (img) {
+                NSImageSymbolConfiguration *symCfg =
+                    [NSImageSymbolConfiguration configurationWithPointSize:14.0
+                                                                  weight:NSFontWeightMedium];
+                NSImage *configured = [img imageWithSymbolConfiguration:symCfg];
+                if (configured) {
+                    img = configured;
+                }
+                [img setTemplate:YES];
+                btn.image = img;
+                btn.imagePosition = NSImageOnly;
+            } else {
+                btn.title = @"V";
+            }
+            btn.toolTip = @"Vein";
+        }
+
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Vein"];
+        NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"Open Vein"
+                                                          action:@selector(onOpen:)
+                                                   keyEquivalent:@""];
+        openItem.target = ctrl;
+        [menu addItem:openItem];
+
+        NSMenuItem *settingsItem = [[NSMenuItem alloc] initWithTitle:@"Settings…"
+                                                              action:@selector(onSettings:)
+                                                       keyEquivalent:@""];
+        settingsItem.target = ctrl;
+        [menu addItem:settingsItem];
+
+        [menu addItem:[NSMenuItem separatorItem]];
+
+        NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quit Vein"
+                                                          action:@selector(onQuit:)
+                                                   keyEquivalent:@""];
+        quitItem.target = ctrl;
+        [menu addItem:quitItem];
+
+        item.menu = menu;
+        item.visible = (visible != 0);
+        ctrl.statusItem = item;
+        *out_pipe_fd = ctrl.pipeRd;
+        return (uint64_t)(uintptr_t)(__bridge_retained void *)ctrl;
+    }
+}
+
+void vein_mac_menubar_set_visible(uint64_t handle, int32_t visible) {
+    if (handle == 0u) {
+        return;
+    }
+    @autoreleasepool {
+        VeinMenuBarController *ctrl = (__bridge VeinMenuBarController *)(void *)(uintptr_t)handle;
+        if (ctrl && ctrl.statusItem) {
+            ctrl.statusItem.visible = (visible != 0);
+        }
+    }
+}
+
+int32_t vein_mac_menubar_poll_action(int32_t pipe_fd) {
+    if (pipe_fd < 0) {
+        return VEIN_MENU_ACT_NONE;
+    }
+    uint8_t byte = 0u;
+    for (;;) {
+        ssize_t n = read(pipe_fd, &byte, 1u);
+        if (n == 1) {
+            return (int32_t)byte;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        return VEIN_MENU_ACT_NONE;
+    }
+}
+
+void vein_mac_menubar_destroy(uint64_t handle) {
+    if (handle == 0u) {
+        return;
+    }
+    @autoreleasepool {
+        VeinMenuBarController *ctrl =
+            (__bridge_transfer VeinMenuBarController *)(void *)(uintptr_t)handle;
+        if (ctrl.statusItem) {
+            [[NSStatusBar systemStatusBar] removeStatusItem:ctrl.statusItem];
+            ctrl.statusItem = nil;
+        }
+        if (ctrl.pipeRd >= 0) {
+            close(ctrl.pipeRd);
+            ctrl.pipeRd = -1;
+        }
+        if (ctrl.pipeWr >= 0) {
+            close(ctrl.pipeWr);
+            ctrl.pipeWr = -1;
+        }
+    }
+}
