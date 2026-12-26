@@ -32,7 +32,7 @@ pub fn FrecencyStore.new() -> FrecencyStore {
     FrecencyStore { entries: Map.new() }
 }
 
-pub fn FrecencyStore.len(store: FrecencyStore) -> u64 {
+priv fn FrecencyStore.len(store: FrecencyStore) -> u64 {
     store.entries.len()
 }
 
@@ -151,4 +151,13 @@ pub fn FrecencyStore.save_to(store: FrecencyStore, path: str) needs { std.sys.Fs
 
 pub fn FrecencyStore.save(store: FrecencyStore) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     store.save_to(frecency_path())?
+}
+
+test "frecency store len tracks unique apps" {
+    let store = FrecencyStore.new()
+    assert store.len() == 0u64
+    store.record_launch("com.apple.Safari", 100u64)
+    store.record_launch("com.apple.Safari", 110u64)
+    store.record_launch("com.apple.finder", 120u64)
+    assert store.len() == 2u64
 }

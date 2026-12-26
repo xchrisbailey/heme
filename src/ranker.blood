@@ -165,7 +165,7 @@ pub fn Ranker.score_candidates(
     }
 }
 
-pub fn Ranker.candidate_count(r: Ranker) -> u64 {
+priv fn Ranker.candidate_count(r: Ranker) -> u64 {
     r.candidates.len()
 }
 
@@ -221,8 +221,8 @@ pub fn Ranker.rank(
     move out
 }
 
-/// Builds a synthetic 250-app catalog for unit tests and `blood bench`.
-pub fn build_synthetic_catalog_250() -> AppIndex {
+/// Builds a synthetic 250-app catalog for unit tests and zero-alloc checks.
+priv fn build_synthetic_catalog_250() -> AppIndex {
     let apps: Vec<AppEntry> = Vec.with_capacity(250u64)
     let seed_names = [
         "Safari"
@@ -256,4 +256,30 @@ pub fn build_synthetic_catalog_250() -> AppIndex {
         ))
     }
     AppIndex { apps: move apps }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn score_zero_alloc_check(
+    mut r: Ranker,
+    query: str,
+    idx: AppIndex,
+    frec: FrecencyStore,
+    running: Set<str>,
+    now_s: u64,
+) -> u64 {
+    r.score_candidates(query, idx, frec, running, now_s)
+    r.candidate_count()
+}
+
+test "ranker warm score_candidates performs zero heap allocations on 250 apps" {
+    let idx = build_synthetic_catalog_250()
+    let frec = FrecencyStore.new()
+    frec.record_launch("com.vein.bench.app0", 1000u64)
+    let running: Set<str> = Set.new()
+    running.insert("com.vein.bench.app1")
+
+    let ranker = Ranker.new()
+    ranker.score_candidates("saf", idx, frec, running, 1050u64)
+    let count = score_zero_alloc_check(mut ranker, "saf", idx, frec, running, 1050u64)
+    assert count > 0u64
 }
