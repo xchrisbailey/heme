@@ -1,0 +1,498 @@
+namespace vein
+
+pub struct LauncherApp {
+    pub state: LauncherState
+    pub index: AppIndex
+    pub ranker: Ranker
+    pub frecency: FrecencyStore
+    pub now_s: u64
+    pub pending_actions: Vec<LauncherAction>
+}
+
+pub fn search_field_id() -> ui.Id {
+    ui.key("root").child("search_bar").child("query")
+}
+
+priv fn shortcut_label_for(ix: u64) -> str {
+    match ix {
+        0u64 => "⌘1"
+        1u64 => "⌘2"
+        2u64 => "⌘3"
+        3u64 => "⌘4"
+        4u64 => "⌘5"
+        5u64 => "⌘6"
+        6u64 => "⌘7"
+        7u64 => "⌘8"
+        8u64 => "⌘9"
+        _ => ""
+    }
+}
+
+priv fn attach_search_shortcuts(mut v: ui.View<LauncherMsg>, on_field: bool) {
+    let no_mods = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    let ctrl = ui.Mods { ctrl: true }
+    let shift = ui.Mods { shift: true }
+
+    if on_field {
+        v.on_key(.Down, no_mods, .MoveNext)
+        v.on_key(.Up, no_mods, .MovePrev)
+        v.on_key(.Tab, no_mods, .MoveNext)
+        v.on_key(.Tab, shift, .MovePrev)
+        v.on_key(.Char { ch: 110u32 }, ctrl, .MoveNext)
+        v.on_key(.Char { ch: 112u32 }, ctrl, .MovePrev)
+        v.on_key(.Enter, no_mods, .ActivateSelected)
+        v.on_key(.Enter, cmd, .RevealSelected)
+        v.on_key(.Escape, no_mods, .EscapePressed)
+        v.on_key(.Char { ch: 44u32 }, cmd, .ToggleSettings)
+        v.on_key(.Char { ch: 113u32 }, cmd, .QuitRequested)
+        v.on_key(.Char { ch: 49u32 }, cmd, .ActivateIndex(0u64))
+        v.on_key(.Char { ch: 50u32 }, cmd, .ActivateIndex(1u64))
+        v.on_key(.Char { ch: 51u32 }, cmd, .ActivateIndex(2u64))
+        v.on_key(.Char { ch: 52u32 }, cmd, .ActivateIndex(3u64))
+        v.on_key(.Char { ch: 53u32 }, cmd, .ActivateIndex(4u64))
+        v.on_key(.Char { ch: 54u32 }, cmd, .ActivateIndex(5u64))
+        v.on_key(.Char { ch: 55u32 }, cmd, .ActivateIndex(6u64))
+        v.on_key(.Char { ch: 56u32 }, cmd, .ActivateIndex(7u64))
+        v.on_key(.Char { ch: 57u32 }, cmd, .ActivateIndex(8u64))
+    } else {
+        v.key(.Down, no_mods, .MoveNext)
+        v.key(.Up, no_mods, .MovePrev)
+        v.key(.Tab, no_mods, .MoveNext)
+        v.key(.Tab, shift, .MovePrev)
+        v.key(.Char { ch: 110u32 }, ctrl, .MoveNext)
+        v.key(.Char { ch: 112u32 }, ctrl, .MovePrev)
+        v.key(.Enter, no_mods, .ActivateSelected)
+        v.key(.Enter, cmd, .RevealSelected)
+        v.key(.Escape, no_mods, .EscapePressed)
+        v.key(.Char { ch: 44u32 }, cmd, .ToggleSettings)
+        v.key(.Char { ch: 113u32 }, cmd, .QuitRequested)
+        v.key(.Char { ch: 49u32 }, cmd, .ActivateIndex(0u64))
+        v.key(.Char { ch: 50u32 }, cmd, .ActivateIndex(1u64))
+        v.key(.Char { ch: 51u32 }, cmd, .ActivateIndex(2u64))
+        v.key(.Char { ch: 52u32 }, cmd, .ActivateIndex(3u64))
+        v.key(.Char { ch: 53u32 }, cmd, .ActivateIndex(4u64))
+        v.key(.Char { ch: 54u32 }, cmd, .ActivateIndex(5u64))
+        v.key(.Char { ch: 55u32 }, cmd, .ActivateIndex(6u64))
+        v.key(.Char { ch: 56u32 }, cmd, .ActivateIndex(7u64))
+        v.key(.Char { ch: 57u32 }, cmd, .ActivateIndex(8u64))
+    }
+}
+
+priv fn draw_search_mode(app: LauncherApp, pal: VeinPalette, mut v: ui.View<LauncherMsg>) {
+    attach_search_shortcuts(mut v, false)
+
+    let field_font = ui.Font.sized(20.0, ui.FACE_REGULAR)
+    let field_style = v.style(ui.Style {
+        bg: .Some(pal.field_bg)
+        color: .Some(pal.text_primary)
+        font: field_font
+        border_w: 0.0
+        pad: ui.Insets.zero()
+    })
+    let divider_style = v.style(ui.Style { bg: .Some(pal.divider) })
+    let pill_style = v.style(ui.Style {
+        bg: .Some(pal.pill_bg)
+        color: .Some(pal.pill_text)
+        font: ui.Font.sized(11.0, ui.FACE_MONO)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    let row_normal = v.style(ui.Style {
+        radius: 10.0
+        hover_bg: .Some(pal.row_hover_bg)
+    })
+    let row_selected = v.style(ui.Style {
+        bg: .Some(pal.row_selected_bg)
+        radius: 10.0
+        hover_bg: .Some(pal.row_selected_bg)
+    })
+    let name_style = v.style(ui.Style {
+        color: .Some(pal.text_primary)
+        font: ui.Font.sized(15.0, ui.FACE_MEDIUM)
+        text_trim: .Cap
+    })
+    let name_selected_style = v.style(ui.Style {
+        color: .Some(pal.text_primary)
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+        text_trim: .Cap
+    })
+    let dir_style = v.style(ui.Style {
+        color: .Some(pal.text_muted)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        text_trim: .Cap
+    })
+    let dot_style = v.style(ui.Style {
+        bg: .Some(pal.running_dot)
+        radius: 2.5
+    })
+    let empty_style = v.style(ui.Style {
+        color: .Some(pal.text_muted)
+        font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+    })
+    let footer_hint_style = v.style(ui.Style {
+        color: .Some(pal.text_muted)
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
+    let footer_btn_style = v.style(ui.Style {
+        color: .Some(pal.text_secondary)
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        radius: 5.0
+        pad: ui.Insets.xy(6.0, 3.0)
+        hover_bg: .Some(pal.row_hover_bg)
+    })
+
+    // Search bar
+    v.row("search_bar", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: SEARCH_BAR_H_PT }
+        align: .Center
+        gap: 12.0
+        pad: ui.Insets.xy(16.0, 0.0)
+    }) { mut v =>
+        v.icon(
+            "mag",
+            "magnifyingglass",
+            ui.Size { w: 18.0, h: 18.0 },
+            ui.IconSpec { kind: .Symbol, pt_size: 17.0, tint: .Color { color: pal.text_muted } },
+        )
+        v.field(
+            "query",
+            "Search applications…",
+            app.state.query,
+            ui.FieldSpec {
+                w: .Fill
+                h: .Fixed { pt: 34.0 }
+                font: .Some(field_font)
+                style: field_style
+            },
+            { move next => LauncherMsg.QueryChanged(move next) },
+        )
+        attach_search_shortcuts(mut v, true)
+        if app.state.query.is_empty() {
+            v.text("hk_pill", app.state.hotkey_display, pill_style)
+        }
+    }
+
+    // Hairline divider
+    v.rect("div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: divider_style })
+
+    // Results list
+    v.col("results", ui.Box {
+        w: .Fill
+        h: .Hug
+        pad: ui.Insets.xy(8.0, 8.0)
+    }) { mut v =>
+        if app.state.results.is_empty() {
+            v.row("empty_row", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: ROW_H_PT }
+                align: .Center
+                justify: .Center
+            }) { mut v =>
+                v.text("empty_txt", "No matching applications", empty_style)
+            }
+        } else {
+            let icon_spec = ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } }
+            let icon_size = ui.Size { w: 32.0, h: 32.0 }
+            let theme = app.state.effective_theme
+            for i in 0..app.state.results.len() {
+                let res = app.state.results[i]
+                let entry = app.index.apps[res.app_idx]
+                let is_sel = i == app.state.selected
+                let is_run = !entry.bundle_id.is_empty() && app.state.running_bundle_ids.contains(entry.bundle_id)
+                v.row_ix(i, ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: ROW_H_PT }
+                    align: .Center
+                    gap: 12.0
+                    pad: ui.Insets.xy(10.0, 0.0)
+                    style: if is_sel { row_selected } else { row_normal }
+                }) { mut v =>
+                    v.icon("ic", entry.path, icon_size, icon_spec)
+                    v.text_box(
+                        "nm",
+                        entry.name,
+                        .Fill,
+                        .Hug,
+                        if is_sel { name_selected_style } else { name_style },
+                    )
+                    if is_run {
+                        v.rect("dot", ui.Box {
+                            w: .Fixed { pt: 5.0 }
+                            h: .Fixed { pt: 5.0 }
+                            style: dot_style
+                        })
+                    }
+                    v.text("dir", entry.dir_label, dir_style)
+                    if i < 9u64 {
+                        ui.kit.kbd(mut v, "k", shortcut_label_for(i), theme)
+                    }
+                }
+                v.on_click(.ActivateIndex(i))
+            }
+        }
+    }
+
+    // Footer divider & bar
+    v.rect("div_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: divider_style })
+    v.row("footer", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: FOOTER_H_PT }
+        align: .Center
+        justify: .SpaceBetween
+        pad: ui.Insets.xy(16.0, 0.0)
+    }) { mut v =>
+        v.text("hints", "↵ Open   ⌘↵ Reveal", footer_hint_style)
+        v.text("settings_btn", "⌘, Settings", footer_btn_style)
+        v.on_click(.ToggleSettings)
+    }
+}
+
+priv fn login_status_caption(st: LoginItemStatus) -> str {
+    match st {
+        .Enabled => "Vein starts automatically at login"
+        .Disabled => "Start Vein automatically when you sign in"
+        .RequiresApproval => "Approve Vein in System Settings -> Login Items"
+        .RequiresAppBundle => "Available when running from Vein.app bundle"
+        .Error => "Unable to query login item status"
+    }
+}
+
+priv fn draw_settings_mode(
+    app: LauncherApp,
+    pal: VeinPalette,
+    recording: bool,
+    status_note: Option<str>,
+    mut v: ui.View<LauncherMsg>,
+) {
+    let theme = app.state.effective_theme
+    let no_mods = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Escape, no_mods, .EscapePressed)
+    v.key(.Char { ch: 44u32 }, cmd, .ToggleSettings)
+    v.key(.Char { ch: 113u32 }, cmd, .QuitRequested)
+
+    let divider_style = v.style(ui.Style { bg: .Some(pal.divider) })
+    let title_style = v.style(ui.Style {
+        color: .Some(pal.text_primary)
+        font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+    })
+    let label_style = v.style(ui.Style {
+        color: .Some(pal.text_primary)
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+    })
+    let sub_style = v.style(ui.Style {
+        color: .Some(pal.text_muted)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let note_style = v.style(ui.Style {
+        color: .Some(pal.text_match)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let pill_style = v.style(ui.Style {
+        bg: .Some(pal.pill_bg)
+        color: .Some(pal.text_primary)
+        font: ui.Font.sized(12.5, ui.FACE_MONO)
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+
+    // Header
+    v.row("settings_hdr", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: 52.0 }
+        align: .Center
+        justify: .SpaceBetween
+        pad: ui.Insets.xy(18.0, 0.0)
+    }) { mut v =>
+        v.text("st_title", "Settings", title_style)
+        ui.kit.button(
+            mut v,
+            "back_btn",
+            "Esc Back",
+            ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+            theme,
+            .EscapePressed,
+        )
+    }
+    v.rect("st_div1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: divider_style })
+
+    // Body
+    v.col("settings_body", ui.Box {
+        w: .Fill
+        h: .Fill
+        gap: 18.0
+        pad: ui.Insets.xy(18.0, 18.0)
+    }) { mut v =>
+        // Global Hotkey row
+        v.row("hk_row", ui.Box {
+            w: .Fill
+            h: .Hug
+            align: .Center
+            justify: .SpaceBetween
+        }) { mut v =>
+            v.col("hk_lbls", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("hk_t", "Global Hotkey", label_style)
+                v.text(
+                    "hk_s",
+                    if recording { "Press a modifier + key…" } else { "Summon or dismiss Vein from any Space" },
+                    sub_style,
+                )
+            }
+            v.row("hk_ctrls", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.text(
+                    "hk_cur",
+                    if recording { "…" } else { app.state.hotkey_display },
+                    pill_style,
+                )
+                if recording {
+                    ui.kit.button(
+                        mut v,
+                        "hk_cancel",
+                        "Cancel",
+                        ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                        theme,
+                        .CancelRecordHotkey,
+                    )
+                } else {
+                    ui.kit.button(
+                        mut v,
+                        "hk_rec",
+                        "Record Shortcut",
+                        ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
+                        theme,
+                        .StartRecordHotkey,
+                    )
+                }
+            }
+        }
+
+        // Launch at Login row
+        v.row("login_row", ui.Box {
+            w: .Fill
+            h: .Hug
+            align: .Center
+            justify: .SpaceBetween
+        }) { mut v =>
+            v.col("login_lbls", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("login_t", "Launch at Login", label_style)
+                v.text("login_s", login_status_caption(app.state.login_status), sub_style)
+            }
+            ui.kit.switch(
+                mut v,
+                "login_sw",
+                "Launch at Login",
+                app.state.config.launch_at_login,
+                .ToggleLoginItem,
+                theme,
+            )
+        }
+
+        // Appearance row
+        let theme_labels: Vec<str> = ["System", "Dark", "Light"]
+        v.row("theme_row", ui.Box {
+            w: .Fill
+            h: .Hug
+            align: .Center
+            justify: .SpaceBetween
+        }) { mut v =>
+            v.col("theme_lbls", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("theme_t", "Appearance", label_style)
+                v.text("theme_s", "Follow macOS or pin Dark / Light glass", sub_style)
+            }
+            ui.kit.segments(
+                mut v,
+                "theme_seg",
+                theme_labels.view_of(),
+                theme_to_segment_index(app.state.config.theme),
+                210.0,
+                theme,
+                |ix| LauncherMsg.SelectTheme(ix),
+            )
+        }
+
+        if status_note is .Some(note) {
+            v.text("st_note", note, note_style)
+        }
+    }
+
+    // Footer
+    v.rect("st_div2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: divider_style })
+    v.row("settings_ftr", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: 46.0 }
+        align: .Center
+        justify: .SpaceBetween
+        pad: ui.Insets.xy(18.0, 0.0)
+    }) { mut v =>
+        v.text("cfg_hint", "Config: ~/.config/vein/config.toml", sub_style)
+        ui.kit.button(
+            mut v,
+            "quit_btn",
+            "Quit Vein",
+            ui.kit.ButtonStyle { kind: .Danger, size: .Sm },
+            theme,
+            .QuitRequested,
+        )
+    }
+}
+
+pub fn draw_launcher(app: LauncherApp, mut v: ui.View<LauncherMsg>) {
+    let pal = palette_for(app.state.effective_theme)
+    let root_style = v.style(ui.Style {
+        bg: .Some(pal.panel_bg)
+        border_w: 1.0
+        border: .Some(pal.panel_border)
+        radius: PANEL_RADIUS_PT
+        corners: .Squircle
+        clip_children: true
+        glass: .Surface
+        glass_rim: .Some(ui.GlassRim {})
+    })
+
+    v.col("root", ui.Box {
+        w: .Fill
+        h: .Fill
+        style: root_style
+    }) { mut v =>
+        if app.state.prewarm_active {
+            let pw_spec = ui.IconSpec { kind: .Prewarm }
+            let zero_sz = ui.Size { w: 32.0, h: 32.0 }
+            v.col("pw", ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 } }) { mut v =>
+                for i in 0..app.state.prewarm_paths.len() {
+                    v.col_ix(i, ui.Box { w: .Fixed { pt: 0.0 }, h: .Fixed { pt: 0.0 } }) { mut v =>
+                        v.icon("p", app.state.prewarm_paths[i], zero_sz, pw_spec)
+                    }
+                }
+            }
+        }
+        match app.state.mode {
+            .Search => draw_search_mode(app, pal, mut v)
+            .Settings { recording_hotkey, status_note } => {
+                draw_settings_mode(app, pal, recording_hotkey, status_note, mut v)
+            }
+        }
+    }
+}
+
+pub fn on_launcher_msg(
+    mut app: LauncherApp,
+    move msg: LauncherMsg,
+    move cmds: ui.Cmds<LauncherMsg>,
+) -> ui.Cmds<LauncherMsg> {
+    let actions = app.state.reduce(
+        move msg,
+        app.index,
+        mut app.ranker,
+        mut app.frecency,
+        app.now_s,
+    )
+    for act in move actions {
+        if act is .FocusSearch {
+            cmds.focus(search_field_id())
+        }
+        app.pending_actions.push(move act)
+    }
+    move cmds
+}
