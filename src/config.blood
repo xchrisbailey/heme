@@ -1,0 +1,190 @@
+namespace vein
+
+pub const MIN_MAX_RESULTS: u64 = 4u64
+pub const MAX_MAX_RESULTS: u64 = 15u64
+pub const DEFAULT_MAX_RESULTS: u64 = 8u64
+
+@derive(Copy, Eq)
+pub enum ThemeMode {
+    System
+    Dark
+    Light
+}
+
+pub fn ThemeMode.parse(text: str) -> Option<ThemeMode> {
+    let s = ascii_lower_str(text.trim())
+    match s {
+        "system" => .Some(.System)
+        "dark" => .Some(.Dark)
+        "light" => .Some(.Light)
+        _ => .None
+    }
+}
+
+pub fn ThemeMode.to_str(m: ThemeMode) -> str {
+    match m {
+        .System => "system"
+        .Dark => "dark"
+        .Light => "light"
+    }
+}
+
+pub struct Config {
+    pub hotkey: HotkeyChord
+    pub launch_at_login: bool
+    pub theme: ThemeMode
+    pub max_results: u64
+    pub extra_dirs: Vec<str>
+    pub excluded_apps: Vec<str>
+}
+
+pub fn Config.default() -> Config {
+    Config {
+        hotkey: HotkeyChord.default()
+        launch_at_login: false
+        theme: .System
+        max_results: DEFAULT_MAX_RESULTS
+        extra_dirs: []
+        excluded_apps: []
+    }
+}
+
+pub fn clamp_max_results(v: i64) -> u64 {
+    if v < MIN_MAX_RESULTS.to_i64() {
+        MIN_MAX_RESULTS
+    } else if v > MAX_MAX_RESULTS.to_i64() {
+        MAX_MAX_RESULTS
+    } else {
+        v.to_u64()
+    }
+}
+
+/// Resolves `$XDG_CONFIG_HOME/vein/config.toml` or `$HOME/.config/vein/config.toml`.
+pub fn config_path() -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME")
+    if xdg is .Some(dir) && !dir.is_empty() {
+        return "${dir}/vein/config.toml"
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    "${home}/.config/vein/config.toml"
+}
+
+priv fn extract_str_array(doc: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(items) = doc.get_array(key) else { return move out }
+    for item in items {
+        if item is .Str { v } {
+            out.push(v.clone())
+        }
+    }
+    move out
+}
+
+/// Parses a TOML configuration string, falling back field-by-field (or wholly on syntax errors)
+/// to `Config.default()`.
+pub fn Config.parse_toml(text: str) -> Config {
+    let cfg = Config.default()
+    let doc = toml.parse(text) catch { toml.Error { .. } => return move cfg }
+    if doc.get_str("hotkey") is .Some(hk_str) {
+        if HotkeyChord.parse(hk_str) is .Some(chord) {
+            cfg.hotkey = chord
+        }
+    }
+    if doc.get_bool("launch_at_login") is .Some(v) {
+        cfg.launch_at_login = v
+    }
+    if doc.get_str("theme") is .Some(theme_str) {
+        if ThemeMode.parse(theme_str) is .Some(mode) {
+            cfg.theme = mode
+        }
+    }
+    if doc.get_int("max_results") is .Some(mr) {
+        cfg.max_results = clamp_max_results(mr)
+    }
+    cfg.extra_dirs = extract_str_array(doc, "extra_dirs")
+    cfg.excluded_apps = extract_str_array(doc, "excluded_apps")
+    move cfg
+}
+
+priv fn format_str_array_toml(items: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(91u8)
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_str(", ") }
+        toml.write_toml_basic_str(mut out, items[i])
+    }
+    out.push_byte(93u8)
+    out.to_str() catch { std.Malformed { .. } => "[]" }
+}
+
+priv fn render_default_toml(cfg: Config) -> str {
+    let hk = cfg.hotkey.to_canonical()
+    let login = if cfg.launch_at_login { "true" } else { "false" }
+    let theme = cfg.theme.to_str()
+    let mr = cfg.max_results
+    let extra = format_str_array_toml(cfg.extra_dirs.view_of())
+    let excl = format_str_array_toml(cfg.excluded_apps.view_of())
+    "# Vein configuration\nhotkey = \"${hk}\"\nlaunch_at_login = ${login}\ntheme = \"${theme}\"\nmax_results = ${mr}\nextra_dirs = ${extra}\nexcluded_apps = ${excl}\n"
+}
+
+pub fn Config.load_from(path: str) -> Config needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return Config.default()
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return Config.default()
+        std.Malformed { .. } => return Config.default()
+    }
+    Config.parse_toml(text)
+}
+
+pub fn Config.load() -> Config needs { std.sys.Env, std.sys.Fs } {
+    Config.load_from(config_path())
+}
+
+/// Saves `cfg` atomically to `path`. When `path` already holds valid TOML, uses comment-preserving
+/// `toml.edit` so user comments and formatting stay intact.
+pub fn Config.save_to(cfg: Config, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let parent_opt: Option<str> = try { .Some(std.path.parent_in(flavor, path)?) } catch { std.NotFound { .. } => .None }
+    if parent_opt is .Some(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let login_raw = if cfg.launch_at_login { "true" } else { "false" }
+    let max_raw = std.text.show(cfg.max_results)
+    let extra_raw = format_str_array_toml(cfg.extra_dirs.view_of())
+    let excl_raw = format_str_array_toml(cfg.excluded_apps.view_of())
+    let ops: Vec<toml.EditOp> = [
+        .Set { path: "hotkey", raw_value: cfg.hotkey.to_canonical(), as_string: true }
+        .Set { path: "launch_at_login", raw_value: login_raw, as_string: false }
+        .Set { path: "theme", raw_value: cfg.theme.to_str(), as_string: true }
+        .Set { path: "max_results", raw_value: max_raw, as_string: false }
+        .Set { path: "extra_dirs", raw_value: extra_raw, as_string: false }
+        .Set { path: "excluded_apps", raw_value: excl_raw, as_string: false }
+    ]
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    let rendered = if exists {
+        let existing_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        if existing_opt is .Some(existing) && !existing.is_empty() {
+            toml.edit(existing, ops.view_of()) catch {
+                toml.EditError.Parse { .. } => render_default_toml(cfg)
+                toml.EditError.NotFound { .. } => render_default_toml(cfg)
+                toml.EditError.Conflict { .. } => render_default_toml(cfg)
+            }
+        } else {
+            render_default_toml(cfg)
+        }
+    } else {
+        render_default_toml(cfg)
+    }
+    let bytes = std.bytes.of_str(rendered)
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}
+
+pub fn Config.save(cfg: Config) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    cfg.save_to(config_path())?
+}
