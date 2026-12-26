@@ -18,6 +18,44 @@ priv fn position_panel_on_active_display(mut sh: ui.Window, panel_w: f32, panel_
     let _ = sh.set_panel_origin(x, y)
 }
 
+priv fn sync_scene_resize(
+    mut app: LauncherApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<LauncherMsg>,
+    height_pt: f32,
+) needs { ui.WindowHost } {
+    let h_f32 = std.num.max(height_pt, SEARCH_BAR_H_PT)
+    sh.set_logical_size(PANEL_WIDTH_PT.to_u32(), h_f32.to_u32())
+    w.input_with(
+        mut app,
+        ui.Input.Resize { width: PANEL_WIDTH_PT, height: h_f32 },
+        draw_launcher,
+        on_launcher_msg,
+    )
+    w.invalidate()
+    let kind = w.step_host_with(app, mut sh, draw_launcher)
+    if !(kind is .Idle) || sh.has_pending_submit() {
+        let _ = sh.present(mut w, kind, w.wants_frame())
+    }
+}
+
+priv fn focus_search_field(
+    mut app: LauncherApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<LauncherMsg>,
+) needs { ui.WindowHost } {
+    if w.control(search_field_id()).is_none() {
+        let _ = w.step_host_with(app, mut sh, draw_launcher)
+    }
+    w.input_with(
+        mut app,
+        ui.Input.Focus { id: search_field_id() },
+        draw_launcher,
+        on_launcher_msg,
+    )
+    w.invalidate()
+}
+
 priv fn execute_actions(
     move actions: Vec<LauncherAction>,
     mut app: LauncherApp,
@@ -29,9 +67,12 @@ priv fn execute_actions(
         match move act {
             .ShowPanel => {
                 let h = compute_panel_height(app.state)
+                sync_scene_resize(mut app, mut sh, mut w, h)
                 position_panel_on_active_display(mut sh, PANEL_WIDTH_PT, h)
+                focus_search_field(mut app, mut sh, mut w)
+                let kind = w.step_host_with(app, mut sh, draw_launcher)
+                let _ = sh.present(mut w, kind, w.wants_frame())
                 sh.set_visible(true)
-                w.invalidate()
             }
             .HidePanel { restore_pid } => {
                 if restore_pid > 0 {
@@ -48,8 +89,7 @@ priv fn execute_actions(
                 let _ = MacPlatform.reveal_in_finder(path)
             }
             .ResizePanel { height_pt } => {
-                let h_u32 = std.num.max(height_pt, SEARCH_BAR_H_PT).to_u32()
-                sh.set_logical_size(PANEL_WIDTH_PT.to_u32(), h_u32)
+                sync_scene_resize(mut app, mut sh, mut w, height_pt)
             }
             .RebindHotkey { chord } => {
                 let ok = sh.register_hotkey(HOTKEY_SUMMON_ID, chord.key_code, chord.mods)
@@ -85,12 +125,7 @@ priv fn execute_actions(
                 w.invalidate()
             }
             .FocusSearch => {
-                w.input_with(
-                    mut app,
-                    ui.Input.Focus { id: search_field_id() },
-                    draw_launcher,
-                    on_launcher_msg,
-                )
+                focus_search_field(mut app, mut sh, mut w)
             }
             .Quit => {
                 keep_running = false
@@ -117,12 +152,13 @@ priv fn run_launcher() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
 
     let init_theme = state.effective_theme
     let init_hk = state.config.hotkey
+    let init_h = compute_panel_height(state)
     let sh = ui.Window.open(
         PANEL_WIDTH_PT,
-        SEARCH_BAR_H_PT,
+        init_h,
         "Vein",
         init_theme,
-        ui.SurfaceMode.FloatingPanel { start_hidden: true, focus: .NonActivating },
+        ui.SurfaceMode.FloatingPanel { start_hidden: true, focus: .Activating },
     )
     if !sh.is_open() {
         return 2u8
@@ -163,7 +199,7 @@ priv fn run_launcher() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
         pending_actions: []
     }
 
-    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, SEARCH_BAR_H_PT)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, init_h)
 
     // Warm the Metal pipeline and icon atlas offscreen before the very first hotkey summon.
     app.state.prewarm_active = true
@@ -244,6 +280,10 @@ priv fn run_launcher() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
                 if !execute_actions(move acts, mut app, mut sh, mut w) {
                     running = false
                     break
+                }
+            } else if ev.kind == ui.engine.EV_FOCUS {
+                if app.state.visible && (app.state.mode is .Search) && w.focused() != search_field_id() {
+                    focus_search_field(mut app, mut sh, mut w)
                 }
             } else if ev.kind == ui.engine.EV_KEY && (app.state.mode is .Settings { recording_hotkey: true, .. }) {
                 if ev.input(0.0, 0.0) is .Some(.Key { key, mods }) {
