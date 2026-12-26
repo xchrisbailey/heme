@@ -1,0 +1,162 @@
+namespace vein
+
+priv fn build_ui_test_app() -> LauncherApp {
+    let idx = AppIndex {
+        apps: [
+            AppEntry.make("Activity Monitor", "", "/System/Applications/Utilities/Activity Monitor.app", "/System/Applications/Utilities/Activity Monitor.app", "com.apple.ActivityMonitor", "Utilities", 1i64)
+            AppEntry.make("Finder", "", "/System/Library/CoreServices/Finder.app", "/System/Library/CoreServices/Finder.app", "com.apple.finder", "System", 2i64)
+            AppEntry.make("Safari", "", "/Applications/Safari.app", "/Applications/Safari.app", "com.apple.Safari", "Applications", 3i64)
+            AppEntry.make("Terminal", "", "/System/Applications/Utilities/Terminal.app", "/System/Applications/Utilities/Terminal.app", "com.apple.Terminal", "Utilities", 4i64)
+            AppEntry.make("Visual Studio Code", "Code", "/Applications/Code.app", "/Applications/Code.app", "com.microsoft.VSCode", "Applications", 5i64)
+        ]
+    }
+    let frec = FrecencyStore.new()
+    frec.record_launch("com.apple.Safari", 9_950u64)
+    let state = LauncherState.new(Config.default(), true, .RequiresAppBundle)
+    let ranker = Ranker.new()
+    let running: Set<str> = Set.new()
+    running.insert("com.apple.Safari")
+    let _ = state.on_summon(42, true, move running, idx, mut ranker, frec, 10_000u64)
+    LauncherApp {
+        state: move state
+        index: move idx
+        ranker: move ranker
+        frecency: move frec
+        now_s: 10_000u64
+        pending_actions: []
+    }
+}
+
+test "state reducer summon, query, navigation, launch, reveal, and escape" {
+    let app = build_ui_test_app()
+    assert app.state.visible
+    assert app.state.prev_app_pid == 42
+    assert app.state.results.len() == 5u64
+    assert app.index.apps[app.state.results[0].app_idx].name == "Safari"
+
+    // Query filtering resets selection
+    let _ = app.state.reduce(.MoveNext, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert app.state.selected == 1u64
+    let qa = app.state.reduce(.QueryChanged("vsc"), app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert qa.len() == 1u64
+    assert qa[0] is .ResizePanel { .. }
+    assert app.state.selected == 0u64
+    assert app.state.results.len() == 1u64
+    assert app.index.apps[app.state.results[0].app_idx].name == "Visual Studio Code"
+
+    // Escape clears non-empty query first
+    let e1 = app.state.reduce(.EscapePressed, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert app.state.visible
+    assert app.state.query.is_empty()
+    assert e1.len() == 2u64
+
+    // Second Escape dismisses and restores summon-time PID
+    let e2 = app.state.reduce(.EscapePressed, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert !app.state.visible
+    assert e2.len() == 1u64
+    assert e2[0] is .HidePanel { restore_pid: 42 }
+
+    // ActivateSelected launches and records frecency
+    let running2: Set<str> = Set.new()
+    let _ = app.state.on_summon(99, true, move running2, app.index, mut app.ranker, app.frecency, app.now_s)
+    let _ = app.state.reduce(.QueryChanged("term"), app.index, mut app.ranker, mut app.frecency, app.now_s)
+    let la = app.state.reduce(.ActivateSelected, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert !app.state.visible
+    assert la.len() == 3u64
+    assert la[0] is .LaunchApp { .. }
+    assert la[1] is .SaveFrecency
+    assert la[2] is .HidePanel { restore_pid: 0 }
+    assert app.frecency.score("com.apple.Terminal", app.now_s) > 0u64
+}
+
+test "state reducer settings, hotkey recording, and theme switching" {
+    let app = build_ui_test_app()
+    let _ = app.state.reduce(.ToggleSettings, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert app.state.mode is .Settings { recording_hotkey: false, .. }
+
+    let _ = app.state.reduce(.StartRecordHotkey, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert app.state.mode is .Settings { recording_hotkey: true, .. }
+
+    // Escape while recording cancels recording, stays in Settings
+    let _ = app.state.reduce(.EscapePressed, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert app.state.mode is .Settings { recording_hotkey: false, .. }
+
+    // Theme switch updates effective theme and saves config
+    let ta = app.state.reduce(.SelectTheme(2u64), app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert app.state.config.theme is .Light
+    assert app.state.effective_theme is .Light
+    assert ta.len() == 2u64
+
+    // Failed hotkey rebind preserves old shortcut
+    let old_hk = app.state.config.hotkey
+    let .Some(bad_chord) = HotkeyChord.parse("cmd+space") else { assert false }
+    let r_fail = app.state.on_hotkey_rebind_result(bad_chord, false)
+    assert r_fail.is_empty()
+    assert app.state.config.hotkey == old_hk
+
+    // Successful rebind updates chord & saves config
+    let .Some(good_chord) = HotkeyChord.parse("ctrl+space") else { assert false }
+    let r_ok = app.state.on_hotkey_rebind_result(good_chord, true)
+    assert r_ok.len() == 1u64
+    assert app.state.config.hotkey == good_chord
+    assert app.state.hotkey_display == "⌃ Space"
+
+    // Blur dismisses without stealing focus
+    let ba = app.state.on_blur()
+    assert !app.state.visible
+    assert ba.len() == 1u64
+    assert ba[0] is .HidePanel { restore_pid: 0 }
+}
+
+test "headless UI renders search view, empty view, and settings view cleanly" {
+    let app = build_ui_test_app()
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert shell.presented > 0u64
+    assert shell.quads > 0u64
+    assert shell.runs > 0u64
+
+    // Settings view renders cleanly
+    let _ = app.state.reduce(.ToggleSettings, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert shell.presented >= 2u64
+
+    // Empty search results render cleanly
+    let _ = app.state.reduce(.EscapePressed, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    let _ = app.state.reduce(.QueryChanged("zzzznotfound"), app.index, mut app.ranker, mut app.frecency, app.now_s)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert shell.presented >= 3u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_frame_step_zero_alloc(
+    app: LauncherApp,
+    mut w: ui.Scene<LauncherMsg>,
+    mut shell: ui.FakeShell,
+    outline: ui.OutlineText,
+) {
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+}
+
+test "headless UI warm search frame rebuilds with zero heap allocations" {
+    let app = build_ui_test_app()
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+
+    // Warm twice before asserting zero allocations
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+
+    warm_frame_step_zero_alloc(app, mut w, mut shell, outline)
+    assert shell.presented >= 3u64
+}
