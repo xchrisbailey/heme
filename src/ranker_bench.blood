@@ -1,0 +1,57 @@
+namespace vein
+
+priv fn build_bench_frecency() -> FrecencyStore {
+    let frec = FrecencyStore.new()
+    let now: u64 = 10_000u64
+    frec.record_launch("com.vein.bench.app0", now - 60u64)
+    frec.record_launch("com.vein.bench.app0", now - 30u64)
+    frec.record_launch("com.vein.bench.app2", now - 120u64)
+    frec.record_launch("com.vein.bench.app3", now - 500u64)
+    move frec
+}
+
+pub fn bench_rank_250_prefix(mut b: std.perf.Bencher) -> u64 {
+    let idx = build_synthetic_catalog_250()
+    let frec = build_bench_frecency()
+    let running: Set<str> = Set.new()
+    running.insert("com.vein.bench.app0")
+    running.insert("com.vein.bench.app1")
+    let ranker = Ranker.new()
+    let out: Vec<RankedResult> = Vec.with_capacity(8u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        ranker.rank_into("saf", idx, frec, running, 10_000u64, 8u64, mut out)
+        acc = acc + out.len()
+    }
+    acc
+}
+
+pub fn bench_rank_250_acronym(mut b: std.perf.Bencher) -> u64 {
+    let idx = build_synthetic_catalog_250()
+    let frec = build_bench_frecency()
+    let running: Set<str> = Set.new()
+    running.insert("com.vein.bench.app0")
+    let ranker = Ranker.new()
+    let out: Vec<RankedResult> = Vec.with_capacity(8u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        ranker.rank_into("vsc", idx, frec, running, 10_000u64, 8u64, mut out)
+        acc = acc + out.len()
+    }
+    acc
+}
+
+pub fn bench_rank_250_empty(mut b: std.perf.Bencher) -> u64 {
+    let idx = build_synthetic_catalog_250()
+    let frec = build_bench_frecency()
+    let running: Set<str> = Set.new()
+    running.insert("com.vein.bench.app0")
+    let ranker = Ranker.new()
+    let out: Vec<RankedResult> = Vec.with_capacity(8u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        ranker.rank_into("", idx, frec, running, 10_000u64, 8u64, mut out)
+        acc = acc + out.len()
+    }
+    acc
+}
