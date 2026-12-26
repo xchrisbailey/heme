@@ -1,5 +1,41 @@
 namespace vein
 
+priv fn build_bench_catalog_250() -> AppIndex {
+    let apps: Vec<AppEntry> = Vec.with_capacity(250u64)
+    let seed_names = [
+        "Safari"
+        "Finder"
+        "Activity Monitor"
+        "Visual Studio Code"
+        "Terminal"
+        "System Settings"
+        "Notes"
+        "Calendar"
+        "Mail"
+        "Messages"
+    ]
+    for i in 0..250u64 {
+        let name = if i < seed_names.len() {
+            seed_names[i].clone()
+        } else {
+            let grp = i / 10u64
+            let sub = i % 10u64
+            "Studio App ${grp} Module ${sub}"
+        }
+        let alt = if name == "Visual Studio Code" { "Code" } else { "" }
+        apps.push(AppEntry.make(
+            name,
+            alt,
+            "/Applications/App${i}.app",
+            "/Applications/App${i}.app",
+            "com.vein.bench.app${i}",
+            "Applications",
+            1000i64 + i.to_i64(),
+        ))
+    }
+    AppIndex { apps: move apps }
+}
+
 priv fn build_bench_frecency() -> FrecencyStore {
     let frec = FrecencyStore.new()
     let now: u64 = 10_000u64
@@ -11,7 +47,7 @@ priv fn build_bench_frecency() -> FrecencyStore {
 }
 
 pub fn bench_rank_250_prefix(mut b: std.perf.Bencher) -> u64 {
-    let idx = build_synthetic_catalog_250()
+    let idx = build_bench_catalog_250()
     let frec = build_bench_frecency()
     let running: Set<str> = Set.new()
     running.insert("com.vein.bench.app0")
@@ -27,7 +63,7 @@ pub fn bench_rank_250_prefix(mut b: std.perf.Bencher) -> u64 {
 }
 
 pub fn bench_rank_250_acronym(mut b: std.perf.Bencher) -> u64 {
-    let idx = build_synthetic_catalog_250()
+    let idx = build_bench_catalog_250()
     let frec = build_bench_frecency()
     let running: Set<str> = Set.new()
     running.insert("com.vein.bench.app0")
@@ -42,7 +78,7 @@ pub fn bench_rank_250_acronym(mut b: std.perf.Bencher) -> u64 {
 }
 
 pub fn bench_rank_250_empty(mut b: std.perf.Bencher) -> u64 {
-    let idx = build_synthetic_catalog_250()
+    let idx = build_bench_catalog_250()
     let frec = build_bench_frecency()
     let running: Set<str> = Set.new()
     running.insert("com.vein.bench.app0")

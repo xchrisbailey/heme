@@ -60,7 +60,7 @@ pub struct BundleMeta {
     pub mtime_ns: i64
 }
 
-pub fn BundleMeta.duplicate(m: BundleMeta) -> BundleMeta {
+priv fn BundleMeta.duplicate(m: BundleMeta) -> BundleMeta {
     BundleMeta {
         display_name: m.display_name.clone()
         bundle_id: m.bundle_id.clone()
