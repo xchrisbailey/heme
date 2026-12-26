@@ -30,6 +30,33 @@ pub extern service VeinMacSys {
     fn watch_start(paths_nul: [u8], @ptr mut out_pipe_fd: [i32]) -> u64 = "vein_mac_watch_start"
     fn watch_drain(pipe_fd: i32) = "vein_mac_watch_drain"
     fn watch_stop(handle: u64) = "vein_mac_watch_stop"
+    fn menubar_create(visible: i32, @ptr mut out_pipe_fd: [i32]) -> u64 = "vein_mac_menubar_create"
+    fn menubar_set_visible(handle: u64, visible: i32) = "vein_mac_menubar_set_visible"
+    fn menubar_poll_action(pipe_fd: i32) -> i32 = "vein_mac_menubar_poll_action"
+    fn menubar_destroy(handle: u64) = "vein_mac_menubar_destroy"
+}
+
+@derive(Copy, Eq)
+pub enum MenuBarAction {
+    None
+    Open
+    Settings
+    Quit
+}
+
+pub fn MenuBarAction.from_raw(code: i32) -> MenuBarAction {
+    match code {
+        1 => .Open
+        2 => .Settings
+        3 => .Quit
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub struct MenuBarHandle {
+    pub raw: u64
+    pub pipe_fd: i32
 }
 
 @derive(Copy, Eq)
@@ -89,6 +116,10 @@ pub service MacPlatform {
     fn watch_start(dirs: [str]) -> Option<WatchHandle>
     fn watch_drain(pipe_fd: i32)
     fn watch_stop(handle: WatchHandle)
+    fn menubar_create(visible: bool) -> Option<MenuBarHandle>
+    fn menubar_set_visible(handle: MenuBarHandle, visible: bool)
+    fn menubar_poll_action(pipe_fd: i32) -> MenuBarAction
+    fn menubar_destroy(handle: MenuBarHandle)
 }
 
 priv fn decode_slice_opt(buf: [u8], off: u32, len: u32) -> Option<str> {
@@ -190,6 +221,23 @@ pub layer MacPlatformLive: MacPlatform needs { VeinMacSys } {
     fn watch_stop(handle: WatchHandle) {
         VeinMacSys.watch_stop(handle.raw)
     }
+    fn menubar_create(visible: bool) -> Option<MenuBarHandle> {
+        let pipe_out: Vec<i32> = [-1]
+        let handle = VeinMacSys.menubar_create(if visible { 1 } else { 0 }, mut pipe_out.items.slice_mut(0u64, 1u64))
+        if handle == 0u64 || pipe_out[0] < 0 {
+            return .None
+        }
+        .Some(MenuBarHandle { raw: handle, pipe_fd: pipe_out[0] })
+    }
+    fn menubar_set_visible(handle: MenuBarHandle, visible: bool) {
+        VeinMacSys.menubar_set_visible(handle.raw, if visible { 1 } else { 0 })
+    }
+    fn menubar_poll_action(pipe_fd: i32) -> MenuBarAction {
+        MenuBarAction.from_raw(VeinMacSys.menubar_poll_action(pipe_fd))
+    }
+    fn menubar_destroy(handle: MenuBarHandle) {
+        VeinMacSys.menubar_destroy(handle.raw)
+    }
 }
 
 pub struct FakeBundleEntry {
@@ -232,4 +280,8 @@ pub layer MacPlatformFake(cfg: FakePlatformConfig): MacPlatform {
     fn watch_start(_dirs: [str]) -> Option<WatchHandle> { .None }
     fn watch_drain(_pipe_fd: i32) {}
     fn watch_stop(_handle: WatchHandle) {}
+    fn menubar_create(_visible: bool) -> Option<MenuBarHandle> { .None }
+    fn menubar_set_visible(_handle: MenuBarHandle, _visible: bool) {}
+    fn menubar_poll_action(_pipe_fd: i32) -> MenuBarAction { .None }
+    fn menubar_destroy(_handle: MenuBarHandle) {}
 }

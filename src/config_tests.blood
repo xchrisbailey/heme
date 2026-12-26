@@ -4,6 +4,7 @@ test "config defaults and clamping" {
     let c = Config.default()
     assert c.hotkey == HotkeyChord.default()
     assert !c.launch_at_login
+    assert c.show_menu_bar_icon
     assert c.theme is .System
     assert c.max_results == 8u64
     assert c.extra_dirs.is_empty()
@@ -16,10 +17,11 @@ test "config defaults and clamping" {
 }
 
 test "config parse_toml reads all fields and clamps max_results" {
-    let raw = "hotkey = \"cmd+shift+l\"\nlaunch_at_login = true\ntheme = \"dark\"\nmax_results = 42\nextra_dirs = [\"/opt/apps\", \"/Users/me/Apps\"]\nexcluded_apps = [\"com.example.helper\"]\n"
+    let raw = "hotkey = \"cmd+shift+l\"\nlaunch_at_login = true\nshow_menu_bar_icon = false\ntheme = \"dark\"\nmax_results = 42\nextra_dirs = [\"/opt/apps\", \"/Users/me/Apps\"]\nexcluded_apps = [\"com.example.helper\"]\n"
     let cfg = Config.parse_toml(raw)
     assert cfg.hotkey.to_canonical() == "shift+cmd+l"
     assert cfg.launch_at_login
+    assert !cfg.show_menu_bar_icon
     assert cfg.theme is .Dark
     assert cfg.max_results == 15u64
     assert cfg.extra_dirs.len() == 2u64
@@ -49,8 +51,10 @@ test "config save_to and load_from round-trip and preserve comments under MemFs"
 
         let cfg = Config.load_from(path)
         assert cfg.theme is .Dark
+        assert cfg.show_menu_bar_icon
         cfg.hotkey = HotkeyChord.parse("ctrl+space") ?? HotkeyChord.default()
         cfg.launch_at_login = true
+        cfg.show_menu_bar_icon = false
         cfg.theme = .Light
         cfg.max_results = 6u64
         cfg.extra_dirs = ["/Custom/Apps"]
@@ -62,6 +66,7 @@ test "config save_to and load_from round-trip and preserve comments under MemFs"
         let reloaded = Config.load_from(path)
         assert reloaded.hotkey.to_canonical() == "ctrl+space"
         assert reloaded.launch_at_login
+        assert !reloaded.show_menu_bar_icon
         assert reloaded.theme is .Light
         assert reloaded.max_results == 6u64
         assert reloaded.extra_dirs.len() == 1u64

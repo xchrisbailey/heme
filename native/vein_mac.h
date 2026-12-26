@@ -22,6 +22,12 @@ typedef struct VeinBundleMeta {
 #define VEIN_LOGIN_REQUIRES_APPROVAL   2
 #define VEIN_LOGIN_REQUIRES_APP_BUNDLE 3
 
+// Menu bar status item action codes returned by vein_mac_menubar_poll_action.
+#define VEIN_MENU_ACT_NONE     0
+#define VEIN_MENU_ACT_OPEN     1
+#define VEIN_MENU_ACT_SETTINGS 2
+#define VEIN_MENU_ACT_QUIT     3
+
 int32_t  vein_mac_ping(void);
 int32_t  vein_mac_frontmost_pid(void);
 int32_t  vein_mac_system_is_dark(void);
@@ -38,5 +44,9 @@ int32_t  vein_mac_set_login_item(int32_t enabled);
 uint64_t vein_mac_watch_start(const uint8_t *paths_nul, size_t len, int32_t *out_pipe_fd);
 void     vein_mac_watch_drain(int32_t pipe_fd);
 void     vein_mac_watch_stop(uint64_t handle);
+uint64_t vein_mac_menubar_create(int32_t visible, int32_t *out_pipe_fd);
+void     vein_mac_menubar_set_visible(uint64_t handle, int32_t visible);
+int32_t  vein_mac_menubar_poll_action(int32_t pipe_fd);
+void     vein_mac_menubar_destroy(uint64_t handle);
 
 #endif
