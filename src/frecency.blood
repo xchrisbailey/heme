@@ -1,0 +1,154 @@
+namespace vein
+
+@derive(std.Json, Eq)
+pub struct FrecencyEntry {
+    pub id: str
+    pub launch_count: u64
+    pub last_launch_epoch_s: u64
+}
+
+@derive(std.Json)
+priv struct FrecencyFile {
+    entries: Vec<FrecencyEntry>
+}
+
+pub struct FrecencyStore {
+    priv entries: Map<str, FrecencyEntry>
+}
+
+pub fn frecency_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    "${home}/Library/Application Support/vein/frecency.json"
+}
+
+pub fn now_epoch_s() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    let ns = ts.ns
+    if ns <= 0i64 { return 0u64 }
+    (ns / 1_000_000_000i64).to_u64()
+}
+
+pub fn FrecencyStore.new() -> FrecencyStore {
+    FrecencyStore { entries: Map.new() }
+}
+
+pub fn FrecencyStore.len(store: FrecencyStore) -> u64 {
+    store.entries.len()
+}
+
+pub fn FrecencyStore.record_launch(mut store: FrecencyStore, app_id: str, now_s: u64) {
+    if app_id.is_empty() { return }
+    let next_count = if store.entries.get_view(app_id) is .Some(prev) {
+        prev.launch_count + 1u64
+    } else {
+        1u64
+    }
+    let entry = FrecencyEntry {
+        id: app_id.clone()
+        launch_count: next_count
+        last_launch_epoch_s: now_s
+    }
+    store.entries.insert(app_id.clone(), move entry)
+}
+
+/// Computes `ln(x)` for `x >= 1.0` using range reduction by 2 and a short `atanh` series.
+priv fn approx_ln(x_in: f64) -> f64 {
+    if x_in <= 1.0 { return 0.0 }
+    let x = x_in
+    let k: f64 = 0.0
+    while x >= 2.0 {
+        x = x * 0.5
+        k = k + 1.0
+    }
+    while x < 0.70710678 {
+        x = x * 2.0
+        k = k - 1.0
+    }
+    let y = (x - 1.0) / (x + 1.0)
+    let y2 = y * y
+    let sum = y
+    let term = y
+    term = term * y2
+    sum = sum + term / 3.0
+    term = term * y2
+    sum = sum + term / 5.0
+    term = term * y2
+    sum = sum + term / 7.0
+    term = term * y2
+    sum = sum + term / 9.0
+    k * 0.6931471805599453 + 2.0 * sum
+}
+
+priv fn recency_weight_x100(age_s: u64) -> u64 {
+    if age_s <= 3600u64 {
+        400u64
+    } else if age_s <= 86400u64 {
+        200u64
+    } else if age_s <= 604800u64 {
+        120u64
+    } else if age_s <= 2592000u64 {
+        70u64
+    } else {
+        35u64
+    }
+}
+
+/// Monotonic frecency score combining recency bucket weight and `ln(1 + launch_count)`.
+/// Returns `0` for unlaunched apps.
+pub fn FrecencyStore.score(store: FrecencyStore, app_id: str, now_s: u64) -> u64 {
+    let .Some(entry) = store.entries.get_view(app_id) else { return 0u64 }
+    if entry.launch_count == 0u64 { return 0u64 }
+    let age_s = if now_s >= entry.last_launch_epoch_s {
+        now_s - entry.last_launch_epoch_s
+    } else {
+        0u64
+    }
+    let rw = recency_weight_x100(age_s)
+    let freq_x100 = (approx_ln(1.0 + entry.launch_count.to_f64()) * 100.0).to_u64()
+    (rw * freq_x100) / 1000u64
+}
+
+pub fn FrecencyStore.load_from(path: str) -> FrecencyStore needs { std.sys.Fs } {
+    let store = FrecencyStore.new()
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return move store }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return move store
+        std.Malformed { .. } => return move store
+    }
+    let parsed: FrecencyFile = std.json.decode(text) catch { std.json.Bad { .. } => return move store }
+    for entry in move parsed.entries {
+        if !entry.id.is_empty() && entry.launch_count > 0u64 {
+            let key = entry.id.clone()
+            store.entries.insert(move key, move entry)
+        }
+    }
+    move store
+}
+
+pub fn FrecencyStore.load() -> FrecencyStore needs { std.sys.Env, std.sys.Fs } {
+    FrecencyStore.load_from(frecency_path())
+}
+
+pub fn FrecencyStore.save_to(store: FrecencyStore, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let parent_opt: Option<str> = try { .Some(std.path.parent_in(flavor, path)?) } catch { std.NotFound { .. } => .None }
+    if parent_opt is .Some(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let list: Vec<FrecencyEntry> = []
+    store.entries.for_each { _k, v =>
+        list.push(FrecencyEntry {
+            id: v.id.clone()
+            launch_count: v.launch_count
+            last_launch_epoch_s: v.last_launch_epoch_s
+        })
+    }
+    let encoded = std.json.encode(FrecencyFile { entries: move list })
+    let bytes = std.bytes.of_str(encoded)
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}
+
+pub fn FrecencyStore.save(store: FrecencyStore) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    store.save_to(frecency_path())?
+}

@@ -1,0 +1,458 @@
+namespace vein
+
+/// macOS Carbon virtual key codes (`HIToolbox/Events.h`).
+pub const KVK_ANSI_A: u32 = 0u32
+pub const KVK_ANSI_S: u32 = 1u32
+pub const KVK_ANSI_D: u32 = 2u32
+pub const KVK_ANSI_F: u32 = 3u32
+pub const KVK_ANSI_H: u32 = 4u32
+pub const KVK_ANSI_G: u32 = 5u32
+pub const KVK_ANSI_Z: u32 = 6u32
+pub const KVK_ANSI_X: u32 = 7u32
+pub const KVK_ANSI_C: u32 = 8u32
+pub const KVK_ANSI_V: u32 = 9u32
+pub const KVK_ANSI_B: u32 = 11u32
+pub const KVK_ANSI_Q: u32 = 12u32
+pub const KVK_ANSI_W: u32 = 13u32
+pub const KVK_ANSI_E: u32 = 14u32
+pub const KVK_ANSI_R: u32 = 15u32
+pub const KVK_ANSI_Y: u32 = 16u32
+pub const KVK_ANSI_T: u32 = 17u32
+pub const KVK_ANSI_1: u32 = 18u32
+pub const KVK_ANSI_2: u32 = 19u32
+pub const KVK_ANSI_3: u32 = 20u32
+pub const KVK_ANSI_4: u32 = 21u32
+pub const KVK_ANSI_6: u32 = 22u32
+pub const KVK_ANSI_5: u32 = 23u32
+pub const KVK_ANSI_EQUAL: u32 = 24u32
+pub const KVK_ANSI_9: u32 = 25u32
+pub const KVK_ANSI_7: u32 = 26u32
+pub const KVK_ANSI_MINUS: u32 = 27u32
+pub const KVK_ANSI_8: u32 = 28u32
+pub const KVK_ANSI_0: u32 = 29u32
+pub const KVK_ANSI_RIGHT_BRACKET: u32 = 30u32
+pub const KVK_ANSI_O: u32 = 31u32
+pub const KVK_ANSI_U: u32 = 32u32
+pub const KVK_ANSI_LEFT_BRACKET: u32 = 33u32
+pub const KVK_ANSI_I: u32 = 34u32
+pub const KVK_ANSI_P: u32 = 35u32
+pub const KVK_RETURN: u32 = 36u32
+pub const KVK_ANSI_L: u32 = 37u32
+pub const KVK_ANSI_J: u32 = 38u32
+pub const KVK_ANSI_QUOTE: u32 = 39u32
+pub const KVK_ANSI_K: u32 = 40u32
+pub const KVK_ANSI_SEMICOLON: u32 = 41u32
+pub const KVK_ANSI_BACKSLASH: u32 = 42u32
+pub const KVK_ANSI_COMMA: u32 = 43u32
+pub const KVK_ANSI_SLASH: u32 = 44u32
+pub const KVK_ANSI_N: u32 = 45u32
+pub const KVK_ANSI_M: u32 = 46u32
+pub const KVK_ANSI_PERIOD: u32 = 47u32
+pub const KVK_TAB: u32 = 48u32
+pub const KVK_SPACE: u32 = 49u32
+pub const KVK_ANSI_GRAVE: u32 = 50u32
+pub const KVK_DELETE: u32 = 51u32
+pub const KVK_ESCAPE: u32 = 53u32
+pub const KVK_F5: u32 = 96u32
+pub const KVK_F6: u32 = 97u32
+pub const KVK_F7: u32 = 98u32
+pub const KVK_F3: u32 = 99u32
+pub const KVK_F8: u32 = 100u32
+pub const KVK_F9: u32 = 101u32
+pub const KVK_F11: u32 = 103u32
+pub const KVK_F10: u32 = 109u32
+pub const KVK_F12: u32 = 111u32
+pub const KVK_F4: u32 = 118u32
+pub const KVK_F2: u32 = 120u32
+pub const KVK_F1: u32 = 122u32
+
+/// A global hotkey chord bound via Carbon `RegisterEventHotKey`.
+@derive(Copy, Eq)
+pub struct HotkeyChord {
+    pub key_code: u32
+    pub mods: ui.Mods
+}
+
+pub fn HotkeyChord.default() -> HotkeyChord {
+    HotkeyChord {
+        key_code: KVK_SPACE
+        mods: ui.Mods { opt: true }
+    }
+}
+
+pub fn HotkeyChord.has_modifier(c: HotkeyChord) -> bool {
+    c.mods.cmd || c.mods.shift || c.mods.opt || c.mods.ctrl
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn key_code_from_name(name: str) -> Option<u32> {
+    match name {
+        "a" => .Some(KVK_ANSI_A)
+        "b" => .Some(KVK_ANSI_B)
+        "c" => .Some(KVK_ANSI_C)
+        "d" => .Some(KVK_ANSI_D)
+        "e" => .Some(KVK_ANSI_E)
+        "f" => .Some(KVK_ANSI_F)
+        "g" => .Some(KVK_ANSI_G)
+        "h" => .Some(KVK_ANSI_H)
+        "i" => .Some(KVK_ANSI_I)
+        "j" => .Some(KVK_ANSI_J)
+        "k" => .Some(KVK_ANSI_K)
+        "l" => .Some(KVK_ANSI_L)
+        "m" => .Some(KVK_ANSI_M)
+        "n" => .Some(KVK_ANSI_N)
+        "o" => .Some(KVK_ANSI_O)
+        "p" => .Some(KVK_ANSI_P)
+        "q" => .Some(KVK_ANSI_Q)
+        "r" => .Some(KVK_ANSI_R)
+        "s" => .Some(KVK_ANSI_S)
+        "t" => .Some(KVK_ANSI_T)
+        "u" => .Some(KVK_ANSI_U)
+        "v" => .Some(KVK_ANSI_V)
+        "w" => .Some(KVK_ANSI_W)
+        "x" => .Some(KVK_ANSI_X)
+        "y" => .Some(KVK_ANSI_Y)
+        "z" => .Some(KVK_ANSI_Z)
+        "0" => .Some(KVK_ANSI_0)
+        "1" => .Some(KVK_ANSI_1)
+        "2" => .Some(KVK_ANSI_2)
+        "3" => .Some(KVK_ANSI_3)
+        "4" => .Some(KVK_ANSI_4)
+        "5" => .Some(KVK_ANSI_5)
+        "6" => .Some(KVK_ANSI_6)
+        "7" => .Some(KVK_ANSI_7)
+        "8" => .Some(KVK_ANSI_8)
+        "9" => .Some(KVK_ANSI_9)
+        "space" => .Some(KVK_SPACE)
+        "tab" => .Some(KVK_TAB)
+        "minus" => .Some(KVK_ANSI_MINUS)
+        "-" => .Some(KVK_ANSI_MINUS)
+        "equal" => .Some(KVK_ANSI_EQUAL)
+        "=" => .Some(KVK_ANSI_EQUAL)
+        "comma" => .Some(KVK_ANSI_COMMA)
+        "," => .Some(KVK_ANSI_COMMA)
+        "period" => .Some(KVK_ANSI_PERIOD)
+        "." => .Some(KVK_ANSI_PERIOD)
+        "slash" => .Some(KVK_ANSI_SLASH)
+        "/" => .Some(KVK_ANSI_SLASH)
+        "semicolon" => .Some(KVK_ANSI_SEMICOLON)
+        ";" => .Some(KVK_ANSI_SEMICOLON)
+        "quote" => .Some(KVK_ANSI_QUOTE)
+        "'" => .Some(KVK_ANSI_QUOTE)
+        "grave" => .Some(KVK_ANSI_GRAVE)
+        "`" => .Some(KVK_ANSI_GRAVE)
+        "lbracket" => .Some(KVK_ANSI_LEFT_BRACKET)
+        "[" => .Some(KVK_ANSI_LEFT_BRACKET)
+        "rbracket" => .Some(KVK_ANSI_RIGHT_BRACKET)
+        "]" => .Some(KVK_ANSI_RIGHT_BRACKET)
+        "backslash" => .Some(KVK_ANSI_BACKSLASH)
+        "\\" => .Some(KVK_ANSI_BACKSLASH)
+        "f1" => .Some(KVK_F1)
+        "f2" => .Some(KVK_F2)
+        "f3" => .Some(KVK_F3)
+        "f4" => .Some(KVK_F4)
+        "f5" => .Some(KVK_F5)
+        "f6" => .Some(KVK_F6)
+        "f7" => .Some(KVK_F7)
+        "f8" => .Some(KVK_F8)
+        "f9" => .Some(KVK_F9)
+        "f10" => .Some(KVK_F10)
+        "f11" => .Some(KVK_F11)
+        "f12" => .Some(KVK_F12)
+        _ => .None
+    }
+}
+
+priv fn key_name_from_code(code: u32) -> Option<str> {
+    match code {
+        0u32 => .Some("a")
+        1u32 => .Some("s")
+        2u32 => .Some("d")
+        3u32 => .Some("f")
+        4u32 => .Some("h")
+        5u32 => .Some("g")
+        6u32 => .Some("z")
+        7u32 => .Some("x")
+        8u32 => .Some("c")
+        9u32 => .Some("v")
+        11u32 => .Some("b")
+        12u32 => .Some("q")
+        13u32 => .Some("w")
+        14u32 => .Some("e")
+        15u32 => .Some("r")
+        16u32 => .Some("y")
+        17u32 => .Some("t")
+        18u32 => .Some("1")
+        19u32 => .Some("2")
+        20u32 => .Some("3")
+        21u32 => .Some("4")
+        22u32 => .Some("6")
+        23u32 => .Some("5")
+        24u32 => .Some("equal")
+        25u32 => .Some("9")
+        26u32 => .Some("7")
+        27u32 => .Some("minus")
+        28u32 => .Some("8")
+        29u32 => .Some("0")
+        30u32 => .Some("rbracket")
+        31u32 => .Some("o")
+        32u32 => .Some("u")
+        33u32 => .Some("lbracket")
+        34u32 => .Some("i")
+        35u32 => .Some("p")
+        37u32 => .Some("l")
+        38u32 => .Some("j")
+        39u32 => .Some("quote")
+        40u32 => .Some("k")
+        41u32 => .Some("semicolon")
+        42u32 => .Some("backslash")
+        43u32 => .Some("comma")
+        44u32 => .Some("slash")
+        45u32 => .Some("n")
+        46u32 => .Some("m")
+        47u32 => .Some("period")
+        48u32 => .Some("tab")
+        49u32 => .Some("space")
+        50u32 => .Some("grave")
+        96u32 => .Some("f5")
+        97u32 => .Some("f6")
+        98u32 => .Some("f7")
+        99u32 => .Some("f3")
+        100u32 => .Some("f8")
+        101u32 => .Some("f9")
+        103u32 => .Some("f11")
+        109u32 => .Some("f10")
+        111u32 => .Some("f12")
+        118u32 => .Some("f4")
+        120u32 => .Some("f2")
+        122u32 => .Some("f1")
+        _ => .None
+    }
+}
+
+priv fn key_display_from_code(code: u32) -> str {
+    match code {
+        0u32 => "A"
+        1u32 => "S"
+        2u32 => "D"
+        3u32 => "F"
+        4u32 => "H"
+        5u32 => "G"
+        6u32 => "Z"
+        7u32 => "X"
+        8u32 => "C"
+        9u32 => "V"
+        11u32 => "B"
+        12u32 => "Q"
+        13u32 => "W"
+        14u32 => "E"
+        15u32 => "R"
+        16u32 => "Y"
+        17u32 => "T"
+        18u32 => "1"
+        19u32 => "2"
+        20u32 => "3"
+        21u32 => "4"
+        22u32 => "6"
+        23u32 => "5"
+        24u32 => "="
+        25u32 => "9"
+        26u32 => "7"
+        27u32 => "-"
+        28u32 => "8"
+        29u32 => "0"
+        30u32 => "]"
+        31u32 => "O"
+        32u32 => "U"
+        33u32 => "["
+        34u32 => "I"
+        35u32 => "P"
+        37u32 => "L"
+        38u32 => "J"
+        39u32 => "'"
+        40u32 => "K"
+        41u32 => ";"
+        42u32 => "\\"
+        43u32 => ","
+        44u32 => "/"
+        45u32 => "N"
+        46u32 => "M"
+        47u32 => "."
+        48u32 => "Tab"
+        49u32 => "Space"
+        50u32 => "`"
+        96u32 => "F5"
+        97u32 => "F6"
+        98u32 => "F7"
+        99u32 => "F3"
+        100u32 => "F8"
+        101u32 => "F9"
+        103u32 => "F11"
+        109u32 => "F10"
+        111u32 => "F12"
+        118u32 => "F4"
+        120u32 => "F2"
+        122u32 => "F1"
+        _ => "?"
+    }
+}
+
+priv fn key_code_from_char(ch: u32) -> Option<u32> {
+    let lower = if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch }
+    match lower {
+        97u32 => .Some(KVK_ANSI_A)
+        98u32 => .Some(KVK_ANSI_B)
+        99u32 => .Some(KVK_ANSI_C)
+        100u32 => .Some(KVK_ANSI_D)
+        101u32 => .Some(KVK_ANSI_E)
+        102u32 => .Some(KVK_ANSI_F)
+        103u32 => .Some(KVK_ANSI_G)
+        104u32 => .Some(KVK_ANSI_H)
+        105u32 => .Some(KVK_ANSI_I)
+        106u32 => .Some(KVK_ANSI_J)
+        107u32 => .Some(KVK_ANSI_K)
+        108u32 => .Some(KVK_ANSI_L)
+        109u32 => .Some(KVK_ANSI_M)
+        110u32 => .Some(KVK_ANSI_N)
+        111u32 => .Some(KVK_ANSI_O)
+        112u32 => .Some(KVK_ANSI_P)
+        113u32 => .Some(KVK_ANSI_Q)
+        114u32 => .Some(KVK_ANSI_R)
+        115u32 => .Some(KVK_ANSI_S)
+        116u32 => .Some(KVK_ANSI_T)
+        117u32 => .Some(KVK_ANSI_U)
+        118u32 => .Some(KVK_ANSI_V)
+        119u32 => .Some(KVK_ANSI_W)
+        120u32 => .Some(KVK_ANSI_X)
+        121u32 => .Some(KVK_ANSI_Y)
+        122u32 => .Some(KVK_ANSI_Z)
+        48u32 => .Some(KVK_ANSI_0)
+        49u32 => .Some(KVK_ANSI_1)
+        50u32 => .Some(KVK_ANSI_2)
+        51u32 => .Some(KVK_ANSI_3)
+        52u32 => .Some(KVK_ANSI_4)
+        53u32 => .Some(KVK_ANSI_5)
+        54u32 => .Some(KVK_ANSI_6)
+        55u32 => .Some(KVK_ANSI_7)
+        56u32 => .Some(KVK_ANSI_8)
+        57u32 => .Some(KVK_ANSI_9)
+        32u32 => .Some(KVK_SPACE)
+        45u32 => .Some(KVK_ANSI_MINUS)
+        61u32 => .Some(KVK_ANSI_EQUAL)
+        44u32 => .Some(KVK_ANSI_COMMA)
+        46u32 => .Some(KVK_ANSI_PERIOD)
+        47u32 => .Some(KVK_ANSI_SLASH)
+        59u32 => .Some(KVK_ANSI_SEMICOLON)
+        39u32 => .Some(KVK_ANSI_QUOTE)
+        96u32 => .Some(KVK_ANSI_GRAVE)
+        91u32 => .Some(KVK_ANSI_LEFT_BRACKET)
+        93u32 => .Some(KVK_ANSI_RIGHT_BRACKET)
+        92u32 => .Some(KVK_ANSI_BACKSLASH)
+        _ => .None
+    }
+}
+
+priv fn key_code_from_f(n: u8) -> Option<u32> {
+    match n {
+        1u8 => .Some(KVK_F1)
+        2u8 => .Some(KVK_F2)
+        3u8 => .Some(KVK_F3)
+        4u8 => .Some(KVK_F4)
+        5u8 => .Some(KVK_F5)
+        6u8 => .Some(KVK_F6)
+        7u8 => .Some(KVK_F7)
+        8u8 => .Some(KVK_F8)
+        9u8 => .Some(KVK_F9)
+        10u8 => .Some(KVK_F10)
+        11u8 => .Some(KVK_F11)
+        12u8 => .Some(KVK_F12)
+        _ => .None
+    }
+}
+
+/// Parses a chord string like `"opt+space"`, `"cmd+shift+k"`, or `"ctrl+alt+f5"`.
+/// Rejects bare keys without modifiers, Escape, Return, and unknown tokens.
+pub fn HotkeyChord.parse(text: str) -> Option<HotkeyChord> {
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    let parts = trimmed.split("+")
+    let mods = ui.Mods {}
+    let key_code: Option<u32> = .None
+    for part in parts {
+        let tok = ascii_lower_str(part.trim())
+        if tok.is_empty() { return .None }
+        match tok {
+            "cmd" => mods.cmd = true
+            "command" => mods.cmd = true
+            "super" => mods.cmd = true
+            "opt" => mods.opt = true
+            "option" => mods.opt = true
+            "alt" => mods.opt = true
+            "ctrl" => mods.ctrl = true
+            "control" => mods.ctrl = true
+            "shift" => mods.shift = true
+            _ => {
+                if key_code.is_some() { return .None }
+                let .Some(code) = key_code_from_name(tok) else { return .None }
+                key_code = .Some(code)
+            }
+        }
+    }
+    let .Some(code) = key_code else { return .None }
+    let chord = HotkeyChord { key_code: code, mods }
+    if !chord.has_modifier() { return .None }
+    .Some(chord)
+}
+
+/// Serializes a chord into canonical form (`ctrl+opt+shift+cmd+<key>`).
+pub fn HotkeyChord.to_canonical(c: HotkeyChord) -> str {
+    let out = std.bytes.Bytes.new()
+    if c.mods.ctrl { out.push_str("ctrl+") }
+    if c.mods.opt { out.push_str("opt+") }
+    if c.mods.shift { out.push_str("shift+") }
+    if c.mods.cmd { out.push_str("cmd+") }
+    let name = key_name_from_code(c.key_code) ?? "space"
+    out.push_str(name)
+    out.to_str() catch { std.Malformed { .. } => "opt+space" }
+}
+
+/// Formats a chord using macOS modifier glyphs (e.g. `"⌥ Space"`, `"⌃⇧ K"`).
+pub fn HotkeyChord.to_display(c: HotkeyChord) -> str {
+    let out = std.bytes.Bytes.new()
+    if c.mods.ctrl { out.push_str("⌃") }
+    if c.mods.opt { out.push_str("⌥") }
+    if c.mods.shift { out.push_str("⇧") }
+    if c.mods.cmd { out.push_str("⌘") }
+    if c.has_modifier() { out.push_byte(32u8) }
+    out.push_str(key_display_from_code(c.key_code))
+    out.to_str() catch { std.Malformed { .. } => "⌥ Space" }
+}
+
+/// Converts a key event during hotkey recording into a valid `HotkeyChord`.
+/// Rejects bare unmodified keys, Escape, Return, Backspace, Delete, and navigation keys.
+pub fn HotkeyChord.from_key_event(key: ui.KeyIn, mods: ui.Mods) -> Option<HotkeyChord> {
+    if !(mods.cmd || mods.shift || mods.opt || mods.ctrl) {
+        return .None
+    }
+    let code: Option<u32> = match key {
+        .Space => .Some(KVK_SPACE)
+        .Tab => .Some(KVK_TAB)
+        .F { n } => key_code_from_f(n)
+        .Char { ch } => key_code_from_char(ch)
+        _ => .None
+    }
+    let .Some(kc) = code else { return .None }
+    .Some(HotkeyChord { key_code: kc, mods })
+}

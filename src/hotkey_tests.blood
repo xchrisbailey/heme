@@ -1,0 +1,77 @@
+namespace vein
+
+test "hotkey default is opt+space" {
+    let d = HotkeyChord.default()
+    assert d.key_code == KVK_SPACE
+    assert d.mods.opt
+    assert !d.mods.cmd
+    assert !d.mods.ctrl
+    assert !d.mods.shift
+    assert d.to_canonical() == "opt+space"
+    assert d.to_display() == "⌥ Space"
+}
+
+test "hotkey parse and canonical round-trip" {
+    let samples = [
+        "opt+space"
+        "cmd+space"
+        "ctrl+shift+k"
+        "ctrl+opt+shift+cmd+a"
+        "cmd+f5"
+        "opt+tab"
+        "cmd+0"
+        "cmd+comma"
+        "ctrl+slash"
+    ]
+    for s in samples {
+        let .Some(chord) = HotkeyChord.parse(s) else { assert false }
+        let canon = chord.to_canonical()
+        assert canon == s
+        let .Some(reparsed) = HotkeyChord.parse(canon) else { assert false }
+        assert reparsed == chord
+    }
+}
+
+test "hotkey parse accepts aliases and mixed case" {
+    let .Some(a) = HotkeyChord.parse("ALT+Space") else { assert false }
+    let .Some(b) = HotkeyChord.parse("Option+SPACE") else { assert false }
+    assert a == HotkeyChord.default()
+    assert b == HotkeyChord.default()
+
+    let .Some(c) = HotkeyChord.parse("Command+Control+K") else { assert false }
+    assert c.to_canonical() == "ctrl+cmd+k"
+    assert c.to_display() == "⌃⌘ K"
+}
+
+test "hotkey rejects bare keys, escape, return, and invalid tokens" {
+    assert HotkeyChord.parse("").is_none()
+    assert HotkeyChord.parse("space").is_none()
+    assert HotkeyChord.parse("a").is_none()
+    assert HotkeyChord.parse("cmd+escape").is_none()
+    assert HotkeyChord.parse("cmd+return").is_none()
+    assert HotkeyChord.parse("cmd+enter").is_none()
+    assert HotkeyChord.parse("cmd+a+b").is_none()
+    assert HotkeyChord.parse("cmd+unknownkey").is_none()
+    assert HotkeyChord.parse("cmd+").is_none()
+}
+
+test "hotkey from_key_event validation" {
+    let opt = ui.Mods { opt: true }
+    let cmd = ui.Mods { cmd: true }
+    let none = ui.Mods {}
+
+    assert HotkeyChord.from_key_event(.Space, none).is_none()
+    assert HotkeyChord.from_key_event(.Escape, cmd).is_none()
+    assert HotkeyChord.from_key_event(.Enter, cmd).is_none()
+    assert HotkeyChord.from_key_event(.Backspace, opt).is_none()
+    assert HotkeyChord.from_key_event(.Down, cmd).is_none()
+
+    let .Some(sp) = HotkeyChord.from_key_event(.Space, opt) else { assert false }
+    assert sp == HotkeyChord.default()
+
+    let .Some(fk) = HotkeyChord.from_key_event(.F { n: 12u8 }, cmd) else { assert false }
+    assert fk.to_canonical() == "cmd+f12"
+
+    let .Some(ch) = HotkeyChord.from_key_event(.Char { ch: 75u32 }, cmd) else { assert false }
+    assert ch.to_canonical() == "cmd+k"
+}

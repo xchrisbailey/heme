@@ -1,0 +1,70 @@
+namespace vein
+
+test "config defaults and clamping" {
+    let c = Config.default()
+    assert c.hotkey == HotkeyChord.default()
+    assert !c.launch_at_login
+    assert c.theme is .System
+    assert c.max_results == 8u64
+    assert c.extra_dirs.is_empty()
+    assert c.excluded_apps.is_empty()
+
+    assert clamp_max_results(0i64) == 4u64
+    assert clamp_max_results(-10i64) == 4u64
+    assert clamp_max_results(9i64) == 9u64
+    assert clamp_max_results(99i64) == 15u64
+}
+
+test "config parse_toml reads all fields and clamps max_results" {
+    let raw = "hotkey = \"cmd+shift+l\"\nlaunch_at_login = true\ntheme = \"dark\"\nmax_results = 42\nextra_dirs = [\"/opt/apps\", \"/Users/me/Apps\"]\nexcluded_apps = [\"com.example.helper\"]\n"
+    let cfg = Config.parse_toml(raw)
+    assert cfg.hotkey.to_canonical() == "shift+cmd+l"
+    assert cfg.launch_at_login
+    assert cfg.theme is .Dark
+    assert cfg.max_results == 15u64
+    assert cfg.extra_dirs.len() == 2u64
+    assert cfg.extra_dirs[0] == "/opt/apps"
+    assert cfg.excluded_apps.len() == 1u64
+    assert cfg.excluded_apps[0] == "com.example.helper"
+}
+
+test "config corrupt toml falls back to defaults" {
+    let cfg = Config.parse_toml("hotkey = [broken")
+    assert cfg.hotkey == HotkeyChord.default()
+    assert cfg.max_results == 8u64
+    assert cfg.theme is .System
+}
+
+test "config save_to and load_from round-trip and preserve comments under MemFs" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/vein/config.toml"
+        let missing = Config.load_from(path)
+        assert missing.hotkey == HotkeyChord.default()
+
+        std.sys.Fs.make_dir_all("/cfg/vein")?
+        std.sys.write_text(
+            path,
+            "# keep my note\nhotkey = \"opt+space\"\ntheme = \"dark\"\n"
+        )?
+
+        let cfg = Config.load_from(path)
+        assert cfg.theme is .Dark
+        cfg.hotkey = HotkeyChord.parse("ctrl+space") ?? HotkeyChord.default()
+        cfg.launch_at_login = true
+        cfg.theme = .Light
+        cfg.max_results = 6u64
+        cfg.extra_dirs = ["/Custom/Apps"]
+        cfg.save_to(path)?
+
+        let updated_text = std.sys.Fs.read_text(path)?
+        assert updated_text.contains("# keep my note")
+
+        let reloaded = Config.load_from(path)
+        assert reloaded.hotkey.to_canonical() == "ctrl+space"
+        assert reloaded.launch_at_login
+        assert reloaded.theme is .Light
+        assert reloaded.max_results == 6u64
+        assert reloaded.extra_dirs.len() == 1u64
+        assert reloaded.extra_dirs[0] == "/Custom/Apps"
+    }
+}
