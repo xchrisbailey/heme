@@ -1,4 +1,4 @@
-namespace vein
+namespace heme
 
 pub const FINDER_APP_PATH: str = "/System/Library/CoreServices/Finder.app"
 pub const FINDER_BUNDLE_ID: str = "com.apple.finder"

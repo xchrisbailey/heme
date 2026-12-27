@@ -1,4 +1,4 @@
-namespace vein
+namespace heme
 
 pub struct LauncherApp {
     pub state: LauncherState
@@ -79,7 +79,7 @@ priv fn attach_search_shortcuts(mut v: ui.View<LauncherMsg>, on_field: bool) {
     }
 }
 
-priv fn draw_search_mode(app: LauncherApp, pal: VeinPalette, mut v: ui.View<LauncherMsg>) {
+priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<LauncherMsg>) {
     attach_search_shortcuts(mut v, false)
 
     let field_font = ui.Font.sized(20.0, ui.FACE_REGULAR)
@@ -251,17 +251,17 @@ priv fn draw_search_mode(app: LauncherApp, pal: VeinPalette, mut v: ui.View<Laun
 
 priv fn login_status_caption(st: LoginItemStatus) -> str {
     match st {
-        .Enabled => "Vein starts automatically at login"
-        .Disabled => "Start Vein automatically when you sign in"
-        .RequiresApproval => "Approve Vein in System Settings -> Login Items"
-        .RequiresAppBundle => "Available when running from Vein.app bundle"
+        .Enabled => "Heme starts automatically at login"
+        .Disabled => "Start Heme automatically when you sign in"
+        .RequiresApproval => "Approve Heme in System Settings -> Login Items"
+        .RequiresAppBundle => "Available when running from Heme.app bundle"
         .Error => "Unable to query login item status"
     }
 }
 
 priv fn draw_settings_mode(
     app: LauncherApp,
-    pal: VeinPalette,
+    pal: HemePalette,
     recording: bool,
     status_note: Option<str>,
     mut v: ui.View<LauncherMsg>,
@@ -336,7 +336,7 @@ priv fn draw_settings_mode(
                 v.text("hk_t", "Global Hotkey", label_style)
                 v.text(
                     "hk_s",
-                    if recording { "Press a modifier + key…" } else { "Summon or dismiss Vein from any Space" },
+                    if recording { "Press a modifier + key…" } else { "Summon or dismiss Heme from any Space" },
                     sub_style,
                 )
             }
@@ -398,7 +398,7 @@ priv fn draw_settings_mode(
         }) { mut v =>
             v.col("menubar_lbls", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
                 v.text("menubar_t", "Menu Bar Icon", label_style)
-                v.text("menubar_s", "Show Vein icon in the macOS menu bar", sub_style)
+                v.text("menubar_s", "Show Heme icon in the macOS menu bar", sub_style)
             }
             ui.kit.switch(
                 mut v,
@@ -447,11 +447,11 @@ priv fn draw_settings_mode(
         justify: .SpaceBetween
         pad: ui.Insets.xy(18.0, 0.0)
     }) { mut v =>
-        v.text("cfg_hint", "Config: ~/.config/vein/config.toml", sub_style)
+        v.text("cfg_hint", "Config: ~/.config/heme/config.toml", sub_style)
         ui.kit.button(
             mut v,
             "quit_btn",
-            "Quit Vein",
+            "Quit Heme",
             ui.kit.ButtonStyle { kind: .Danger, size: .Sm },
             theme,
             .QuitRequested,

@@ -1,4 +1,4 @@
-namespace vein
+namespace heme
 
 pub enum Mode {
     Search
@@ -239,14 +239,14 @@ pub fn LauncherState.on_login_item_result(
             state.config.launch_at_login = true
             state.mode = .Settings {
                 recording_hotkey: false
-                status_note: .Some("Approve Vein in System Settings -> Login Items")
+                status_note: .Some("Approve Heme in System Settings -> Login Items")
             }
             [.SaveConfig]
         }
         .RequiresAppBundle => {
             state.mode = .Settings {
                 recording_hotkey: false
-                status_note: .Some("Launch at login requires running Vein.app")
+                status_note: .Some("Launch at login requires running Heme.app")
             }
             []
         }

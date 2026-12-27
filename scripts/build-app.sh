@@ -3,38 +3,38 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="${VERSION:-0.1.0}"
-BUNDLE_ID="${BUNDLE_ID:-com.xchrisbailey.vein}"
+BUNDLE_ID="${BUNDLE_ID:-com.xchrisbailey.heme}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 
 BUILD_DIR="$ROOT/build"
 DIST_DIR="$ROOT/dist"
-APP_DIR="$DIST_DIR/Vein.app"
+APP_DIR="$DIST_DIR/Heme.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
 mkdir -p "$BUILD_DIR" "$DIST_DIR"
 
-echo "==> Building release binary (vein.main)"
-(cd "$ROOT" && blood build vein.main --release -o build/vein)
+echo "==> Building release binary (heme.main)"
+(cd "$ROOT" && blood build heme.main --release -o build/heme)
 
 echo "==> Assembling $APP_DIR"
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
-cp "$BUILD_DIR/vein" "$MACOS_DIR/vein"
-chmod +x "$MACOS_DIR/vein"
+cp "$BUILD_DIR/heme" "$MACOS_DIR/heme"
+chmod +x "$MACOS_DIR/heme"
 
 sed -e "s/@VERSION@/${VERSION}/g" -e "s/@BUNDLE_ID@/${BUNDLE_ID}/g" \
     "$ROOT/packaging/Info.plist.in" > "$CONTENTS_DIR/Info.plist"
 
-if [[ -f "$ROOT/packaging/Vein.icns" ]]; then
-    cp "$ROOT/packaging/Vein.icns" "$RESOURCES_DIR/Vein.icns"
+if [[ -f "$ROOT/packaging/Heme.icns" ]]; then
+    cp "$ROOT/packaging/Heme.icns" "$RESOURCES_DIR/Heme.icns"
 else
-    echo "==> Generating minimalist Vein.icns"
+    echo "==> Generating minimalist Heme.icns"
     TMP_ICON_DIR="$(mktemp -d)"
     trap 'rm -rf "$TMP_ICON_DIR"' EXIT
     BASE_PNG="$TMP_ICON_DIR/icon_1024.png"
-    ICONSET_DIR="$TMP_ICON_DIR/Vein.iconset"
+    ICONSET_DIR="$TMP_ICON_DIR/Heme.iconset"
     mkdir -p "$ICONSET_DIR"
 
     python3 - "$BASE_PNG" <<'PYEOF'
@@ -67,10 +67,9 @@ box = half - pad
 radius = 185.0
 rim_w = 6.0
 
-# Minimalist 'V' strokes
-lx, ly = 305.0, 315.0
-mx, my = 512.0, 742.0
-rx, ry = 719.0, 315.0
+# Minimalist 'H' strokes
+lx, rx = 330.0, 694.0
+top_y, mid_y, bot_y = 300.0, 512.0, 724.0
 stroke_r = 46.0
 
 for y in range(SIZE):
@@ -104,19 +103,20 @@ for y in range(SIZE):
         g = g * (1.0 - rim) + 240.0 * rim
         b = b * (1.0 - rim) + 255.0 * rim
 
-        # Crimson-accent left-to-silver-right minimalist 'V' mark
-        d1 = dist_to_segment(nx, ny, lx, ly, mx, my) - stroke_r
-        d2 = dist_to_segment(nx, ny, mx, my, rx, ry) - stroke_r
-        v_d = min(d1, d2)
-        v_a = clamp(0.5 - v_d)
-        if v_a > 0.0:
+        # Crimson-accent left-to-silver-right minimalist 'H' mark
+        d1 = dist_to_segment(nx, ny, lx, top_y, lx, bot_y) - stroke_r
+        d2 = dist_to_segment(nx, ny, rx, top_y, rx, bot_y) - stroke_r
+        d3 = dist_to_segment(nx, ny, lx, mid_y, rx, mid_y) - stroke_r
+        h_d = min(d1, d2, d3)
+        h_a = clamp(0.5 - h_d)
+        if h_a > 0.0:
             t = clamp((nx - lx) / (rx - lx))
-            vr = 240.0 * (1.0 - t) + 245.0 * t
-            vg = 92.0 * (1.0 - t) + 245.0 * t
-            vb = 104.0 * (1.0 - t) + 252.0 * t
-            r = r * (1.0 - v_a) + vr * v_a
-            g = g * (1.0 - v_a) + vg * v_a
-            b = b * (1.0 - v_a) + vb * v_a
+            hr = 240.0 * (1.0 - t) + 245.0 * t
+            hg = 92.0 * (1.0 - t) + 245.0 * t
+            hb = 104.0 * (1.0 - t) + 252.0 * t
+            r = r * (1.0 - h_a) + hr * h_a
+            g = g * (1.0 - h_a) + hg * h_a
+            b = b * (1.0 - h_a) + hb * h_a
 
         rows.extend((
             int(clamp(r, 0.0, 255.0)),
@@ -136,7 +136,7 @@ PYEOF
         sz2=$((sz * 2))
         sips -z "$sz2" "$sz2" "$BASE_PNG" --out "$ICONSET_DIR/icon_${sz}x${sz}@2x.png" >/dev/null
     done
-    iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/Vein.icns"
+    iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/Heme.icns"
 fi
 
 echo "==> Signing $APP_DIR (identity: $SIGN_IDENTITY)"

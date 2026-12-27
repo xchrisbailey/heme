@@ -1,4 +1,4 @@
-namespace vein
+namespace heme
 
 pub const HOTKEY_SUMMON_ID: u32 = 1u32
 pub const EV_APP_DIR_CHANGED: u32 = 0x4001u32
@@ -120,12 +120,12 @@ priv fn execute_actions(
             }
             .SaveConfig => {
                 try { app.state.config.save()? } catch {
-                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("vein: failed to save config")
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("heme: failed to save config")
                 }
             }
             .SaveFrecency => {
                 try { app.frecency.save()? } catch {
-                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("vein: failed to save frecency")
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("heme: failed to save frecency")
                 }
             }
             .UpdateTheme { theme } => {
@@ -165,7 +165,7 @@ priv fn run_launcher() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
     let sh = ui.Window.open(
         PANEL_WIDTH_PT,
         init_h,
-        "Vein",
+        "Heme",
         init_theme,
         ui.SurfaceMode.FloatingPanel { start_hidden: true, focus: .Activating },
     )
@@ -410,7 +410,7 @@ priv fn run_launcher() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, ui.WindowHost, VeinMacSys, MacPlatformLive } {
+    provide { std.sys.Host, ui.WindowHost, HemeMacSys, MacPlatformLive } {
         run_launcher()
     }
 }

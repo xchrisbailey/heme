@@ -1,4 +1,4 @@
-namespace vein
+namespace heme
 
 priv fn build_ui_test_app() -> LauncherApp {
     let idx = AppIndex {

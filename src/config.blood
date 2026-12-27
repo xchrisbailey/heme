@@ -1,4 +1,4 @@
-namespace vein
+namespace heme
 
 pub const MIN_MAX_RESULTS: u64 = 4u64
 pub const MAX_MAX_RESULTS: u64 = 15u64
@@ -61,14 +61,14 @@ pub fn clamp_max_results(v: i64) -> u64 {
     }
 }
 
-/// Resolves `$XDG_CONFIG_HOME/vein/config.toml` or `$HOME/.config/vein/config.toml`.
+/// Resolves `$XDG_CONFIG_HOME/heme/config.toml` or `$HOME/.config/heme/config.toml`.
 pub fn config_path() -> str needs { std.sys.Env } {
     let xdg = std.sys.Env.var("XDG_CONFIG_HOME")
     if xdg is .Some(dir) && !dir.is_empty() {
-        return "${dir}/vein/config.toml"
+        return "${dir}/heme/config.toml"
     }
     let home = std.sys.Env.var("HOME") ?? "."
-    "${home}/.config/vein/config.toml"
+    "${home}/.config/heme/config.toml"
 }
 
 priv fn extract_str_array(doc: toml.Value, key: str) -> Vec<str> {
@@ -130,7 +130,7 @@ priv fn render_default_toml(cfg: Config) -> str {
     let mr = cfg.max_results
     let extra = format_str_array_toml(cfg.extra_dirs.view_of())
     let excl = format_str_array_toml(cfg.excluded_apps.view_of())
-    "# Vein configuration\nhotkey = \"${hk}\"\nlaunch_at_login = ${login}\nshow_menu_bar_icon = ${menubar}\ntheme = \"${theme}\"\nmax_results = ${mr}\nextra_dirs = ${extra}\nexcluded_apps = ${excl}\n"
+    "# Heme configuration\nhotkey = \"${hk}\"\nlaunch_at_login = ${login}\nshow_menu_bar_icon = ${menubar}\ntheme = \"${theme}\"\nmax_results = ${mr}\nextra_dirs = ${extra}\nexcluded_apps = ${excl}\n"
 }
 
 pub fn Config.load_from(path: str) -> Config needs { std.sys.Fs } {

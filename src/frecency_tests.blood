@@ -1,4 +1,4 @@
-namespace vein
+namespace heme
 
 test "frecency decay buckets are strictly ordered" {
     let now: u64 = 10_000_000u64
@@ -46,7 +46,7 @@ test "frecency increases monotonically with launch count" {
 
 test "frecency save_to and load_from round-trip and corrupt fallback under MemFs" {
     provide { std.sys.MemFs } {
-        let path = "/data/vein/frecency.json"
+        let path = "/data/heme/frecency.json"
         let empty = FrecencyStore.load_from(path)
         assert empty.score("com.apple.Safari", 1_000_100u64) == 0u64
 

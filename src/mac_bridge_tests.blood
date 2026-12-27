@@ -1,7 +1,7 @@
-namespace vein
+namespace heme
 
 test "mac_bridge reads Finder and Safari bundle metadata" {
-    provide { VeinMacSys, MacPlatformLive } {
+    provide { HemeMacSys, MacPlatformLive } {
         let .Some(finder) = MacPlatform.bundle_meta("/System/Library/CoreServices/Finder.app") else {
             assert false
         }
@@ -22,7 +22,7 @@ test "mac_bridge reads Finder and Safari bundle metadata" {
 }
 
 test "mac_bridge appearance, running apps, and login item status" {
-    provide { VeinMacSys, MacPlatformLive } {
+    provide { HemeMacSys, MacPlatformLive } {
         let _dark = MacPlatform.system_is_dark()
         let _pid = MacPlatform.frontmost_pid()
         let running = MacPlatform.running_bundle_ids()
@@ -32,7 +32,7 @@ test "mac_bridge appearance, running apps, and login item status" {
 }
 
 test "mac_bridge FSEvents watch start, drain, and stop cleanly" {
-    provide { VeinMacSys, MacPlatformLive } {
+    provide { HemeMacSys, MacPlatformLive } {
         let dirs: Vec<str> = ["/Applications"]
         let .Some(handle) = MacPlatform.watch_start(dirs.view_of()) else {
             assert false
@@ -45,7 +45,7 @@ test "mac_bridge FSEvents watch start, drain, and stop cleanly" {
 }
 
 test "mac_bridge menubar_create returns None headless and poll_action handles invalid fd" {
-    provide { VeinMacSys, MacPlatformLive } {
+    provide { HemeMacSys, MacPlatformLive } {
         assert MacPlatform.menubar_create(true).is_none()
         assert MacPlatform.menubar_poll_action(-1) is .None
     }
