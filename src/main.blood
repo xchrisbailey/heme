@@ -121,6 +121,12 @@ priv fn execute_actions(
                     MacPlatform.menubar_set_visible(mb, visible)
                 }
             }
+            .SetAutoCheckUpdates { enabled } => {
+                let _ = MacPlatform.updater_set_auto_check(enabled)
+            }
+            .CheckForUpdates => {
+                let _ = MacPlatform.updater_check()
+            }
             .SaveConfig => {
                 try { app.state.config.save()? } catch {
                     std.sys.IoError { .. } => std.sys.Stdio.eprintln("heme: failed to save config")
@@ -180,6 +186,11 @@ priv fn run_launcher() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
     let _ = sh.set_dock_icon_visible(false)
     let _ = sh.set_glass(glass_knobs_for(init_theme))
     let _ = sh.register_hotkey(HOTKEY_SUMMON_ID, init_hk.key_code, init_hk.mods)
+
+    let upd_st = MacPlatform.updater_init(state.config.auto_check_updates)
+    let ver_str = MacPlatform.app_version()
+    state.updater_status = upd_st
+    state.set_app_version(move ver_str)
 
     let mb_handle = MacPlatform.menubar_create(state.config.show_menu_bar_icon)
     defer {
@@ -318,6 +329,35 @@ priv fn run_launcher() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
                             if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle) {
                                 running = false
                                 break
+                            }
+                        } else if mb_act is .CheckUpdates {
+                            if app.state.updater_status is .Ready {
+                                if app.state.visible {
+                                    app.state.visible = false
+                                    sh.set_visible(false)
+                                }
+                                let _ = MacPlatform.updater_check()
+                            } else {
+                                let prev_pid = MacPlatform.frontmost_pid()
+                                let dark_now = MacPlatform.system_is_dark()
+                                let running_now = MacPlatform.running_bundle_ids()
+                                let acts = app.state.on_summon_settings(
+                                    prev_pid,
+                                    dark_now,
+                                    move running_now,
+                                    app.index,
+                                    mut app.ranker,
+                                    app.frecency,
+                                    app.now_s,
+                                )
+                                app.state.mode = .Settings {
+                                    recording_hotkey: false
+                                    status_note: .Some(updater_unavailable_note(app.state.updater_status))
+                                }
+                                if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle) {
+                                    running = false
+                                    break
+                                }
                             }
                         } else if mb_act is .Quit {
                             running = false

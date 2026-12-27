@@ -140,6 +140,46 @@ test "state reducer settings, hotkey recording, and theme switching" {
     assert mb_on[0] is .SetMenuBarIcon { visible: true }
     assert mb_on[1] is .SaveConfig
 
+    // ToggleAutoCheckUpdates updates config and emits SetAutoCheckUpdates + SaveConfig
+    assert app.state.config.auto_check_updates
+    let upd_off = app.state.reduce(.ToggleAutoCheckUpdates, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert !app.state.config.auto_check_updates
+    assert upd_off.len() == 2u64
+    assert upd_off[0] is .SetAutoCheckUpdates { enabled: false }
+    assert upd_off[1] is .SaveConfig
+    let upd_on = app.state.reduce(.ToggleAutoCheckUpdates, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert app.state.config.auto_check_updates
+    assert upd_on.len() == 2u64
+    assert upd_on[0] is .SetAutoCheckUpdates { enabled: true }
+    assert upd_on[1] is .SaveConfig
+
+    // CheckForUpdates shows status_note when updater is unavailable
+    app.state.visible = true
+    app.state.updater_status = .NotConfigured
+    let cu_unavail = app.state.reduce(.CheckForUpdates, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert cu_unavail.is_empty()
+    assert app.state.visible
+    assert app.state.mode is .Settings { status_note: .Some(_), .. }
+
+    app.state.updater_status = .RequiresAppBundle
+    let cu_bundle = app.state.reduce(.CheckForUpdates, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert cu_bundle.is_empty()
+    assert app.state.visible
+    assert app.state.mode is .Settings { status_note: .Some(_), .. }
+
+    // CheckForUpdates hides panel and emits CheckForUpdates when Ready
+    app.state.updater_status = .Ready
+    let cu_ready = app.state.reduce(.CheckForUpdates, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert !app.state.visible
+    assert cu_ready.len() == 2u64
+    assert cu_ready[0] is .HidePanel { restore_pid: 0 }
+    assert cu_ready[1] is .CheckForUpdates
+
+    // set_app_version formats footer text cleanly
+    app.state.set_app_version(move "0.1.0")
+    assert app.state.app_version == "0.1.0"
+    assert app.state.settings_footer_text.contains("0.1.0")
+
     // on_summon_settings opens directly in Settings mode with collapsed empty query
     let running3: Set<str> = Set.new()
     let sa = app.state.on_summon_settings(77, true, move running3, app.index, mut app.ranker, app.frecency, app.now_s)

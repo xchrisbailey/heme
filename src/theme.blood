@@ -4,7 +4,7 @@ pub const PANEL_WIDTH_PT: f32 = 640.0
 pub const SEARCH_BAR_H_PT: f32 = 56.0
 pub const ROW_H_PT: f32 = 48.0
 pub const FOOTER_H_PT: f32 = 32.0
-pub const SETTINGS_H_PT: f32 = 388.0
+pub const SETTINGS_H_PT: f32 = 456.0
 pub const PANEL_RADIUS_PT: f32 = 18.0
 
 pub fn resolve_theme(mode: ThemeMode, system_dark: bool) -> ui.tokens.Theme {

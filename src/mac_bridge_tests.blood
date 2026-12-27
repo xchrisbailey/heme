@@ -50,3 +50,12 @@ test "mac_bridge menubar_create returns None headless and poll_action handles in
         assert MacPlatform.menubar_poll_action(-1) is .None
     }
 }
+
+test "mac_bridge updater and app_version report headless status cleanly" {
+    provide { HemeMacSys, MacPlatformLive } {
+        assert MacPlatform.updater_init(true) is .RequiresAppBundle
+        assert MacPlatform.updater_status() is .RequiresAppBundle
+        assert !MacPlatform.updater_check()
+        assert MacPlatform.app_version().is_empty()
+    }
+}
