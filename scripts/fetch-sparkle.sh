@@ -6,15 +6,15 @@ SPARKLE_VERSION="${SPARKLE_VERSION:-2.11.1}"
 SPARKLE_SHA256="${SPARKLE_SHA256:-d1ab0b72bb04127d1bc3c530a65521a69399149c772d18937e4b5a18a73ade98}"
 SPARKLE_URL="https://github.com/sparkle-project/Sparkle/releases/download/${SPARKLE_VERSION}/Sparkle-${SPARKLE_VERSION}.tar.xz"
 
-VENDOR_DIR="$ROOT/build/vendor"
-CACHE_DIR="$VENDOR_DIR/sparkle-${SPARKLE_VERSION}"
+CACHE_BASE="${XDG_CACHE_HOME:-$HOME/.cache}/heme"
+CACHE_DIR="${SPARKLE_CACHE_DIR:-$CACHE_BASE/sparkle-${SPARKLE_VERSION}}"
 
 if [[ -d "$CACHE_DIR/Sparkle.framework" && -x "$CACHE_DIR/bin/sign_update" ]]; then
     echo "$CACHE_DIR"
     exit 0
 fi
 
-mkdir -p "$VENDOR_DIR"
+mkdir -p "$(dirname "$CACHE_DIR")"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -40,7 +40,7 @@ if [[ ! -d "$EXTRACT_DIR/Sparkle.framework" || ! -x "$EXTRACT_DIR/bin/sign_updat
     exit 1
 fi
 
-STAGE_DIR="$VENDOR_DIR/.sparkle-${SPARKLE_VERSION}.tmp.$$"
+STAGE_DIR="$(dirname "$CACHE_DIR")/.sparkle-${SPARKLE_VERSION}.tmp.$$"
 rm -rf "$STAGE_DIR" "$CACHE_DIR"
 mkdir -p "$STAGE_DIR"
 ditto "$EXTRACT_DIR/Sparkle.framework" "$STAGE_DIR/Sparkle.framework"

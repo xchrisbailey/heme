@@ -29,10 +29,10 @@ blood bench        # 250-app fuzzy+frecency latency benchmarks
 
 ```sh
 ./scripts/build-app.sh
-open dist/Heme.app
+open ~/.cache/heme/dist/Heme.app
 ```
 
-Override signing identity, bundle ID, or version with environment variables:
+Override signing identity, bundle ID, version, or bundle output directory with environment variables:
 
 ```sh
 VERSION=0.1.0 \
@@ -44,7 +44,7 @@ SU_FEED_URL="https://github.com/xchrisbailey/heme/releases/latest/download/appca
 ./scripts/build-app.sh
 ```
 
-By default `scripts/build-app.sh` downloads and SHA-256-verifies Sparkle `2.11.1` into `build/vendor/sparkle-2.11.1` via [scripts/fetch-sparkle.sh](scripts/fetch-sparkle.sh), embeds `Sparkle.framework` with `ditto`, and signs nested XPC services/helpers inside-out (preserving `Downloader.xpc` entitlements, with `--timestamp` for non-ad-hoc identities). Set `INCLUDE_SPARKLE=0` to skip embedding Sparkle during quick local iterations.
+By default `scripts/build-app.sh` downloads and SHA-256-verifies Sparkle `2.11.1` into `~/.cache/heme/sparkle-2.11.1` via [scripts/fetch-sparkle.sh](scripts/fetch-sparkle.sh), assembles `Heme.app` in `~/.cache/heme/dist/Heme.app` (override with `APP_OUT_DIR`), embeds `Sparkle.framework` with `ditto`, and signs nested XPC services/helpers inside-out (preserving `Downloader.xpc` entitlements, with `--timestamp` for non-ad-hoc identities). Keeping both outside the repository prevents `Sparkle.framework`'s symlinks from colliding with Blood's package loader during `blood check` / `blood test`. Set `INCLUDE_SPARKLE=0` to skip embedding Sparkle during quick local iterations.
 
 ## Release Packaging, Signing, Notarization & Appcast
 
@@ -52,7 +52,9 @@ Generate a Sparkle EdDSA keypair once (stored in your macOS Keychain):
 
 ```sh
 ./scripts/fetch-sparkle.sh
-./build/vendor/sparkle-2.11.1/bin/generate_keys
+~/.cache/heme/sparkle-2.11.1/bin/generate_keys
+# Export the 32-byte Ed25519 seed for SPARKLE_ED_PRIVATE_KEY in GitHub Actions:
+~/.cache/heme/sparkle-2.11.1/bin/generate_keys -x sparkle_ed_key.txt
 ```
 
 Package a release `.zip`, `.dmg`, `SHA256SUMS.txt`, and (optionally) `appcast.xml`:
@@ -110,7 +112,7 @@ Frecency data is persisted at `~/Library/Application Support/heme/frecency.json`
 
 ## Manual macOS Desktop Checklist
 
-1. Launch `open dist/Heme.app` — confirm no Dock icon appears (`LSUIElement`), the menu bar icon appears (with **Open Heme**, **Settings…**, and **Quit Heme**), and idle CPU is ~0%.
+1. Launch `open ~/.cache/heme/dist/Heme.app` — confirm no Dock icon appears (`LSUIElement`), the menu bar icon appears (with **Open Heme**, **Settings…**, **Check for Updates…**, and **Quit Heme**), and idle CPU is ~0%.
 2. Press `⌥ Space` on a normal Space and over a **fullscreen app** — confirm centered Liquid Glass overlay on the pointer's display with cursor focused and app icons rendered cleanly.
 3. Type partial/acronym queries (`saf`, `term`, `find`, `vsc`) — confirm instant ranking, arrow-key navigation, and `↵` launching/focusing apps.
 4. Press `Esc` — confirm focus returns cleanly to the previously active app.
