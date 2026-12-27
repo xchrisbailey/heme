@@ -3,14 +3,20 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="${VERSION:-0.1.0}"
+BUILD_VERSION="${BUILD_VERSION:-$VERSION}"
 BUNDLE_ID="${BUNDLE_ID:-com.xchrisbailey.heme}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+SU_FEED_URL="${SU_FEED_URL:-https://github.com/xchrisbailey/heme/releases/latest/download/appcast.xml}"
+SPARKLE_PUBLIC_ED_KEY="${SPARKLE_PUBLIC_ED_KEY:-}"
+INCLUDE_SPARKLE="${INCLUDE_SPARKLE:-1}"
+SPARKLE_FRAMEWORK_PATH="${SPARKLE_FRAMEWORK_PATH:-}"
 
 BUILD_DIR="$ROOT/build"
 DIST_DIR="$ROOT/dist"
 APP_DIR="$DIST_DIR/Heme.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
+FRAMEWORKS_DIR="$CONTENTS_DIR/Frameworks"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
 mkdir -p "$BUILD_DIR" "$DIST_DIR"
@@ -24,8 +30,42 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BUILD_DIR/heme" "$MACOS_DIR/heme"
 chmod +x "$MACOS_DIR/heme"
 
-sed -e "s/@VERSION@/${VERSION}/g" -e "s/@BUNDLE_ID@/${BUNDLE_ID}/g" \
-    "$ROOT/packaging/Info.plist.in" > "$CONTENTS_DIR/Info.plist"
+python3 - "$ROOT/packaging/Info.plist.in" "$CONTENTS_DIR/Info.plist" \
+    "$VERSION" "$BUILD_VERSION" "$BUNDLE_ID" "$SU_FEED_URL" "$SPARKLE_PUBLIC_ED_KEY" <<'PYEOF'
+import sys
+
+src, dst, version, build_version, bundle_id, feed_url, ed_key = sys.argv[1:8]
+with open(src, "r", encoding="utf-8") as f:
+    text = f.read()
+
+text = (
+    text.replace("@VERSION@", version)
+        .replace("@BUILD_VERSION@", build_version)
+        .replace("@BUNDLE_ID@", bundle_id)
+        .replace("@SU_FEED_URL@", feed_url)
+        .replace("@SU_PUBLIC_ED_KEY@", ed_key)
+)
+
+with open(dst, "w", encoding="utf-8") as f:
+    f.write(text)
+PYEOF
+plutil -lint "$CONTENTS_DIR/Info.plist" >/dev/null
+
+if [[ "$INCLUDE_SPARKLE" == "1" ]]; then
+    if [[ -n "$SPARKLE_FRAMEWORK_PATH" ]]; then
+        SPARKLE_SRC="$SPARKLE_FRAMEWORK_PATH"
+    else
+        SPARKLE_CACHE="$("$ROOT/scripts/fetch-sparkle.sh")"
+        SPARKLE_SRC="$SPARKLE_CACHE/Sparkle.framework"
+    fi
+    if [[ ! -d "$SPARKLE_SRC" ]]; then
+        echo "error: Sparkle.framework not found at $SPARKLE_SRC" >&2
+        exit 1
+    fi
+    echo "==> Embedding Sparkle.framework from $SPARKLE_SRC"
+    mkdir -p "$FRAMEWORKS_DIR"
+    ditto "$SPARKLE_SRC" "$FRAMEWORKS_DIR/Sparkle.framework"
+fi
 
 if [[ -f "$ROOT/packaging/Heme.icns" ]]; then
     cp "$ROOT/packaging/Heme.icns" "$RESOURCES_DIR/Heme.icns"
@@ -140,7 +180,29 @@ PYEOF
 fi
 
 echo "==> Signing $APP_DIR (identity: $SIGN_IDENTITY)"
-codesign --force --options runtime --sign "$SIGN_IDENTITY" "$APP_DIR"
-codesign --verify --deep --strict "$APP_DIR"
+SIGN_ARGS=(--force --options runtime)
+if [[ "$SIGN_IDENTITY" != "-" ]]; then
+    SIGN_ARGS+=(--timestamp)
+fi
+
+SPARKLE_DST="$FRAMEWORKS_DIR/Sparkle.framework"
+if [[ -d "$SPARKLE_DST" ]]; then
+    if [[ -d "$SPARKLE_DST/Versions/B/XPCServices/Installer.xpc" ]]; then
+        codesign "${SIGN_ARGS[@]}" --sign "$SIGN_IDENTITY" "$SPARKLE_DST/Versions/B/XPCServices/Installer.xpc"
+    fi
+    if [[ -d "$SPARKLE_DST/Versions/B/XPCServices/Downloader.xpc" ]]; then
+        codesign "${SIGN_ARGS[@]}" --preserve-metadata=entitlements --sign "$SIGN_IDENTITY" "$SPARKLE_DST/Versions/B/XPCServices/Downloader.xpc"
+    fi
+    if [[ -e "$SPARKLE_DST/Versions/B/Autoupdate" ]]; then
+        codesign "${SIGN_ARGS[@]}" --sign "$SIGN_IDENTITY" "$SPARKLE_DST/Versions/B/Autoupdate"
+    fi
+    if [[ -d "$SPARKLE_DST/Versions/B/Updater.app" ]]; then
+        codesign "${SIGN_ARGS[@]}" --sign "$SIGN_IDENTITY" "$SPARKLE_DST/Versions/B/Updater.app"
+    fi
+    codesign "${SIGN_ARGS[@]}" --sign "$SIGN_IDENTITY" "$SPARKLE_DST"
+fi
+
+codesign "${SIGN_ARGS[@]}" --sign "$SIGN_IDENTITY" "$APP_DIR"
+codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
 echo "==> Built and verified $APP_DIR"

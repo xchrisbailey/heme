@@ -2,11 +2,12 @@
 
 A dead-fast, native-feeling macOS application launcher written in [Blood](https://blood-lang.org/) (`0.0.25`) using Blood's GPU-accelerated `pkg/ui` library.
 
-- **Liquid Glass / Vibrancy overlay:** Non-activating borderless `FloatingPanel` that appears over any Space (including fullscreen apps) via `NSGlassEffectView` / `NSVisualEffectView`.
+- **Liquid Glass / Vibrancy overlay:** Non-activating borderless `FloatingPanel` that appears over any Space (including fullscreen apps) via `NSGlassEffectView` / `NSVisualEffectView`. Shows a compact search bar until you start typing, then expands results smoothly downward.
 - **Sub-millisecond search:** Warm, zero-alloc-per-candidate fuzzy + frecency ranker (`~1 µs` median over 250 apps via `blood bench`) backed by `pkg/fuzzy`.
 - **Native app icons:** Uses Blood's Metal icon atlas (`IconKind.File` + startup `IconKind.Prewarm` + `evict_icon` on updates) for `.icns` and Asset Catalog icons without hitching.
 - **Live directory watching:** `FSEventStream` self-pipe watcher wakes the event loop on app installs, updates, and removals while keeping idle CPU near zero.
-- **Accessory process:** Runs with `LSUIElement = true` (no Dock icon), an optional macOS menu bar icon (`Open Heme`, `Settings…`, `Quit Heme`), direct `NSWorkspace` / `NSRunningApplication` launching (no `/usr/bin/open` fork/exec), and `SMAppService` launch-at-login.
+- **Auto-updates (Sparkle 2):** Optional automatic checks and manual **Check for Updates…** in both the menu bar and Settings, verified with EdDSA signatures via `appcast.xml` on GitHub Releases.
+- **Accessory process:** Runs with `LSUIElement = true` (no Dock icon), an optional macOS menu bar icon (`Open Heme`, `Settings…`, `Check for Updates…`, `Quit Heme`), direct `NSWorkspace` / `NSRunningApplication` launching (no `/usr/bin/open` fork/exec), and `SMAppService` launch-at-login.
 
 ## Requirements
 
@@ -34,18 +35,46 @@ open dist/Heme.app
 Override signing identity, bundle ID, or version with environment variables:
 
 ```sh
-VERSION=0.1.0 BUNDLE_ID=com.xchrisbailey.heme SIGN_IDENTITY="Developer ID Application: ..." ./scripts/build-app.sh
+VERSION=0.1.0 \
+BUILD_VERSION=0.1.0 \
+BUNDLE_ID=com.xchrisbailey.heme \
+SIGN_IDENTITY="Developer ID Application: ..." \
+SPARKLE_PUBLIC_ED_KEY="<base64-ed25519-public-key>" \
+SU_FEED_URL="https://github.com/xchrisbailey/heme/releases/latest/download/appcast.xml" \
+./scripts/build-app.sh
 ```
 
-## Release Packaging & Homebrew Cask
+By default `scripts/build-app.sh` downloads and SHA-256-verifies Sparkle `2.11.1` into `build/vendor/sparkle-2.11.1` via [scripts/fetch-sparkle.sh](scripts/fetch-sparkle.sh), embeds `Sparkle.framework` with `ditto`, and signs nested XPC services/helpers inside-out (preserving `Downloader.xpc` entitlements, with `--timestamp` for non-ad-hoc identities). Set `INCLUDE_SPARKLE=0` to skip embedding Sparkle during quick local iterations.
+
+## Release Packaging, Signing, Notarization & Appcast
+
+Generate a Sparkle EdDSA keypair once (stored in your macOS Keychain):
 
 ```sh
-# Produces dist/Heme-<version>-arm64.zip, dist/Heme-<version>-arm64.dmg, and SHA-256 checksums.
-# Set NOTARY_PROFILE to notarize and staple automatically.
+./scripts/fetch-sparkle.sh
+./build/vendor/sparkle-2.11.1/bin/generate_keys
+```
+
+Package a release `.zip`, `.dmg`, `SHA256SUMS.txt`, and (optionally) `appcast.xml`:
+
+```sh
+# Local Developer ID + notarization (keychain profile):
+VERSION=0.1.0 \
+SIGN_IDENTITY="Developer ID Application: ..." \
+NOTARY_PROFILE="heme-notary" \
+SPARKLE_PUBLIC_ED_KEY="<base64-ed25519-public-key>" \
+GENERATE_APPCAST=1 \
 ./scripts/package-release.sh
 ```
 
-A ready-to-publish Homebrew Cask template lives at [packaging/Casks/heme.rb](packaging/Casks/heme.rb).
+For CI, [scripts/package-release.sh](scripts/package-release.sh) also accepts:
+- **App Store Connect API key (recommended for GitHub Actions):** `ASC_API_KEY_PATH`, `ASC_API_KEY_ID`, `ASC_API_ISSUER_ID`
+- **Apple ID + app-specific password:** `APPLE_ID`, `APPLE_APP_PASSWORD`, `APPLE_TEAM_ID`
+- **Headless Sparkle EdDSA signing:** `SPARKLE_ED_PRIVATE_KEY` (piped to `sign_update --ed-key-file -`) or `SPARKLE_ED_KEY_FILE`
+
+Notarization submits and staples both `Heme.app` (inside the `.zip`) and the `.dmg`, and validates Gatekeeper via `spctl`. Standalone appcast generation is available at [scripts/generate-appcast.sh](scripts/generate-appcast.sh).
+
+A ready-to-publish Homebrew Cask template lives at [packaging/Casks/heme.rb](packaging/Casks/heme.rb) (with `auto_updates true`).
 
 ## Default Keyboard Shortcuts
 
@@ -70,6 +99,7 @@ Stored at `$XDG_CONFIG_HOME/heme/config.toml` (or `~/.config/heme/config.toml`).
 hotkey = "opt+space"
 launch_at_login = false
 show_menu_bar_icon = true
+auto_check_updates = true
 theme = "system" # "system", "dark", or "light"
 max_results = 8  # clamped to 4..=15
 extra_dirs = []
