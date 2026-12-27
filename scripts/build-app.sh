@@ -12,14 +12,15 @@ INCLUDE_SPARKLE="${INCLUDE_SPARKLE:-1}"
 SPARKLE_FRAMEWORK_PATH="${SPARKLE_FRAMEWORK_PATH:-}"
 
 BUILD_DIR="$ROOT/build"
-DIST_DIR="$ROOT/dist"
-APP_DIR="$DIST_DIR/Heme.app"
+CACHE_BASE="${XDG_CACHE_HOME:-$HOME/.cache}/heme"
+APP_OUT_DIR="${APP_OUT_DIR:-$CACHE_BASE/dist}"
+APP_DIR="$APP_OUT_DIR/Heme.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 FRAMEWORKS_DIR="$CONTENTS_DIR/Frameworks"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
-mkdir -p "$BUILD_DIR" "$DIST_DIR"
+mkdir -p "$BUILD_DIR" "$APP_OUT_DIR"
 
 echo "==> Building release binary (heme.main)"
 (cd "$ROOT" && blood build heme.main --release -o build/heme)
@@ -206,3 +207,4 @@ codesign "${SIGN_ARGS[@]}" --sign "$SIGN_IDENTITY" "$APP_DIR"
 codesign --verify --deep --strict --verbose=2 "$APP_DIR"
 
 echo "==> Built and verified $APP_DIR"
+echo "==> Run: open \"$APP_DIR\""

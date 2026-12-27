@@ -5,8 +5,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="${VERSION:-0.1.0}"
 BUILD_VERSION="${BUILD_VERSION:-$VERSION}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+CACHE_BASE="${XDG_CACHE_HOME:-$HOME/.cache}/heme"
+APP_OUT_DIR="${APP_OUT_DIR:-$CACHE_BASE/dist}"
 DIST_DIR="$ROOT/dist"
-APP_DIR="$DIST_DIR/Heme.app"
+APP_DIR="$APP_OUT_DIR/Heme.app"
 ZIP_PATH="$DIST_DIR/Heme-${VERSION}-arm64.zip"
 DMG_PATH="$DIST_DIR/Heme-${VERSION}-arm64.dmg"
 SUMS_PATH="$DIST_DIR/SHA256SUMS.txt"
@@ -55,8 +57,9 @@ if has_notary_auth; then
     NOTARIZE=1
 fi
 
-VERSION="$VERSION" BUILD_VERSION="$BUILD_VERSION" SIGN_IDENTITY="$SIGN_IDENTITY" "$ROOT/scripts/build-app.sh"
+APP_OUT_DIR="$APP_OUT_DIR" VERSION="$VERSION" BUILD_VERSION="$BUILD_VERSION" SIGN_IDENTITY="$SIGN_IDENTITY" "$ROOT/scripts/build-app.sh"
 
+mkdir -p "$DIST_DIR"
 echo "==> Creating $ZIP_PATH"
 rm -f "$ZIP_PATH"
 ditto -c -k --sequesterRsrc --keepParent "$APP_DIR" "$ZIP_PATH"
