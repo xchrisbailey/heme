@@ -31,10 +31,28 @@ test "state reducer summon, query, navigation, launch, reveal, and escape" {
     let app = build_ui_test_app()
     assert app.state.visible
     assert app.state.prev_app_pid == 42
-    assert app.state.results.len() == 5u64
-    assert app.index.apps[app.state.results[0].app_idx].name == "Safari"
+    assert app.state.results.is_empty()
+    assert compute_panel_height(app.state) == SEARCH_BAR_H_PT
 
-    // Query filtering resets selection
+    // Navigation and activation are no-ops when query is empty
+    assert app.state.reduce(.MoveNext, app.index, mut app.ranker, mut app.frecency, app.now_s).is_empty()
+    assert app.state.reduce(.MovePrev, app.index, mut app.ranker, mut app.frecency, app.now_s).is_empty()
+    assert app.state.reduce(.ActivateSelected, app.index, mut app.ranker, mut app.frecency, app.now_s).is_empty()
+    assert app.state.reduce(.ActivateIndex(0u64), app.index, mut app.ranker, mut app.frecency, app.now_s).is_empty()
+    assert app.state.reduce(.RevealSelected, app.index, mut app.ranker, mut app.frecency, app.now_s).is_empty()
+    assert app.state.visible
+
+    // Whitespace-only query keeps results empty and panel collapsed
+    let wa = app.state.reduce(.QueryChanged("   "), app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert wa.len() == 1u64
+    assert wa[0] is .ResizePanel { .. }
+    assert app.state.results.is_empty()
+    assert compute_panel_height(app.state) == SEARCH_BAR_H_PT
+
+    // Query filtering populates results and grows panel height
+    let _ = app.state.reduce(.QueryChanged("s"), app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert app.state.results.len() >= 2u64
+    assert compute_panel_height(app.state) > SEARCH_BAR_H_PT
     let _ = app.state.reduce(.MoveNext, app.index, mut app.ranker, mut app.frecency, app.now_s)
     assert app.state.selected == 1u64
     let qa = app.state.reduce(.QueryChanged("vsc"), app.index, mut app.ranker, mut app.frecency, app.now_s)
@@ -44,10 +62,12 @@ test "state reducer summon, query, navigation, launch, reveal, and escape" {
     assert app.state.results.len() == 1u64
     assert app.index.apps[app.state.results[0].app_idx].name == "Visual Studio Code"
 
-    // Escape clears non-empty query first
+    // Escape clears non-empty query first and collapses panel back to search bar
     let e1 = app.state.reduce(.EscapePressed, app.index, mut app.ranker, mut app.frecency, app.now_s)
     assert app.state.visible
     assert app.state.query.is_empty()
+    assert app.state.results.is_empty()
+    assert compute_panel_height(app.state) == SEARCH_BAR_H_PT
     assert e1.len() == 2u64
 
     // Second Escape dismisses and restores summon-time PID
@@ -120,13 +140,13 @@ test "state reducer settings, hotkey recording, and theme switching" {
     assert mb_on[0] is .SetMenuBarIcon { visible: true }
     assert mb_on[1] is .SaveConfig
 
-    // on_summon_settings opens directly in Settings mode with fresh results
+    // on_summon_settings opens directly in Settings mode with collapsed empty query
     let running3: Set<str> = Set.new()
     let sa = app.state.on_summon_settings(77, true, move running3, app.index, mut app.ranker, app.frecency, app.now_s)
     assert app.state.visible
     assert app.state.prev_app_pid == 77
     assert app.state.mode is .Settings { recording_hotkey: false, .. }
-    assert app.state.results.len() == 5u64
+    assert app.state.results.is_empty()
     assert sa.len() == 3u64
     assert sa[0] is .UpdateTheme { .. }
     assert sa[1] is .ResizePanel { .. }
@@ -137,6 +157,7 @@ test "state reducer settings, hotkey recording, and theme switching" {
 test "headless UI renders search view, empty view, and settings view cleanly" {
     let app = build_ui_test_app()
     let h = compute_panel_height(app.state)
+    assert h == SEARCH_BAR_H_PT
     let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
     let shell = ui.FakeShell {}
     let outline = ui.OutlineText {}
@@ -145,19 +166,34 @@ test "headless UI renders search view, empty view, and settings view cleanly" {
     assert shell.presented > 0u64
     assert shell.quads > 0u64
     assert shell.runs > 0u64
+    // Results list and footer are omitted while query is empty
+    assert w.slab.shown.find(ui.key("root").child("results")).is_none()
+    assert w.slab.shown.find(ui.key("root").child("footer")).is_none()
+
+    // Whitespace-only query also omits results list and footer
+    let _ = app.state.reduce(.QueryChanged("   "), app.index, mut app.ranker, mut app.frecency, app.now_s)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert w.slab.shown.find(ui.key("root").child("results")).is_none()
+    assert w.slab.shown.find(ui.key("root").child("footer")).is_none()
 
     // Settings view renders cleanly
     let _ = app.state.reduce(.ToggleSettings, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    w.input_with(mut app, ui.Input.Resize { width: PANEL_WIDTH_PT, height: SETTINGS_H_PT }, draw_launcher, on_launcher_msg)
     w.invalidate()
     let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
-    assert shell.presented >= 2u64
+    assert shell.presented >= 3u64
 
     // Empty search results render cleanly
     let _ = app.state.reduce(.EscapePressed, app.index, mut app.ranker, mut app.frecency, app.now_s)
     let _ = app.state.reduce(.QueryChanged("zzzznotfound"), app.index, mut app.ranker, mut app.frecency, app.now_s)
+    let eh = compute_panel_height(app.state)
+    w.input_with(mut app, ui.Input.Resize { width: PANEL_WIDTH_PT, height: eh }, draw_launcher, on_launcher_msg)
     w.invalidate()
     let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
-    assert shell.presented >= 3u64
+    assert w.slab.shown.find(ui.key("root").child("results")).is_some()
+    assert w.slab.shown.find(ui.key("root").child("footer")).is_some()
+    assert shell.presented >= 4u64
 }
 
 @budget(max_heap_allocs: 0)
@@ -178,13 +214,26 @@ test "headless UI warm search frame rebuilds with zero heap allocations" {
     let shell = ui.FakeShell {}
     let outline = ui.OutlineText {}
 
-    // Warm twice before asserting zero allocations
+    // Warm collapsed empty-query frame twice before asserting zero allocations
     let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
     w.invalidate()
     let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
 
     warm_frame_step_zero_alloc(app, mut w, mut shell, outline)
     assert shell.presented >= 3u64
+
+    // Resize to expanded populated-query frame and verify zero allocations when warm
+    let _ = app.state.reduce(.QueryChanged("s"), app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert app.state.results.len() >= 2u64
+    let eh = compute_panel_height(app.state)
+    w.input_with(mut app, ui.Input.Resize { width: PANEL_WIDTH_PT, height: eh }, draw_launcher, on_launcher_msg)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+
+    warm_frame_step_zero_alloc(app, mut w, mut shell, outline)
+    assert shell.presented >= 6u64
 }
 
 priv fn apply_test_actions(
@@ -251,8 +300,9 @@ test "summon resizes scene viewport, focuses search field, and typing updates re
 
     assert w.focused() == search_field_id()
     let expected_h = compute_panel_height(app.state)
-    assert expected_h > SEARCH_BAR_H_PT
-    assert w.slab.v.vh >= expected_h
+    assert expected_h == SEARCH_BAR_H_PT
+    assert w.slab.v.vh == SEARCH_BAR_H_PT
+    assert w.slab.shown.find(ui.key("root").child("results")).is_none()
 
     // Type 's', 'a', 'f' into the focused search field (stepping after each resize just like main.blood).
     w.input_with(mut app, ui.Input.Key { key: .Char { ch: 115u32 } }, draw_launcher, on_launcher_msg)
@@ -270,6 +320,7 @@ test "summon resizes scene viewport, focuses search field, and typing updates re
     assert app.state.query == "saf"
     assert app.state.results.len() >= 1u64
     assert app.index.apps[app.state.results[0].app_idx].name == "Safari"
+    assert compute_panel_height(app.state) > SEARCH_BAR_H_PT
     assert w.slab.v.vh >= compute_panel_height(app.state)
 
     // Verify result row 0 is laid out inside the visible viewport (not clipped at 56 pt).

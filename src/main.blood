@@ -11,7 +11,10 @@ priv fn position_panel_on_active_display(mut sh: ui.Window, panel_w: f32, panel_
     let .Some(dm) = dm_fallback else { return }
     let vr = dm.visible_rect()
     let raw_x = vr.x + (vr.w - panel_w) * 0.5
-    let raw_y = vr.y + vr.h * 0.22
+    // Cocoa visibleFrame and set_panel_origin use a bottom-left origin.
+    // Anchor the panel's top edge 22% down from the top so results expand downward smoothly.
+    let top_y = vr.y + vr.h * 0.78
+    let raw_y = top_y - panel_h
     let max_x = vr.x + std.num.max(0.0, vr.w - panel_w)
     let max_y = vr.y + std.num.max(0.0, vr.h - panel_h)
     let x = std.num.clamp(raw_x, vr.x, max_x)
@@ -274,7 +277,7 @@ priv fn run_launcher() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std
                 app.index = move next_idx
                 if app.state.visible {
                     app.state.rerank(app.index, mut app.ranker, app.frecency, app.now_s)
-                    w.invalidate()
+                    sync_scene_resize(mut app, mut sh, mut w, compute_panel_height(app.state))
                 }
             } else if ev.kind == EV_MENUBAR_ACTION {
                 if mb_handle is .Some(mb) {
