@@ -1,4 +1,4 @@
-namespace vein
+namespace heme
 
 pub const PANEL_WIDTH_PT: f32 = 640.0
 pub const SEARCH_BAR_H_PT: f32 = 56.0
@@ -41,7 +41,7 @@ pub fn glass_knobs_for(theme: ui.tokens.Theme) -> ui.GlassKnobs {
     ui.GlassKnobs { appearance, ..base }
 }
 
-pub struct VeinPalette {
+pub struct HemePalette {
     pub panel_bg: ui.Color
     pub panel_border: ui.Color
     pub divider: ui.Color
@@ -58,9 +58,9 @@ pub struct VeinPalette {
     pub field_bg: ui.Color
 }
 
-pub fn palette_for(theme: ui.tokens.Theme) -> VeinPalette {
+pub fn palette_for(theme: ui.tokens.Theme) -> HemePalette {
     if theme is .Light {
-        VeinPalette {
+        HemePalette {
             panel_bg: ui.Color.srgb(248u8, 248u8, 252u8, 0.58)
             panel_border: ui.Color.srgb(0u8, 0u8, 0u8, 0.12)
             divider: ui.Color.srgb(0u8, 0u8, 0u8, 0.08)
@@ -77,7 +77,7 @@ pub fn palette_for(theme: ui.tokens.Theme) -> VeinPalette {
             field_bg: ui.Color.clear()
         }
     } else {
-        VeinPalette {
+        HemePalette {
             panel_bg: ui.Color.srgb(24u8, 24u8, 28u8, 0.44)
             panel_border: ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
             divider: ui.Color.srgb(255u8, 255u8, 255u8, 0.09)

@@ -1,4 +1,4 @@
-#include "vein_mac.h"
+#include "heme_mac.h"
 
 #import <AppKit/AppKit.h>
 #import <CoreServices/CoreServices.h>
@@ -12,9 +12,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define VEIN_META_FLAG_UI_ELEMENT      (1u << 0)
-#define VEIN_META_FLAG_BACKGROUND_ONLY (1u << 1)
-#define VEIN_META_FLAG_VALID           (1u << 2)
+#define HEME_META_FLAG_UI_ELEMENT      (1u << 0)
+#define HEME_META_FLAG_BACKGROUND_ONLY (1u << 1)
+#define HEME_META_FLAG_VALID           (1u << 2)
 
 static NSString *ns_string_from_bytes(const uint8_t *bytes, size_t len) {
     if (!bytes || len == 0) {
@@ -56,11 +56,11 @@ static bool append_utf8(NSString *str, uint8_t *out_buf, size_t out_cap,
     return true;
 }
 
-int32_t vein_mac_ping(void) {
+int32_t heme_mac_ping(void) {
     return 1;
 }
 
-int32_t vein_mac_frontmost_pid(void) {
+int32_t heme_mac_frontmost_pid(void) {
     @autoreleasepool {
         NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
         if (!front) {
@@ -74,7 +74,7 @@ int32_t vein_mac_frontmost_pid(void) {
     }
 }
 
-int32_t vein_mac_system_is_dark(void) {
+int32_t heme_mac_system_is_dark(void) {
     @autoreleasepool {
         if (NSApp != nil) {
             NSAppearance *eff = [NSApp effectiveAppearance];
@@ -93,9 +93,9 @@ int32_t vein_mac_system_is_dark(void) {
     }
 }
 
-uint32_t vein_mac_bundle_meta(const uint8_t *path, size_t path_len,
+uint32_t heme_mac_bundle_meta(const uint8_t *path, size_t path_len,
                               uint8_t *out_buf, size_t out_cap,
-                              VeinBundleMeta *meta) {
+                              HemeBundleMeta *meta) {
     if (!path || path_len == 0 || !out_buf || !meta) {
         return 0u;
     }
@@ -123,7 +123,7 @@ uint32_t vein_mac_bundle_meta(const uint8_t *path, size_t path_len,
 
         NSString *displayName = nil;
         NSString *bundleId = nil;
-        uint32_t flags = VEIN_META_FLAG_VALID;
+        uint32_t flags = HEME_META_FLAG_VALID;
 
         if (plist) {
             id rawDisplay = plist[@"CFBundleDisplayName"];
@@ -140,10 +140,10 @@ uint32_t vein_mac_bundle_meta(const uint8_t *path, size_t path_len,
                 bundleId = (NSString *)rawBid;
             }
             if (plist_bool_value(plist[@"LSUIElement"])) {
-                flags |= VEIN_META_FLAG_UI_ELEMENT;
+                flags |= HEME_META_FLAG_UI_ELEMENT;
             }
             if (plist_bool_value(plist[@"LSBackgroundOnly"])) {
-                flags |= VEIN_META_FLAG_BACKGROUND_ONLY;
+                flags |= HEME_META_FLAG_BACKGROUND_ONLY;
             }
         }
 
@@ -184,7 +184,7 @@ uint32_t vein_mac_bundle_meta(const uint8_t *path, size_t path_len,
     }
 }
 
-int32_t vein_mac_launch_or_focus(const uint8_t *path, size_t path_len,
+int32_t heme_mac_launch_or_focus(const uint8_t *path, size_t path_len,
                                  const uint8_t *bundle_id, size_t bundle_id_len) {
     @autoreleasepool {
         NSString *nsPath = ns_string_from_bytes(path, path_len);
@@ -238,7 +238,7 @@ int32_t vein_mac_launch_or_focus(const uint8_t *path, size_t path_len,
     }
 }
 
-int32_t vein_mac_reveal_in_finder(const uint8_t *path, size_t path_len) {
+int32_t heme_mac_reveal_in_finder(const uint8_t *path, size_t path_len) {
     @autoreleasepool {
         NSString *nsPath = ns_string_from_bytes(path, path_len);
         if (!nsPath) {
@@ -253,7 +253,7 @@ int32_t vein_mac_reveal_in_finder(const uint8_t *path, size_t path_len) {
     }
 }
 
-int32_t vein_mac_is_running(const uint8_t *bundle_id, size_t bundle_id_len) {
+int32_t heme_mac_is_running(const uint8_t *bundle_id, size_t bundle_id_len) {
     @autoreleasepool {
         NSString *nsBid = ns_string_from_bytes(bundle_id, bundle_id_len);
         if (!nsBid || nsBid.length == 0) {
@@ -270,7 +270,7 @@ int32_t vein_mac_is_running(const uint8_t *bundle_id, size_t bundle_id_len) {
     }
 }
 
-size_t vein_mac_running_bundle_ids(uint8_t *out_buf, size_t out_cap) {
+size_t heme_mac_running_bundle_ids(uint8_t *out_buf, size_t out_cap) {
     if (!out_buf || out_cap == 0) {
         return 0;
     }
@@ -308,27 +308,27 @@ static bool running_in_app_bundle(void) {
 
 static int32_t map_sm_status(SMAppServiceStatus st) {
     switch (st) {
-        case SMAppServiceStatusNotRegistered:    return VEIN_LOGIN_DISABLED;
-        case SMAppServiceStatusEnabled:          return VEIN_LOGIN_ENABLED;
-        case SMAppServiceStatusRequiresApproval: return VEIN_LOGIN_REQUIRES_APPROVAL;
-        case SMAppServiceStatusNotFound:         return VEIN_LOGIN_DISABLED;
-        default:                                 return VEIN_LOGIN_ERROR;
+        case SMAppServiceStatusNotRegistered:    return HEME_LOGIN_DISABLED;
+        case SMAppServiceStatusEnabled:          return HEME_LOGIN_ENABLED;
+        case SMAppServiceStatusRequiresApproval: return HEME_LOGIN_REQUIRES_APPROVAL;
+        case SMAppServiceStatusNotFound:         return HEME_LOGIN_DISABLED;
+        default:                                 return HEME_LOGIN_ERROR;
     }
 }
 
-int32_t vein_mac_login_item_status(void) {
+int32_t heme_mac_login_item_status(void) {
     @autoreleasepool {
         if (!running_in_app_bundle()) {
-            return VEIN_LOGIN_REQUIRES_APP_BUNDLE;
+            return HEME_LOGIN_REQUIRES_APP_BUNDLE;
         }
         return map_sm_status([SMAppService mainAppService].status);
     }
 }
 
-int32_t vein_mac_set_login_item(int32_t enabled) {
+int32_t heme_mac_set_login_item(int32_t enabled) {
     @autoreleasepool {
         if (!running_in_app_bundle()) {
-            return VEIN_LOGIN_REQUIRES_APP_BUNDLE;
+            return HEME_LOGIN_REQUIRES_APP_BUNDLE;
         }
         SMAppService *svc = [SMAppService mainAppService];
         NSError *err = nil;
@@ -337,22 +337,22 @@ int32_t vein_mac_set_login_item(int32_t enabled) {
         if (!ok) {
             SMAppServiceStatus st = svc.status;
             if (st == SMAppServiceStatusRequiresApproval) {
-                return VEIN_LOGIN_REQUIRES_APPROVAL;
+                return HEME_LOGIN_REQUIRES_APPROVAL;
             }
-            return VEIN_LOGIN_ERROR;
+            return HEME_LOGIN_ERROR;
         }
         return map_sm_status(svc.status);
     }
 }
 
-typedef struct VeinWatchCtx {
+typedef struct HemeWatchCtx {
     FSEventStreamRef stream;
     dispatch_queue_t queue;
     int              pipe_rd;
     int              pipe_wr;
-} VeinWatchCtx;
+} HemeWatchCtx;
 
-static void vein_watch_cb(ConstFSEventStreamRef streamRef,
+static void heme_watch_cb(ConstFSEventStreamRef streamRef,
                           void *clientCallBackInfo,
                           size_t numEvents,
                           void *eventPaths,
@@ -365,7 +365,7 @@ static void vein_watch_cb(ConstFSEventStreamRef streamRef,
     if (numEvents == 0 || !clientCallBackInfo) {
         return;
     }
-    VeinWatchCtx *ctx = (VeinWatchCtx *)clientCallBackInfo;
+    HemeWatchCtx *ctx = (HemeWatchCtx *)clientCallBackInfo;
     uint8_t byte = 1u;
     ssize_t rc = write(ctx->pipe_wr, &byte, 1u);
     (void)rc;
@@ -383,7 +383,7 @@ static bool set_nonblock_cloexec(int fd) {
     return true;
 }
 
-uint64_t vein_mac_watch_start(const uint8_t *paths_nul, size_t len, int32_t *out_pipe_fd) {
+uint64_t heme_mac_watch_start(const uint8_t *paths_nul, size_t len, int32_t *out_pipe_fd) {
     if (out_pipe_fd) {
         *out_pipe_fd = -1;
     }
@@ -425,7 +425,7 @@ uint64_t vein_mac_watch_start(const uint8_t *paths_nul, size_t len, int32_t *out
             return 0u;
         }
 
-        VeinWatchCtx *ctx = (VeinWatchCtx *)calloc(1u, sizeof(VeinWatchCtx));
+        HemeWatchCtx *ctx = (HemeWatchCtx *)calloc(1u, sizeof(HemeWatchCtx));
         if (!ctx) {
             close(fds[0]);
             close(fds[1]);
@@ -437,7 +437,7 @@ uint64_t vein_mac_watch_start(const uint8_t *paths_nul, size_t len, int32_t *out
         dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0
         );
-        ctx->queue = dispatch_queue_create("com.xchrisbailey.vein.fsevents", attr);
+        ctx->queue = dispatch_queue_create("com.xchrisbailey.heme.fsevents", attr);
 
         FSEventStreamContext sctx = {
             .version = 0,
@@ -450,7 +450,7 @@ uint64_t vein_mac_watch_start(const uint8_t *paths_nul, size_t len, int32_t *out
             kFSEventStreamCreateFlagFileEvents | kFSEventStreamCreateFlagNoDefer;
         ctx->stream = FSEventStreamCreate(
             kCFAllocatorDefault,
-            vein_watch_cb,
+            heme_watch_cb,
             &sctx,
             (__bridge CFArrayRef)dirs,
             kFSEventStreamEventIdSinceNow,
@@ -482,7 +482,7 @@ uint64_t vein_mac_watch_start(const uint8_t *paths_nul, size_t len, int32_t *out
     }
 }
 
-void vein_mac_watch_drain(int32_t pipe_fd) {
+void heme_mac_watch_drain(int32_t pipe_fd) {
     if (pipe_fd < 0) {
         return;
     }
@@ -498,11 +498,11 @@ void vein_mac_watch_drain(int32_t pipe_fd) {
     }
 }
 
-void vein_mac_watch_stop(uint64_t handle) {
+void heme_mac_watch_stop(uint64_t handle) {
     if (handle == 0u) {
         return;
     }
-    VeinWatchCtx *ctx = (VeinWatchCtx *)(uintptr_t)handle;
+    HemeWatchCtx *ctx = (HemeWatchCtx *)(uintptr_t)handle;
     if (ctx->stream) {
         FSEventStreamStop(ctx->stream);
         FSEventStreamInvalidate(ctx->stream);
@@ -524,7 +524,7 @@ void vein_mac_watch_stop(uint64_t handle) {
     free(ctx);
 }
 
-@interface VeinMenuBarController : NSObject
+@interface HemeMenuBarController : NSObject
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, assign) int pipeRd;
 @property (nonatomic, assign) int pipeWr;
@@ -534,7 +534,7 @@ void vein_mac_watch_stop(uint64_t handle) {
 - (void)onQuit:(id)sender;
 @end
 
-@implementation VeinMenuBarController
+@implementation HemeMenuBarController
 - (void)emitAction:(uint8_t)code {
     if (self.pipeWr < 0) {
         return;
@@ -545,21 +545,21 @@ void vein_mac_watch_stop(uint64_t handle) {
 
 - (void)onOpen:(id)sender {
     (void)sender;
-    [self emitAction:(uint8_t)VEIN_MENU_ACT_OPEN];
+    [self emitAction:(uint8_t)HEME_MENU_ACT_OPEN];
 }
 
 - (void)onSettings:(id)sender {
     (void)sender;
-    [self emitAction:(uint8_t)VEIN_MENU_ACT_SETTINGS];
+    [self emitAction:(uint8_t)HEME_MENU_ACT_SETTINGS];
 }
 
 - (void)onQuit:(id)sender {
     (void)sender;
-    [self emitAction:(uint8_t)VEIN_MENU_ACT_QUIT];
+    [self emitAction:(uint8_t)HEME_MENU_ACT_QUIT];
 }
 @end
 
-uint64_t vein_mac_menubar_create(int32_t visible, int32_t *out_pipe_fd) {
+uint64_t heme_mac_menubar_create(int32_t visible, int32_t *out_pipe_fd) {
     if (out_pipe_fd) {
         *out_pipe_fd = -1;
     }
@@ -578,7 +578,7 @@ uint64_t vein_mac_menubar_create(int32_t visible, int32_t *out_pipe_fd) {
     }
 
     @autoreleasepool {
-        VeinMenuBarController *ctrl = [[VeinMenuBarController alloc] init];
+        HemeMenuBarController *ctrl = [[HemeMenuBarController alloc] init];
         if (!ctrl) {
             close(fds[0]);
             close(fds[1]);
@@ -597,7 +597,7 @@ uint64_t vein_mac_menubar_create(int32_t visible, int32_t *out_pipe_fd) {
         NSStatusBarButton *btn = item.button;
         if (btn) {
             NSImage *img = [NSImage imageWithSystemSymbolName:@"bolt.fill"
-                                     accessibilityDescription:@"Vein"];
+                                     accessibilityDescription:@"Heme"];
             if (img) {
                 NSImageSymbolConfiguration *symCfg =
                     [NSImageSymbolConfiguration configurationWithPointSize:14.0
@@ -610,13 +610,13 @@ uint64_t vein_mac_menubar_create(int32_t visible, int32_t *out_pipe_fd) {
                 btn.image = img;
                 btn.imagePosition = NSImageOnly;
             } else {
-                btn.title = @"V";
+                btn.title = @"H";
             }
-            btn.toolTip = @"Vein";
+            btn.toolTip = @"Heme";
         }
 
-        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Vein"];
-        NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"Open Vein"
+        NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Heme"];
+        NSMenuItem *openItem = [[NSMenuItem alloc] initWithTitle:@"Open Heme"
                                                           action:@selector(onOpen:)
                                                    keyEquivalent:@""];
         openItem.target = ctrl;
@@ -630,7 +630,7 @@ uint64_t vein_mac_menubar_create(int32_t visible, int32_t *out_pipe_fd) {
 
         [menu addItem:[NSMenuItem separatorItem]];
 
-        NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quit Vein"
+        NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"Quit Heme"
                                                           action:@selector(onQuit:)
                                                    keyEquivalent:@""];
         quitItem.target = ctrl;
@@ -644,21 +644,21 @@ uint64_t vein_mac_menubar_create(int32_t visible, int32_t *out_pipe_fd) {
     }
 }
 
-void vein_mac_menubar_set_visible(uint64_t handle, int32_t visible) {
+void heme_mac_menubar_set_visible(uint64_t handle, int32_t visible) {
     if (handle == 0u) {
         return;
     }
     @autoreleasepool {
-        VeinMenuBarController *ctrl = (__bridge VeinMenuBarController *)(void *)(uintptr_t)handle;
+        HemeMenuBarController *ctrl = (__bridge HemeMenuBarController *)(void *)(uintptr_t)handle;
         if (ctrl && ctrl.statusItem) {
             ctrl.statusItem.visible = (visible != 0);
         }
     }
 }
 
-int32_t vein_mac_menubar_poll_action(int32_t pipe_fd) {
+int32_t heme_mac_menubar_poll_action(int32_t pipe_fd) {
     if (pipe_fd < 0) {
-        return VEIN_MENU_ACT_NONE;
+        return HEME_MENU_ACT_NONE;
     }
     uint8_t byte = 0u;
     for (;;) {
@@ -669,17 +669,17 @@ int32_t vein_mac_menubar_poll_action(int32_t pipe_fd) {
         if (n < 0 && errno == EINTR) {
             continue;
         }
-        return VEIN_MENU_ACT_NONE;
+        return HEME_MENU_ACT_NONE;
     }
 }
 
-void vein_mac_menubar_destroy(uint64_t handle) {
+void heme_mac_menubar_destroy(uint64_t handle) {
     if (handle == 0u) {
         return;
     }
     @autoreleasepool {
-        VeinMenuBarController *ctrl =
-            (__bridge_transfer VeinMenuBarController *)(void *)(uintptr_t)handle;
+        HemeMenuBarController *ctrl =
+            (__bridge_transfer HemeMenuBarController *)(void *)(uintptr_t)handle;
         if (ctrl.statusItem) {
             [[NSStatusBar systemStatusBar] removeStatusItem:ctrl.statusItem];
             ctrl.statusItem = nil;

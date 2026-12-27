@@ -1,4 +1,4 @@
-namespace vein
+namespace heme
 
 test "config defaults and clamping" {
     let c = Config.default()
@@ -39,11 +39,11 @@ test "config corrupt toml falls back to defaults" {
 
 test "config save_to and load_from round-trip and preserve comments under MemFs" {
     provide { std.sys.MemFs } {
-        let path = "/cfg/vein/config.toml"
+        let path = "/cfg/heme/config.toml"
         let missing = Config.load_from(path)
         assert missing.hotkey == HotkeyChord.default()
 
-        std.sys.Fs.make_dir_all("/cfg/vein")?
+        std.sys.Fs.make_dir_all("/cfg/heme")?
         std.sys.write_text(
             path,
             "# keep my note\nhotkey = \"opt+space\"\ntheme = \"dark\"\n"

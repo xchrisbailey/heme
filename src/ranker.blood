@@ -1,4 +1,4 @@
-namespace vein
+namespace heme
 
 pub struct RankedResult {
     pub app_idx: u64
@@ -250,7 +250,7 @@ priv fn build_synthetic_catalog_250() -> AppIndex {
             alt,
             "/Applications/App${i}.app",
             "/Applications/App${i}.app",
-            "com.vein.bench.app${i}",
+            "com.heme.bench.app${i}",
             "Applications",
             1000i64 + i.to_i64(),
         ))
@@ -274,9 +274,9 @@ priv fn score_zero_alloc_check(
 test "ranker warm score_candidates performs zero heap allocations on 250 apps" {
     let idx = build_synthetic_catalog_250()
     let frec = FrecencyStore.new()
-    frec.record_launch("com.vein.bench.app0", 1000u64)
+    frec.record_launch("com.heme.bench.app0", 1000u64)
     let running: Set<str> = Set.new()
-    running.insert("com.vein.bench.app1")
+    running.insert("com.heme.bench.app1")
 
     let ranker = Ranker.new()
     ranker.score_candidates("saf", idx, frec, running, 1050u64)

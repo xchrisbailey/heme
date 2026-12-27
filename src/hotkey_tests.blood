@@ -1,4 +1,4 @@
-namespace vein
+namespace heme
 
 test "hotkey default is opt+space" {
     let d = HotkeyChord.default()

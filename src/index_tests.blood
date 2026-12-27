@@ -1,4 +1,4 @@
-namespace vein
+namespace heme
 
 priv fn fake_meta(
     display_name: str,
@@ -116,7 +116,7 @@ test "indexer diff detects added, removed, and modified bundles" {
 }
 
 test "indexer live macOS scan finds Finder and deduplicated Safari" {
-    provide { std.sys.Host, VeinMacSys, MacPlatformLive } {
+    provide { std.sys.Host, HemeMacSys, MacPlatformLive } {
         let idx = AppIndex.scan(Config.default())
         assert idx.apps.len() > 10u64
         let safari_count: u64 = 0u64

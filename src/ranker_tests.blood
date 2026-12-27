@@ -1,4 +1,4 @@
-namespace vein
+namespace heme
 
 priv fn test_sample_index() -> AppIndex {
     AppIndex {

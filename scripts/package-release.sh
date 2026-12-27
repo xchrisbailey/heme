@@ -4,9 +4,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="${VERSION:-0.1.0}"
 DIST_DIR="$ROOT/dist"
-APP_DIR="$DIST_DIR/Vein.app"
-ZIP_PATH="$DIST_DIR/Vein-${VERSION}-arm64.zip"
-DMG_PATH="$DIST_DIR/Vein-${VERSION}-arm64.dmg"
+APP_DIR="$DIST_DIR/Heme.app"
+ZIP_PATH="$DIST_DIR/Heme-${VERSION}-arm64.zip"
+DMG_PATH="$DIST_DIR/Heme-${VERSION}-arm64.dmg"
 
 "$ROOT/scripts/build-app.sh"
 
@@ -25,10 +25,10 @@ fi
 echo "==> Creating $DMG_PATH"
 STAGE_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGE_DIR"' EXIT
-cp -R "$APP_DIR" "$STAGE_DIR/Vein.app"
+cp -R "$APP_DIR" "$STAGE_DIR/Heme.app"
 ln -s /Applications "$STAGE_DIR/Applications"
 rm -f "$DMG_PATH"
-hdiutil create -volname "Vein" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null
+hdiutil create -volname "Heme" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null
 
 echo "==> SHA-256 checksums"
 shasum -a 256 "$ZIP_PATH" "$DMG_PATH"

@@ -1,4 +1,4 @@
-namespace vein
+namespace heme
 
 @derive(std.Json, Eq)
 pub struct FrecencyEntry {
@@ -18,7 +18,7 @@ pub struct FrecencyStore {
 
 pub fn frecency_path() -> str needs { std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? "."
-    "${home}/Library/Application Support/vein/frecency.json"
+    "${home}/Library/Application Support/heme/frecency.json"
 }
 
 pub fn now_epoch_s() -> u64 needs { std.sys.Clock } {

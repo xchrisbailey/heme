@@ -1,4 +1,4 @@
-namespace vein
+namespace heme
 
 pub const META_FLAG_UI_ELEMENT: u32 = 1u32
 pub const META_FLAG_BACKGROUND_ONLY: u32 = 2u32
@@ -16,24 +16,24 @@ pub struct RawBundleMeta {
     pub mtime_ns: i64 = 0i64
 }
 
-pub extern service VeinMacSys {
-    fn ping() -> i32 = "vein_mac_ping"
-    fn frontmost_pid() -> i32 = "vein_mac_frontmost_pid"
-    fn system_is_dark() -> i32 = "vein_mac_system_is_dark"
-    fn bundle_meta(path: [u8], mut out_buf: [u8], mut meta: RawBundleMeta) -> u32 = "vein_mac_bundle_meta"
-    fn launch_or_focus(path: [u8], bundle_id: [u8]) -> i32 = "vein_mac_launch_or_focus"
-    fn reveal_in_finder(path: [u8]) -> i32 = "vein_mac_reveal_in_finder"
-    fn is_running(bundle_id: [u8]) -> i32 = "vein_mac_is_running"
-    fn running_bundle_ids(mut out_buf: [u8]) -> u64 = "vein_mac_running_bundle_ids"
-    fn login_item_status() -> i32 = "vein_mac_login_item_status"
-    fn set_login_item(enabled: i32) -> i32 = "vein_mac_set_login_item"
-    fn watch_start(paths_nul: [u8], @ptr mut out_pipe_fd: [i32]) -> u64 = "vein_mac_watch_start"
-    fn watch_drain(pipe_fd: i32) = "vein_mac_watch_drain"
-    fn watch_stop(handle: u64) = "vein_mac_watch_stop"
-    fn menubar_create(visible: i32, @ptr mut out_pipe_fd: [i32]) -> u64 = "vein_mac_menubar_create"
-    fn menubar_set_visible(handle: u64, visible: i32) = "vein_mac_menubar_set_visible"
-    fn menubar_poll_action(pipe_fd: i32) -> i32 = "vein_mac_menubar_poll_action"
-    fn menubar_destroy(handle: u64) = "vein_mac_menubar_destroy"
+pub extern service HemeMacSys {
+    fn ping() -> i32 = "heme_mac_ping"
+    fn frontmost_pid() -> i32 = "heme_mac_frontmost_pid"
+    fn system_is_dark() -> i32 = "heme_mac_system_is_dark"
+    fn bundle_meta(path: [u8], mut out_buf: [u8], mut meta: RawBundleMeta) -> u32 = "heme_mac_bundle_meta"
+    fn launch_or_focus(path: [u8], bundle_id: [u8]) -> i32 = "heme_mac_launch_or_focus"
+    fn reveal_in_finder(path: [u8]) -> i32 = "heme_mac_reveal_in_finder"
+    fn is_running(bundle_id: [u8]) -> i32 = "heme_mac_is_running"
+    fn running_bundle_ids(mut out_buf: [u8]) -> u64 = "heme_mac_running_bundle_ids"
+    fn login_item_status() -> i32 = "heme_mac_login_item_status"
+    fn set_login_item(enabled: i32) -> i32 = "heme_mac_set_login_item"
+    fn watch_start(paths_nul: [u8], @ptr mut out_pipe_fd: [i32]) -> u64 = "heme_mac_watch_start"
+    fn watch_drain(pipe_fd: i32) = "heme_mac_watch_drain"
+    fn watch_stop(handle: u64) = "heme_mac_watch_stop"
+    fn menubar_create(visible: i32, @ptr mut out_pipe_fd: [i32]) -> u64 = "heme_mac_menubar_create"
+    fn menubar_set_visible(handle: u64, visible: i32) = "heme_mac_menubar_set_visible"
+    fn menubar_poll_action(pipe_fd: i32) -> i32 = "heme_mac_menubar_poll_action"
+    fn menubar_destroy(handle: u64) = "heme_mac_menubar_destroy"
 }
 
 @derive(Copy, Eq)
@@ -153,18 +153,18 @@ priv fn parse_nul_set(buf: [u8], total: u64) -> Set<str> {
     move out
 }
 
-pub layer MacPlatformLive: MacPlatform needs { VeinMacSys } {
+pub layer MacPlatformLive: MacPlatform needs { HemeMacSys } {
     fn frontmost_pid() -> i32 {
-        VeinMacSys.frontmost_pid()
+        HemeMacSys.frontmost_pid()
     }
     fn system_is_dark() -> bool {
-        VeinMacSys.system_is_dark() != 0
+        HemeMacSys.system_is_dark() != 0
     }
     fn bundle_meta(path: str) -> Option<BundleMeta> {
         let path_bytes = std.bytes.of_str(path)
         let out_buf: Vec<u8> = Vec.filled(8192u64, 0u8)
         let raw = RawBundleMeta {}
-        let ok = VeinMacSys.bundle_meta(path_bytes.view_of(), mut out_buf.items.slice_mut(0u64, 8192u64), mut raw)
+        let ok = HemeMacSys.bundle_meta(path_bytes.view_of(), mut out_buf.items.slice_mut(0u64, 8192u64), mut raw)
         if ok == 0u32 || (raw.flags & META_FLAG_VALID) == 0u32 {
             return .None
         }
@@ -181,22 +181,22 @@ pub layer MacPlatformLive: MacPlatform needs { VeinMacSys } {
     fn launch_or_focus(path: str, bundle_id: str) -> i32 {
         let pb = std.bytes.of_str(path)
         let bb = std.bytes.of_str(bundle_id)
-        VeinMacSys.launch_or_focus(pb.view_of(), bb.view_of())
+        HemeMacSys.launch_or_focus(pb.view_of(), bb.view_of())
     }
     fn reveal_in_finder(path: str) -> bool {
         let pb = std.bytes.of_str(path)
-        VeinMacSys.reveal_in_finder(pb.view_of()) != 0
+        HemeMacSys.reveal_in_finder(pb.view_of()) != 0
     }
     fn running_bundle_ids() -> Set<str> {
         let out_buf: Vec<u8> = Vec.filled(32768u64, 0u8)
-        let n = VeinMacSys.running_bundle_ids(mut out_buf.items.slice_mut(0u64, 32768u64))
+        let n = HemeMacSys.running_bundle_ids(mut out_buf.items.slice_mut(0u64, 32768u64))
         parse_nul_set(out_buf.view_of(), n)
     }
     fn login_item_status() -> LoginItemStatus {
-        LoginItemStatus.from_raw(VeinMacSys.login_item_status())
+        LoginItemStatus.from_raw(HemeMacSys.login_item_status())
     }
     fn set_login_item(enabled: bool) -> LoginItemStatus {
-        LoginItemStatus.from_raw(VeinMacSys.set_login_item(if enabled { 1 } else { 0 }))
+        LoginItemStatus.from_raw(HemeMacSys.set_login_item(if enabled { 1 } else { 0 }))
     }
     fn watch_start(dirs: [str]) -> Option<WatchHandle> {
         if dirs.is_empty() { return .None }
@@ -209,34 +209,34 @@ pub layer MacPlatformLive: MacPlatform needs { VeinMacSys } {
         }
         if packed.is_empty() { return .None }
         let pipe_out: Vec<i32> = [-1]
-        let handle = VeinMacSys.watch_start(packed.view_of(), mut pipe_out.items.slice_mut(0u64, 1u64))
+        let handle = HemeMacSys.watch_start(packed.view_of(), mut pipe_out.items.slice_mut(0u64, 1u64))
         if handle == 0u64 || pipe_out[0] < 0 {
             return .None
         }
         .Some(WatchHandle { raw: handle, pipe_fd: pipe_out[0] })
     }
     fn watch_drain(pipe_fd: i32) {
-        VeinMacSys.watch_drain(pipe_fd)
+        HemeMacSys.watch_drain(pipe_fd)
     }
     fn watch_stop(handle: WatchHandle) {
-        VeinMacSys.watch_stop(handle.raw)
+        HemeMacSys.watch_stop(handle.raw)
     }
     fn menubar_create(visible: bool) -> Option<MenuBarHandle> {
         let pipe_out: Vec<i32> = [-1]
-        let handle = VeinMacSys.menubar_create(if visible { 1 } else { 0 }, mut pipe_out.items.slice_mut(0u64, 1u64))
+        let handle = HemeMacSys.menubar_create(if visible { 1 } else { 0 }, mut pipe_out.items.slice_mut(0u64, 1u64))
         if handle == 0u64 || pipe_out[0] < 0 {
             return .None
         }
         .Some(MenuBarHandle { raw: handle, pipe_fd: pipe_out[0] })
     }
     fn menubar_set_visible(handle: MenuBarHandle, visible: bool) {
-        VeinMacSys.menubar_set_visible(handle.raw, if visible { 1 } else { 0 })
+        HemeMacSys.menubar_set_visible(handle.raw, if visible { 1 } else { 0 })
     }
     fn menubar_poll_action(pipe_fd: i32) -> MenuBarAction {
-        MenuBarAction.from_raw(VeinMacSys.menubar_poll_action(pipe_fd))
+        MenuBarAction.from_raw(HemeMacSys.menubar_poll_action(pipe_fd))
     }
     fn menubar_destroy(handle: MenuBarHandle) {
-        VeinMacSys.menubar_destroy(handle.raw)
+        HemeMacSys.menubar_destroy(handle.raw)
     }
 }
 
