@@ -85,9 +85,22 @@ pub fn LauncherState.new(
     }
 }
 
+pub fn has_active_query(q: str) -> bool {
+    for i in 0..q.len() {
+        let b = q.byte(i)
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            return true
+        }
+    }
+    false
+}
+
 pub fn compute_panel_height(state: LauncherState) -> f32 {
     if state.mode is .Settings { .. } {
         return SETTINGS_H_PT
+    }
+    if !has_active_query(state.query) {
+        return SEARCH_BAR_H_PT
     }
     let raw_rows = if state.results.is_empty() { 1u64 } else { state.results.len() }
     let rows = std.num.min(raw_rows, state.config.max_results)
@@ -117,6 +130,11 @@ pub fn LauncherState.rerank(
     frecency: FrecencyStore,
     now_s: u64,
 ) {
+    if !has_active_query(state.query) {
+        state.results.clear()
+        state.selected = 0u64
+        return
+    }
     ranker.rank_into(
         state.query,
         index,
