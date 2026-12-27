@@ -10,6 +10,8 @@ cask "heme" do
   depends_on macos: ">= :sequoia"
   depends_on arch: :arm64
 
+  auto_updates true
+
   app "Heme.app"
 
   zap trash: [
