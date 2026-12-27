@@ -78,6 +78,23 @@ Notarization submits and staples both `Heme.app` (inside the `.zip`) and the `.d
 
 A ready-to-publish Homebrew Cask template lives at [packaging/Casks/heme.rb](packaging/Casks/heme.rb) (with `auto_updates true`).
 
+## Automated GitHub Releases
+
+Bump `version` in [package.blood](package.blood) and merge to `main`. [.github/workflows/ci.yml](.github/workflows/ci.yml) runs `blood check`, `blood test`, `blood lint`, and `bash -n scripts/*.sh` on `macos-15`. Once CI succeeds on `main` and no `v<version>` tag exists yet, [.github/workflows/release.yml](.github/workflows/release.yml) builds `Heme.app` with Sparkle `2.11.1`, signs inside-out with Developer ID, notarizes and staples both the app and `.dmg`, generates and validates `appcast.xml`, verifies Gatekeeper and checksums, and publishes a full (non-prerelease) GitHub Release `v<version>` so Sparkle's `releases/latest/download/appcast.xml` feed updates automatically.
+
+PRs touching `.github/workflows/release.yml`, `scripts/**`, `packaging/**`, or `package.blood` run the full build/sign/notarize/appcast dry-run without publishing.
+
+Required GitHub Actions secrets:
+
+| Secret | Description |
+| --- | --- |
+| `CSC_LINK` | Base64-encoded Developer ID Application `.p12` certificate (team `5U2B7W5F39`) |
+| `CSC_KEY_PASSWORD` | Export password for the `.p12` |
+| `APPLE_API_KEY_P8` | Contents of the App Store Connect API `.p8` key |
+| `APPLE_API_KEY_ID` | App Store Connect API key ID |
+| `APPLE_API_ISSUER` | App Store Connect issuer UUID |
+| `SPARKLE_ED_PRIVATE_KEY` | Base64-encoded 32-byte Sparkle EdDSA private seed (matching the public key baked into [scripts/build-app.sh](scripts/build-app.sh)) |
+
 ## Default Keyboard Shortcuts
 
 | Shortcut | Action |
