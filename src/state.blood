@@ -22,6 +22,8 @@ pub enum LauncherMsg {
     CancelRecordHotkey
     ToggleLoginItem
     ToggleMenuBarIcon
+    ToggleAutoCheckUpdates
+    CheckForUpdates
     SelectTheme(u64)
     QuitRequested
 }
@@ -35,6 +37,8 @@ pub enum LauncherAction {
     RebindHotkey { pub chord: HotkeyChord }
     SetLoginItem { pub enabled: bool }
     SetMenuBarIcon { pub visible: bool }
+    SetAutoCheckUpdates { pub enabled: bool }
+    CheckForUpdates
     SaveConfig
     SaveFrecency
     UpdateTheme { pub theme: ui.tokens.Theme }
@@ -54,9 +58,32 @@ pub struct LauncherState {
     pub effective_theme: ui.tokens.Theme
     pub config: Config
     pub login_status: LoginItemStatus
+    pub updater_status: UpdaterStatus
+    pub app_version: str
+    pub settings_footer_text: str
     pub prewarm_paths: Vec<str>
     pub prewarm_active: bool
     pub hotkey_display: str
+}
+
+pub fn updater_unavailable_note(st: UpdaterStatus) -> str {
+    match st {
+        .Ready => ""
+        .RequiresAppBundle => "Updates require running Heme.app"
+        .FrameworkMissing => "Sparkle.framework is not bundled in this build"
+        .NotConfigured => "Updater not configured (missing feed URL or EdDSA key)"
+        .Error => "Could not initialize Sparkle updater"
+    }
+}
+
+pub fn LauncherState.set_app_version(mut state: LauncherState, move ver: str) {
+    if ver.is_empty() {
+        state.app_version = ""
+        state.settings_footer_text = "Config: ~/.config/heme/config.toml"
+    } else {
+        state.settings_footer_text = "Heme v${ver}  ·  ~/.config/heme/config.toml"
+        state.app_version = move ver
+    }
 }
 
 pub fn LauncherState.new(
@@ -79,6 +106,9 @@ pub fn LauncherState.new(
         effective_theme: eff
         config: move cfg
         login_status
+        updater_status: .RequiresAppBundle
+        app_version: ""
+        settings_footer_text: "Config: ~/.config/heme/config.toml"
         prewarm_paths: []
         prewarm_active: false
         hotkey_display: hk_disp
@@ -400,6 +430,28 @@ pub fn LauncherState.reduce(
                 .SetMenuBarIcon { visible: state.config.show_menu_bar_icon }
                 .SaveConfig
             ]
+        }
+        .ToggleAutoCheckUpdates => {
+            state.config.auto_check_updates = !state.config.auto_check_updates
+            [
+                .SetAutoCheckUpdates { enabled: state.config.auto_check_updates }
+                .SaveConfig
+            ]
+        }
+        .CheckForUpdates => {
+            if state.updater_status is .Ready {
+                state.visible = false
+                [
+                    .HidePanel { restore_pid: 0 }
+                    .CheckForUpdates
+                ]
+            } else {
+                state.mode = .Settings {
+                    recording_hotkey: false
+                    status_note: .Some(updater_unavailable_note(state.updater_status))
+                }
+                []
+            }
         }
         .SelectTheme(ix) => {
             let next_mode = theme_from_segment_index(ix)

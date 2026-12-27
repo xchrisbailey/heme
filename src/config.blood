@@ -33,6 +33,7 @@ pub struct Config {
     pub hotkey: HotkeyChord
     pub launch_at_login: bool
     pub show_menu_bar_icon: bool
+    pub auto_check_updates: bool
     pub theme: ThemeMode
     pub max_results: u64
     pub extra_dirs: Vec<str>
@@ -44,6 +45,7 @@ pub fn Config.default() -> Config {
         hotkey: HotkeyChord.default()
         launch_at_login: false
         show_menu_bar_icon: true
+        auto_check_updates: true
         theme: .System
         max_results: DEFAULT_MAX_RESULTS
         extra_dirs: []
@@ -98,6 +100,9 @@ pub fn Config.parse_toml(text: str) -> Config {
     if doc.get_bool("show_menu_bar_icon") is .Some(v) {
         cfg.show_menu_bar_icon = v
     }
+    if doc.get_bool("auto_check_updates") is .Some(v) {
+        cfg.auto_check_updates = v
+    }
     if doc.get_str("theme") is .Some(theme_str) {
         if ThemeMode.parse(theme_str) is .Some(mode) {
             cfg.theme = mode
@@ -126,11 +131,12 @@ priv fn render_default_toml(cfg: Config) -> str {
     let hk = cfg.hotkey.to_canonical()
     let login = if cfg.launch_at_login { "true" } else { "false" }
     let menubar = if cfg.show_menu_bar_icon { "true" } else { "false" }
+    let auto_upd = if cfg.auto_check_updates { "true" } else { "false" }
     let theme = cfg.theme.to_str()
     let mr = cfg.max_results
     let extra = format_str_array_toml(cfg.extra_dirs.view_of())
     let excl = format_str_array_toml(cfg.excluded_apps.view_of())
-    "# Heme configuration\nhotkey = \"${hk}\"\nlaunch_at_login = ${login}\nshow_menu_bar_icon = ${menubar}\ntheme = \"${theme}\"\nmax_results = ${mr}\nextra_dirs = ${extra}\nexcluded_apps = ${excl}\n"
+    "# Heme configuration\nhotkey = \"${hk}\"\nlaunch_at_login = ${login}\nshow_menu_bar_icon = ${menubar}\nauto_check_updates = ${auto_upd}\ntheme = \"${theme}\"\nmax_results = ${mr}\nextra_dirs = ${extra}\nexcluded_apps = ${excl}\n"
 }
 
 pub fn Config.load_from(path: str) -> Config needs { std.sys.Fs } {
@@ -159,6 +165,7 @@ pub fn Config.save_to(cfg: Config, path: str) needs { std.sys.Fs } fails { std.s
     }
     let login_raw = if cfg.launch_at_login { "true" } else { "false" }
     let menubar_raw = if cfg.show_menu_bar_icon { "true" } else { "false" }
+    let auto_upd_raw = if cfg.auto_check_updates { "true" } else { "false" }
     let max_raw = std.text.show(cfg.max_results)
     let extra_raw = format_str_array_toml(cfg.extra_dirs.view_of())
     let excl_raw = format_str_array_toml(cfg.excluded_apps.view_of())
@@ -166,6 +173,7 @@ pub fn Config.save_to(cfg: Config, path: str) needs { std.sys.Fs } fails { std.s
         .Set { path: "hotkey", raw_value: cfg.hotkey.to_canonical(), as_string: true }
         .Set { path: "launch_at_login", raw_value: login_raw, as_string: false }
         .Set { path: "show_menu_bar_icon", raw_value: menubar_raw, as_string: false }
+        .Set { path: "auto_check_updates", raw_value: auto_upd_raw, as_string: false }
         .Set { path: "theme", raw_value: cfg.theme.to_str(), as_string: true }
         .Set { path: "max_results", raw_value: max_raw, as_string: false }
         .Set { path: "extra_dirs", raw_value: extra_raw, as_string: false }

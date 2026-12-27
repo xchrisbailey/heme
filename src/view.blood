@@ -262,6 +262,16 @@ priv fn login_status_caption(st: LoginItemStatus) -> str {
     }
 }
 
+priv fn updater_status_caption(st: UpdaterStatus) -> str {
+    match st {
+        .Ready => "Automatically check for new releases via Sparkle"
+        .RequiresAppBundle => "Updates are available in Heme.app bundle"
+        .FrameworkMissing => "Sparkle.framework not bundled in this build"
+        .NotConfigured => "Feed URL or EdDSA public key not configured"
+        .Error => "Updater failed to initialize"
+    }
+}
+
 priv fn draw_settings_mode(
     app: LauncherApp,
     pal: HemePalette,
@@ -413,6 +423,37 @@ priv fn draw_settings_mode(
             )
         }
 
+        // Automatic Updates row
+        v.row("upd_row", ui.Box {
+            w: .Fill
+            h: .Hug
+            align: .Center
+            justify: .SpaceBetween
+        }) { mut v =>
+            v.col("upd_lbls", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("upd_t", "Automatic Updates", label_style)
+                v.text("upd_s", updater_status_caption(app.state.updater_status), sub_style)
+            }
+            v.row("upd_ctrls", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                ui.kit.button(
+                    mut v,
+                    "upd_check_btn",
+                    "Check Now",
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                    theme,
+                    .CheckForUpdates,
+                )
+                ui.kit.switch(
+                    mut v,
+                    "upd_sw",
+                    "Automatic Updates",
+                    app.state.config.auto_check_updates,
+                    .ToggleAutoCheckUpdates,
+                    theme,
+                )
+            }
+        }
+
         // Appearance row
         let theme_labels: Vec<str> = ["System", "Dark", "Light"]
         v.row("theme_row", ui.Box {
@@ -450,7 +491,7 @@ priv fn draw_settings_mode(
         justify: .SpaceBetween
         pad: ui.Insets.xy(18.0, 0.0)
     }) { mut v =>
-        v.text("cfg_hint", "Config: ~/.config/heme/config.toml", sub_style)
+        v.text("cfg_hint", app.state.settings_footer_text, sub_style)
         ui.kit.button(
             mut v,
             "quit_btn",

@@ -23,10 +23,18 @@ typedef struct HemeBundleMeta {
 #define HEME_LOGIN_REQUIRES_APP_BUNDLE 3
 
 // Menu bar status item action codes returned by heme_mac_menubar_poll_action.
-#define HEME_MENU_ACT_NONE     0
-#define HEME_MENU_ACT_OPEN     1
-#define HEME_MENU_ACT_SETTINGS 2
-#define HEME_MENU_ACT_QUIT     3
+#define HEME_MENU_ACT_NONE          0
+#define HEME_MENU_ACT_OPEN          1
+#define HEME_MENU_ACT_SETTINGS      2
+#define HEME_MENU_ACT_QUIT          3
+#define HEME_MENU_ACT_CHECK_UPDATES 4
+
+// Auto-updater status codes returned by heme_mac_updater_init / heme_mac_updater_status.
+#define HEME_UPDATE_ERROR               (-1)
+#define HEME_UPDATE_READY                 0
+#define HEME_UPDATE_REQUIRES_APP_BUNDLE   1
+#define HEME_UPDATE_FRAMEWORK_MISSING     2
+#define HEME_UPDATE_NOT_CONFIGURED        3
 
 int32_t  heme_mac_ping(void);
 int32_t  heme_mac_frontmost_pid(void);
@@ -48,5 +56,11 @@ uint64_t heme_mac_menubar_create(int32_t visible, int32_t *out_pipe_fd);
 void     heme_mac_menubar_set_visible(uint64_t handle, int32_t visible);
 int32_t  heme_mac_menubar_poll_action(int32_t pipe_fd);
 void     heme_mac_menubar_destroy(uint64_t handle);
+int32_t  heme_mac_updater_init(int32_t auto_check);
+int32_t  heme_mac_updater_status(void);
+int32_t  heme_mac_updater_check(void);
+int32_t  heme_mac_updater_set_auto_check(int32_t enabled);
+int32_t  heme_mac_updater_get_auto_check(void);
+size_t   heme_mac_app_version(uint8_t *out_buf, size_t out_cap);
 
 #endif
