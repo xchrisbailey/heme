@@ -1,6 +1,6 @@
 # Vein
 
-A dead-fast, native-feeling macOS application launcher written in [Blood](https://blood-lang.org/) (`0.0.23`) using Blood's GPU-accelerated `pkg/ui` library.
+A dead-fast, native-feeling macOS application launcher written in [Blood](https://blood-lang.org/) (`0.0.25`) using Blood's GPU-accelerated `pkg/ui` library.
 
 - **Liquid Glass / Vibrancy overlay:** Non-activating borderless `FloatingPanel` that appears over any Space (including fullscreen apps) via `NSGlassEffectView` / `NSVisualEffectView`.
 - **Sub-millisecond search:** Warm, zero-alloc-per-candidate fuzzy + frecency ranker (`~1 µs` median over 250 apps via `blood bench`) backed by `pkg/fuzzy`.
@@ -11,7 +11,7 @@ A dead-fast, native-feeling macOS application launcher written in [Blood](https:
 ## Requirements
 
 - macOS 15+ on Apple Silicon (`arm64`)
-- Blood `0.0.23` (`~/.blood/bin/blood`)
+- Blood `0.0.25` (`~/.blood/bin/blood`)
 - Xcode Command Line Tools
 
 ## Development
