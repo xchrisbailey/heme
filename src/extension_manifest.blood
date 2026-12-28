@@ -5,6 +5,8 @@ pub enum RuntimeKind {
     Lua
     TypeScript
     Exec
+    /// Compiled into Heme itself; only extensions that ship with the app may use it.
+    Builtin
 }
 
 @derive(Copy, Eq)
@@ -58,6 +60,13 @@ pub struct ExtensionManifest {
     pub build: str
     pub commands: Vec<CommandSpec>
     pub dir: str
+    pub bundled: bool = false
+}
+
+/// The folder name used to remember that an extension is on. A bundled extension moves with the app,
+/// so its real path would switch it off again after the app is moved.
+pub fn ExtensionManifest.store_dir(m: ExtensionManifest) -> str {
+    if m.bundled { "bundled:${m.id}" } else { m.dir.clone() }
 }
 
 pub struct ManifestError {
@@ -276,6 +285,8 @@ pub fn parse_manifest(text: str, folder: str, dir: str) -> ExtensionManifest fai
         .TypeScript
     } else if runtime_str == "exec" {
         .Exec
+    } else if runtime_str == "builtin" {
+        .Builtin
     } else {
         fail ext_manifest_err(folder, dir, "runtime \"${runtime_str}\" is not supported; use \"lua\", \"typescript\" or \"exec\"")
     }
@@ -309,8 +320,8 @@ pub fn parse_manifest(text: str, folder: str, dir: str) -> ExtensionManifest fai
 
     let build = ext_optional_str(doc, "build", "build", loc)? ?? ""
 
-    let entry = ext_required_str(doc, "entry", "entry", loc)?
-    let entry_problem = ext_rel_path_problem(entry)
+    let entry = if runtime is .Builtin { "" } else { ext_required_str(doc, "entry", "entry", loc)? }
+    let entry_problem = if runtime is .Builtin { "" } else { ext_rel_path_problem(entry) }
     if !entry_problem.is_empty() {
         fail ext_manifest_err(folder, dir, "entry ${entry_problem}; entries must be relative paths inside the extension folder")
     }
@@ -436,7 +447,7 @@ priv enum ExtScanOutcome {
     Failed { error: ManifestError }
 }
 
-priv fn ext_scan_folder(folder: str, dir: str) -> ExtScanOutcome needs { std.sys.Fs } {
+priv fn ext_scan_folder(folder: str, dir: str, bundled: bool) -> ExtScanOutcome needs { std.sys.Fs } {
     let manifest_path = join_path(dir, "extension.toml")
     let exists = std.sys.Fs.exists(manifest_path) catch { std.sys.IoError { .. } => false }
     if !exists {
@@ -455,6 +466,13 @@ priv fn ext_scan_folder(folder: str, dir: str) -> ExtScanOutcome needs { std.sys
     let manifest = parse_manifest(text, folder, dir) catch {
         ManifestError { message, .. } => return .Failed {
             error: ext_manifest_err(folder, dir, message)
+        }
+    }
+    manifest.bundled = bundled
+    if manifest.runtime is .Builtin {
+        if bundled { return .Loaded { manifest } }
+        return .Failed {
+            error: ext_manifest_err(folder, dir, "runtime \"builtin\" is only for extensions that ship with Heme; use \"lua\", \"typescript\" or \"exec\"")
         }
     }
     let entry_path = join_path(dir, manifest.entry)
@@ -487,6 +505,39 @@ priv fn ext_scan_folder(folder: str, dir: str) -> ExtScanOutcome needs { std.sys
 }
 
 pub fn scan_extensions(root: str) -> ExtensionScan needs { std.sys.Fs } {
+    scan_extension_root(root, false)
+}
+
+/// Where the extensions that ship with Heme live, or "" when there are none (a bare development binary).
+pub fn bundled_extensions_root() -> str needs { std.sys.Env, MacPlatform } {
+    if std.sys.Env.var("HEME_BUNDLED_EXTENSIONS") is .Some(dir) && !dir.is_empty() {
+        return dir.clone()
+    }
+    let res = MacPlatform.resource_dir()
+    if res.is_empty() { "" } else { join_path(res, "extensions") }
+}
+
+/// Scans both roots. A folder the user made hides the bundled extension with the same id, even when it
+/// is broken, so their error is shown instead of the original quietly coming back.
+pub fn scan_all_extensions(bundled_root: str, user_root: str) -> ExtensionScan needs { std.sys.Fs } {
+    let user = scan_extensions(user_root)
+    if bundled_root.is_empty() { return move user }
+    let taken: Set<str> = Set.new()
+    for m in user.loaded { taken.insert(m.id.clone()) }
+    for e in user.failed { taken.insert(e.id.clone()) }
+    let shipped = scan_extension_root(bundled_root, true)
+    for m in move shipped.loaded {
+        if !taken.contains(m.id) { user.loaded.push(m) }
+    }
+    for e in move shipped.failed {
+        if !taken.contains(e.id) { user.failed.push(e) }
+    }
+    user.loaded.sort_by { a, b => compare_str_asc(a.id, b.id) }
+    user.failed.sort_by { a, b => compare_str_asc(a.id, b.id) }
+    move user
+}
+
+priv fn scan_extension_root(root: str, bundled: bool) -> ExtensionScan needs { std.sys.Fs } {
     let loaded: Vec<ExtensionManifest> = []
     let failed: Vec<ManifestError> = []
     let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(root)?) } catch {
@@ -515,7 +566,7 @@ pub fn scan_extensions(root: str) -> ExtensionScan needs { std.sys.Fs } {
         if !is_dir {
             continue
         }
-        let outcome = ext_scan_folder(entry.name, child)
+        let outcome = ext_scan_folder(entry.name, child, bundled)
         match outcome {
             .Loaded { manifest } => loaded.push(manifest)
             .Failed { error } => failed.push(error)

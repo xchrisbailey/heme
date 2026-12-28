@@ -18,6 +18,7 @@ A dead-fast, native-feeling macOS application launcher written in [Blood](https:
 
 An extension is a folder in `~/.config/heme/extensions/` with an `extension.toml` manifest and some code. It adds commands to search, and each command can show a list, a detail page or a form that Heme draws itself. Write one in Lua (built in, nothing to install), TypeScript (Bun, Node or Deno) or as any executable.
 
+- **Built in:** Kill Process, Google Chrome, Homebrew, Visual Studio Code (and Cursor) and GitHub [ship with Heme](docs/extensions.md#built-in-extensions). Turn on the ones you want in **Settings → Extensions**.
 - **Get started:** [docs/extensions.md](docs/extensions.md) goes from an empty folder to a working command. The [protocol](docs/extensions/protocol.md) and the [Lua API](docs/extensions/lua.md) have their own pages.
 - **Examples:** [bookmarks in Lua](examples/lua-bookmarks), [GitHub search in TypeScript](examples/typescript-github) and [unit conversion in Blood](examples/blood-units).
 - **Trust:** an extension runs with your full access to files and apps. There is no sandbox, so a new one stays off until you turn it on in **Settings → Extensions**.
@@ -158,6 +159,9 @@ Frecency data is persisted at `~/Library/Application Support/heme/frecency.json`
 9. Type quickly in **Search GitHub Repositories** — confirm no flicker and no stale rows.
 10. Press `Esc` through nested extension views — confirm each step goes back one view and focus returns to the previous app.
 11. With VoiceOver on, read an extension list, a detail page and a form.
-12. Run an extension that calls `osascript` against another app — confirm macOS asks for permission on Heme's behalf. If it is refused without asking, add `NSAppleEventsUsageDescription` to `packaging/Info.plist.in`.
+12. Turn on **Google Chrome** and open **Search Chrome Tabs** — confirm macOS asks once for permission on Heme's behalf, then switch to a tab and close one. Refuse the permission and confirm the page explains how to allow it.
 13. Focus a password field in an extension form, then click another app — confirm secure keyboard entry turns on and off again (`ioreg -l -w 0 | grep SecureInput`).
-14. Update Heme through the built-in updater — confirm extensions still start.
+14. Update Heme through the built-in updater — confirm extensions still start and built-in ones stay on.
+15. Open **Search Chrome History** without Full Disk Access, follow the page's steps, and confirm history and bookmarks then load.
+16. Install and uninstall a small package from **Search Homebrew** — confirm Terminal opens and runs `brew`.
+17. Quit an app from **Kill Process**, and open a recent project from **Open Recent in VS Code**.

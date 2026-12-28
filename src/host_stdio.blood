@@ -1,0 +1,250 @@
+namespace heme
+
+// The stdin and stdout side of the extension protocol, shared by the Lua host and the extensions
+// compiled into Heme.
+
+pub struct HostStep {
+    pub lines: Vec<str>
+    pub exit: bool
+}
+
+pub enum HostLine {
+    Request { request: jsonrpc.Request }
+    Notification { method: str }
+    Answer { line: str }
+    Skip
+}
+
+/// Classifies one stdin line. Text that is not JSON is logged and skipped, as the protocol asks.
+pub fn read_host_line(line: [u8]) -> HostLine needs { std.sys.Stdio } {
+    let end = trim_line_end(line)
+    if end == 0u64 {
+        return .Skip
+    }
+    if end > MAX_MESSAGE_BYTES {
+        std.sys.Stdio.eprintln("heme: extension protocol line is larger than 4 MiB")
+        return .Skip
+    }
+    let incoming: jsonrpc.Incoming = try {
+        jsonrpc.parse_incoming_bytes(line[0u64..end])?
+    } catch {
+        jsonrpc.Error { .. } => {
+            std.sys.Stdio.eprintln("heme: extension host ignoring invalid JSON (${end} bytes)")
+            return .Skip
+        }
+    }
+    match move incoming {
+        .Single { item } => match move item {
+            .Request { request } => .Request { request }
+            .Notification { notification } => .Notification { method: notification.method }
+            .Invalid { id, error } => .Answer { line: encode_error_line(id, error.code, error.message) }
+        }
+        .Batch { .. } => {
+            std.sys.Stdio.eprintln("heme: extension host ignoring batch request")
+            .Skip
+        }
+    }
+}
+
+/// Reads protocol lines from stdin until the host asks to exit or stdin closes. A final line without a
+/// newline still counts, and a line over the message limit is dropped rather than buffered.
+pub fn run_protocol_stdio(on_line: |[u8]| -> HostStep) -> u8 needs { std.sys.Stdio } {
+    let chunk = std.bytes.Bytes.with_capacity(65_536u64)
+    let line = std.bytes.Bytes.with_capacity(512u64)
+    let discarding = false
+    loop {
+        chunk.clear()
+        let n = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        if n == 0u64 {
+            break
+        }
+        let bytes = chunk.view_of()
+        let start = 0u64
+        let i = 0u64
+        while i < bytes.len() {
+            if bytes[i] == 10u8 {
+                if discarding {
+                    discarding = false
+                } else {
+                    let extra = i - start
+                    if line.len() + extra > MAX_MESSAGE_BYTES {
+                        line.clear()
+                        std.sys.Stdio.eprintln("heme: extension protocol line is larger than 4 MiB")
+                    } else {
+                        line.push_bytes(bytes[start..i])
+                        let step = on_line(line.view_of())
+                        line.clear()
+                        if !write_protocol_lines(step.lines) {
+                            return 1u8
+                        }
+                        if step.exit {
+                            return 0u8
+                        }
+                    }
+                }
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+        if start < bytes.len() && !discarding {
+            let extra = bytes.len() - start
+            if line.len() + extra > MAX_MESSAGE_BYTES {
+                line.clear()
+                discarding = true
+                std.sys.Stdio.eprintln("heme: extension protocol line is larger than 4 MiB")
+            } else {
+                line.push_bytes(bytes[start..bytes.len()])
+            }
+        }
+    }
+    if !discarding && line.len() > 0u64 {
+        let step = on_line(line.view_of())
+        let _ = write_protocol_lines(step.lines)
+    }
+    0u8
+}
+
+pub struct RpcErrorOut {
+    pub code: i32
+    pub message: str
+}
+
+pub struct InitParams {
+    pub extension_id: str
+    pub settings_json: str
+    pub data_dir: str
+    pub cache_dir: str
+}
+
+pub fn rpc_fail(code: i32, message: str) -> RpcErrorOut {
+    RpcErrorOut { code, message: message.clone() }
+}
+
+priv fn trim_line_end(line: [u8]) -> u64 {
+    let end = line.len()
+    while end > 0u64 && (line[end - 1u64] == 10u8 || line[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    end
+}
+
+priv fn write_protocol_lines(lines: Vec<str>) -> bool needs { std.sys.Stdio } {
+    for line in lines {
+        let bytes = std.bytes.of_str(line)
+        try {
+            std.sys.Stdio.write_out(bytes.view_of())?
+        } catch {
+            std.sys.IoError { .. } => return false
+        }
+    }
+    true
+}
+
+pub fn init_params(params: Option<str>) -> InitParams fails { RpcErrorOut } {
+    let raw = match params {
+        .Some(s) => s
+        .None => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params are missing")
+    }
+    let root = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params are not valid JSON")
+    }
+    if !root.is_object() {
+        fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params must be an object")
+    }
+    let api = match root.get_view("api") {
+        .None => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params.api is missing")
+        .Some(v) => match v.as_i64() {
+            .Some(n) => n
+            .None => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params.api must be an integer")
+        }
+    }
+    if api != PROTOCOL_API {
+        fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "unsupported api ${api}; this Heme supports api = ${PROTOCOL_API}")
+    }
+    let extension_id = init_opt_str(root, "extension_id")? ?? ""
+    let data_dir = init_opt_str(root, "data_dir")? ?? ""
+    let cache_dir = init_opt_str(root, "cache_dir")? ?? ""
+    let settings_json = init_opt_settings(root)?
+    InitParams { extension_id, settings_json, data_dir, cache_dir }
+}
+
+priv fn init_opt_str(root: std.json.Value, key: str) -> Option<str> fails { RpcErrorOut } {
+    match root.get_view(key) {
+        .None => .None
+        .Some(v) => if v.is_null() {
+            .None
+        } else {
+            match v.as_str() {
+                .Some(s) => .Some(s)
+                .None => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params.${key} must be a string")
+            }
+        }
+    }
+}
+
+priv fn init_opt_settings(root: std.json.Value) -> str fails { RpcErrorOut } {
+    match root.get_view("settings") {
+        .None => "{}"
+        .Some(v) => if v.is_null() {
+            "{}"
+        } else if v.is_object() {
+            std.json.Value.encode(v)
+        } else {
+            fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params.settings must be an object")
+        }
+    }
+}
+
+pub fn req_param_str(obj: std.json.Value, key: str) -> str fails { RpcErrorOut } {
+    match obj.get_view(key) {
+        .None => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params.${key} is missing")
+        .Some(v) => match v.as_str() {
+            .Some(s) => s
+            .None => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params.${key} must be a string")
+        }
+    }
+}
+
+priv fn encode_response_line(response: jsonrpc.Response) -> str {
+    let encoded = try {
+        jsonrpc.encode_response(response)?
+    } catch {
+        jsonrpc.Error { .. } => return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"internal error\"},\"id\":null}\n"
+    }
+    "${encoded}\n"
+}
+
+pub fn encode_error_line(id: jsonrpc.Id, code: i32, message: str) -> str {
+    let response = jsonrpc.Response.err(id.clone(), jsonrpc.RpcError { code, message: message.clone() })
+    encode_response_line(response)
+}
+
+pub fn encode_result_line(id: jsonrpc.Id, raw: str) -> str {
+    let response = try {
+        jsonrpc.Response.ok_raw(id.clone(), raw.clone())?
+    } catch {
+        jsonrpc.Error { .. } => return encode_error_line(jsonrpc.Id.Null, jsonrpc.ERR_INTERNAL_ERROR, "could not encode the result")
+    }
+    encode_response_line(response)
+}
+
+pub fn encode_result_checked_line(id: jsonrpc.Id, raw: str) -> str {
+    let response = try {
+        jsonrpc.Response.ok_raw(id.clone(), raw.clone())?
+    } catch {
+        jsonrpc.Error { .. } => return encode_error_line(id, jsonrpc.ERR_INTERNAL_ERROR, "could not encode the result")
+    }
+    let encoded = try {
+        jsonrpc.encode_response(response)?
+    } catch {
+        jsonrpc.Error { .. } => return encode_error_line(id, jsonrpc.ERR_INTERNAL_ERROR, "could not encode the result")
+    }
+    if encoded.len() > MAX_MESSAGE_BYTES {
+        return encode_error_line(id, jsonrpc.ERR_INTERNAL_ERROR, "reply is larger than 4 MiB")
+    }
+    "${encoded}\n"
+}

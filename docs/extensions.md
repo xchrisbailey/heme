@@ -2,6 +2,25 @@
 
 An extension is a folder with an `extension.toml` manifest and some code. It adds commands to Heme's search. Heme draws lists, detail pages and forms itself; the extension returns data. Each extension runs in its own child process, started the first time one of its commands is used, and talks to Heme with JSON-RPC 2.0 over stdin and stdout; the protocol is in [protocol.md](extensions/protocol.md). Lua extensions use the built-in Lua host described in [lua.md](extensions/lua.md).
 
+## Built-in extensions
+
+These ship inside Heme and are off until you turn them on in **Settings → Extensions**, where they are marked **Built in**. They follow the same rules as any other extension: a separate process, started on first use.
+
+| Extension | Commands (keyword) | Needs |
+|---|---|---|
+| Kill Process | Kill Process (`kill`) | — |
+| Google Chrome | Search Chrome Tabs (`tabs`), History (`history`), Bookmarks (`bookmarks`), New Incognito Window | Tabs: permission to control Chrome, which macOS asks for once. History and bookmarks: Full Disk Access for Heme. |
+| Homebrew | Search Homebrew (`brew`), Installed Homebrew Packages, Homebrew Upgrades | Homebrew |
+| Visual Studio Code | Open Recent in VS Code (`code`), in Cursor (`cursor`) | VS Code or Cursor |
+| GitHub | My Pull Requests (`prs`), Review Requests (`reviews`), My GitHub Issues (`issues`), GitHub Notifications, Search GitHub Repositories (`gh`) | The [GitHub CLI](https://cli.github.com), signed in with `gh auth login` |
+
+- **Kill Process:** Quit asks a process to stop, but an app closed this way does not offer to save open documents. Force Quit ends it at once. Processes owned by the system or another user cannot be stopped.
+- **Google Chrome:** Full Disk Access applies to Heme and to every extension you turn on. Leave it off if you only want tabs. The newest visits can be missing from history until Chrome writes them to its history file.
+- **Homebrew:** installs, upgrades and removals run in a Terminal window, so you can follow them and type a password. Search and upgrades use the package list from your last `brew update`.
+- **GitHub:** lists are kept for a minute; Refresh in the ⌘K menu loads them again.
+
+To change one, copy its folder from `Heme.app/Contents/Resources/extensions/` into your extensions folder. A folder with the same id there replaces the built-in extension and has to be turned on itself. This works for the two written in Lua (Visual Studio Code and GitHub); the others are compiled into Heme (`runtime = "builtin"`, which only shipped extensions can use).
+
 ## First Lua extension
 
 Make a folder at `~/.config/heme/extensions/hello` (or under `$XDG_CONFIG_HOME/heme/extensions/hello` if `XDG_CONFIG_HOME` is set).

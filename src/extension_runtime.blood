@@ -360,6 +360,13 @@ priv fn resolve_launch_within(manifest: ExtensionManifest, path: str, timeout_ns
             let args: Vec<str> = ["--extension-host", "lua", manifest.dir.clone()]
             LaunchSpec { program: self_program, args: move args, cwd: manifest.dir.clone(), path: path.clone() }
         }
+        .Builtin => {
+            let self_program = std.sys.Process.self_path() catch {
+                std.sys.IoError { .. } => fail launch_error("Could not find Heme's own executable to start this extension.")
+            }
+            let args: Vec<str> = ["--extension-host", "builtin", manifest.id.clone()]
+            LaunchSpec { program: self_program, args: move args, cwd: manifest.dir.clone(), path: path.clone() }
+        }
         .Exec => LaunchSpec {
             program: entry_path
             args: manifest.args.clone()

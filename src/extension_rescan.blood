@@ -285,7 +285,7 @@ pub fn rescan_extensions(
     appearance: str,
 ) needs { std.sys.Env, std.sys.Fs, MacPlatform } {
     refresh_config_settings(mut app)
-    let scan = scan_extensions(root)
+    let scan = scan_all_extensions(bundled_extensions_root(), root)
     rescan_with_scan(mut app, mut host, move scan, root, appearance)
 }
 

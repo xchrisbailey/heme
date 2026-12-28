@@ -1,0 +1,11 @@
+api = 1
+id = "kill-process"
+name = "Kill Process"
+description = "Find what is using your CPU and memory, and quit it"
+icon = "xmark.octagon"
+runtime = "builtin"
+
+[[commands]]
+id = "processes"
+title = "Kill Process"
+keyword = "kill"

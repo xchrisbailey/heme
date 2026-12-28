@@ -30,6 +30,8 @@
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Extensions you turn on, such as Google Chrome, use this to list and switch between another app's windows and tabs.</string>
     <key>BSparkleFeedURL</key>
     <string>@BSPARKLE_FEED_URL@</string>
     <key>BSparklePublicKey</key>

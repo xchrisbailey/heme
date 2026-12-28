@@ -684,3 +684,163 @@ priv fn decode_field(v: std.json.Value, path: str) -> ExtField fails { ProtocolE
     let required = opt_bool(v, "required", path, false)?
     ExtField { id, label, kind, value, placeholder, error, required, options }
 }
+
+/// Encodes a reply the way an extension sends it: the inverse of `decode_reply`.
+pub fn encode_reply(reply: ExtReply) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    if reply.view is .Some(view) {
+        w.key("view")
+        put_view(mut w, view)
+    }
+    if !reply.effects.is_empty() {
+        put_effects(mut w, reply.effects)
+    }
+    w.end_object()
+    w.finish()
+}
+
+priv fn put_opt_str(mut w: std.json.Writer, name: str, value: str) {
+    if !value.is_empty() { w.field_str(name, value) }
+}
+
+priv fn put_view(mut w: std.json.Writer, view: ExtViewData) {
+    w.begin_object()
+    match view {
+        .List { items, placeholder, empty, .. } => {
+            w.field_str("type", "list")
+            put_opt_str(mut w, "placeholder", placeholder)
+            put_opt_str(mut w, "empty", empty)
+            w.key("items")
+            w.begin_array()
+            for item in items {
+                w.begin_object()
+                w.field_str("id", item.id)
+                w.field_str("title", item.title)
+                put_opt_str(mut w, "subtitle", item.subtitle)
+                put_opt_str(mut w, "accessory", item.accessory)
+                put_opt_str(mut w, "icon", item.icon)
+                if !item.keywords.is_empty() {
+                    w.key("keywords")
+                    w.begin_array()
+                    for word in item.keywords { w.str(word) }
+                    w.end_array()
+                }
+                put_actions(mut w, item.actions)
+                w.end_object()
+            }
+            w.end_array()
+        }
+        .Detail { markdown, metadata, actions } => {
+            w.field_str("type", "detail")
+            w.field_str("markdown", markdown)
+            w.key("metadata")
+            w.begin_array()
+            for meta in metadata {
+                w.begin_object()
+                w.field_str("label", meta.label)
+                w.field_str("value", meta.value)
+                w.end_object()
+            }
+            w.end_array()
+            put_actions(mut w, actions)
+        }
+        .Form { id, fields, submit_title } => {
+            w.field_str("type", "form")
+            w.field_str("id", id)
+            w.field_str("submit_title", submit_title)
+            w.key("fields")
+            w.begin_array()
+            for field in fields { put_field(mut w, field) }
+            w.end_array()
+        }
+    }
+    w.end_object()
+}
+
+priv fn put_field(mut w: std.json.Writer, field: ExtField) {
+    w.begin_object()
+    w.field_str("id", field.id)
+    w.field_str("label", field.label)
+    w.field_str("type", match field.kind {
+        .Text => "text"
+        .Multiline => "multiline"
+        .Password => "password"
+        .Checkbox => "checkbox"
+        .Select => "select"
+    })
+    match field.value {
+        .Some(.Text(text)) => w.field_str("value", text)
+        .Some(.Checked(on)) => w.field_bool("value", on)
+        .None => ()
+    }
+    put_opt_str(mut w, "placeholder", field.placeholder)
+    put_opt_str(mut w, "error", field.error)
+    if field.required { w.field_bool("required", true) }
+    if !field.options.is_empty() {
+        w.key("options")
+        w.begin_array()
+        for option in field.options {
+            w.begin_object()
+            w.field_str("value", option.value)
+            w.field_str("title", option.title)
+            w.end_object()
+        }
+        w.end_array()
+    }
+    w.end_object()
+}
+
+priv fn put_actions(mut w: std.json.Writer, actions: Vec<ExtAction>) {
+    if actions.is_empty() { return }
+    w.key("actions")
+    w.begin_array()
+    for act in actions {
+        w.begin_object()
+        w.field_str("id", act.id)
+        w.field_str("title", act.title)
+        if act.effects is .Some(effects) { put_effects(mut w, effects) }
+        w.end_object()
+    }
+    w.end_array()
+}
+
+priv fn put_effects(mut w: std.json.Writer, effects: Vec<ExtEffect>) {
+    w.key("effects")
+    w.begin_array()
+    for effect in effects {
+        w.begin_object()
+        match effect {
+            .Open { target } => {
+                w.field_str("type", "open")
+                w.field_str("target", target)
+            }
+            .Reveal { path } => {
+                w.field_str("type", "reveal")
+                w.field_str("path", path)
+            }
+            .Copy { text } => {
+                w.field_str("type", "copy")
+                w.field_str("text", text)
+            }
+            .Toast { message, tone } => {
+                w.field_str("type", "toast")
+                w.field_str("message", message)
+                w.field_str("tone", match tone {
+                    .Info => "info"
+                    .Success => "success"
+                    .Error => "error"
+                })
+            }
+            .Push { view } => {
+                w.field_str("type", "push")
+                w.key("view")
+                put_view(mut w, view.view())
+            }
+            .Pop => w.field_str("type", "pop")
+            .Close => w.field_str("type", "close")
+        }
+        w.end_object()
+    }
+    w.end_array()
+}
