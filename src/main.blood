@@ -611,8 +611,17 @@ priv fn run_launcher() -> u8 needs {
                     }
                 } else if ev.kind == ui.engine.EV_FOCUS {
                     app.state.app_active = true
-                    if app.state.visible && ((app.state.mode is .Search) || (app.state.mode is .Extension)) && w.focused() != search_field_id() {
-                        focus_search_field(mut app, mut sh, mut w)
+                    if app.state.visible {
+                        match top_focus_target(app.state) {
+                            .Some(id) => if w.focused() != id {
+                                if id == search_field_id() {
+                                    focus_search_field(mut app, mut sh, mut w)
+                                } else {
+                                    focus_scene_field(mut app, mut sh, mut w, id)
+                                }
+                            },
+                            .None => ()
+                        }
                     }
                 } else if ev.kind == ui.engine.EV_KEY && (app.state.mode is .Settings { recording_hotkey: true, .. }) {
                     if ev.input(0.0, 0.0) is .Some(.Key { key, mods }) {

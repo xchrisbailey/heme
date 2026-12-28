@@ -907,7 +907,6 @@ test "form view draws labels, required marker, error live region, footer and dis
     let root = ui.key("root")
     let form = root.child("ext_form")
     assert fv_decl_text(w, form.child("form_header").child("ext_title")) == "New Issue"
-    assert fv_decl_text(w, form.child("form_header").child("form_title")) == "New Issue"
     let field0 = form.child("form_body").child("fields").index(0u64)
     assert fv_decl_text(w, field0.child("label_row").child("label")) == "Name *"
     assert fv_decl_text(w, form.child("footer").child("hints")) == EXT_FORM_SUBMIT_HINT
@@ -947,7 +946,15 @@ priv fn fv_take_request(mut app: LauncherApp) -> Option<ExtRequest> {
 }
 
 priv fn fv_step_key(mut w: ui.Scene<LauncherMsg>, mut app: LauncherApp, key: ui.KeyIn, mods: ui.Mods) {
-    w.input_with(mut app, .Key { key, mods }, draw_launcher, on_launcher_msg)
+    match key {
+        .Char { ch } => if !mods.cmd && !mods.ctrl && !mods.opt && !mods.shift {
+            let ev = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: ch.to_i32(), t_ns: 4u64 }
+            assert ui.engine.dispatch_host_event_with(ev, mut w, mut app, draw_launcher, on_launcher_msg)
+        } else {
+            w.input_with(mut app, .Key { key, mods }, draw_launcher, on_launcher_msg)
+        }
+        _ => w.input_with(mut app, .Key { key, mods }, draw_launcher, on_launcher_msg)
+    }
     ext_form_flush_ops(mut w, mut app)
 }
 
@@ -1377,7 +1384,7 @@ test "form password never leaks to drawing, accessibility, preedit or copy" {
     assert fv_field_value(app, 0u64) == ExtFieldValue.Text("")
 }
 
-test "wants_secure_input table requires visible active ready form with focused password" {
+test "wants_secure_input table requires visible active editable form with focused password" {
     let app = fv_app()
     let fields: Vec<ExtField> = [
         test_form_field("secret", "Secret", .Password, Option<ExtFieldValue>.None, false, "", []),
@@ -1408,15 +1415,17 @@ test "wants_secure_input table requires visible active ready form with focused p
     let _ = app.state.reduce(.ExtForm { msg: .FocusField { field: 0u64 } }, app.index, mut app.ranker, mut app.frecency, app.now_s)
     assert wants_secure_input(app.state)
 
-    // Loading/failed status and submitting turn it off.
+    // Loading and submitting turn it off; a failed editable form keeps it on.
     app.state.ext_views.views[0u64].status = .Loading
     assert !wants_secure_input(app.state)
     app.state.ext_views.views[0u64].status = .Failed { message: "", log_tail: "" }
-    assert !wants_secure_input(app.state)
+    assert wants_secure_input(app.state)
     app.state.ext_views.views[0u64].status = .Ready
     assert wants_secure_input(app.state)
     let _ = app.state.reduce(.ExtForm { msg: .Submit }, app.index, mut app.ranker, mut app.frecency, app.now_s)
     assert fv_submitting(app)
+    assert !wants_secure_input(app.state)
+    app.state.ext_views.views[0u64].status = .Ready
     assert !wants_secure_input(app.state)
 }
 
@@ -1756,4 +1765,331 @@ test "apply_secure_input toggles only on state changes and turns off on hide" {
         assert !on
     }
     std.hot.box_drop<FakeSecureInputLog>(log)
+}
+
+priv fn fv_feed_host(mut w: ui.Scene<LauncherMsg>, mut app: LauncherApp, ev: ui.engine.HostEvent) {
+    let ok = ui.engine.dispatch_host_event_with(ev, mut w, mut app, draw_launcher, on_launcher_msg)
+    assert ok
+    ext_form_flush_ops(mut w, mut app)
+}
+
+priv fn fv_feed_commit(mut w: ui.Scene<LauncherMsg>, mut app: LauncherApp, text: str, composed: bool) {
+    let ev = ui.engine.HostEvent {
+        kind: ui.engine.EV_COMMIT
+        mods: if composed { ui.engine.COMMIT_COMPOSED } else { 0u32 }
+        a: text.len.to_i32()
+        b: 0
+        t_ns: 5u64
+    }
+    let .Some(input) = ev.ime_input(text.clone()) else { assert false; return }
+    w.input_with(mut app, input, draw_launcher, on_launcher_msg)
+    ext_form_flush_ops(mut w, mut app)
+}
+
+priv fn fv_feed_text(mut w: ui.Scene<LauncherMsg>, mut app: LauncherApp, scalar: i32, mods: u32) {
+    fv_feed_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods, a: 0, b: scalar, t_ns: 4u64 })
+}
+
+priv fn fv_feed_key(mut w: ui.Scene<LauncherMsg>, mut app: LauncherApp, code: i32, mods: u32) {
+    fv_feed_host(mut w, mut app, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a: code, b: 0, t_ns: 6u64 })
+}
+
+priv fn fv_host_typing_matrix(kind: ExtFieldKind, want: str) {
+    let app = fv_app()
+    app.state.config.max_results = 8u64
+    let fields: Vec<ExtField> = [test_form_field("f", "F", kind, Option<ExtFieldValue>.None, false, "", [])]
+    let (w, _tok, shell, outline) = fv_open_scene_fields(mut app, fields)
+    // EV_TEXT printable scalar (with Option for accents), EV_TEXT space, Shift+letter, key repeat,
+    // repeated EV_KEY Space, an IME emoji commit, and Cmd/Ctrl chords that must do nothing.
+    fv_feed_text(mut w, mut app, 97, 0u32)
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("a")
+    fv_feed_text(mut w, mut app, 233, ui.engine.mac_mod_bits(ui.Mods { opt: true }))
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("aé")
+    fv_feed_text(mut w, mut app, 223, ui.engine.mac_mod_bits(ui.Mods { opt: true }))
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("aéß")
+    fv_feed_key(mut w, mut app, 32, 0u32)
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("aéß ")
+    fv_feed_text(mut w, mut app, 65, ui.engine.mac_mod_bits(ui.Mods { shift: true }))
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("aéß A")
+    fv_feed_text(mut w, mut app, 98, ui.engine.MOD_REPEAT)
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("aéß Ab")
+    fv_feed_text(mut w, mut app, 98, ui.engine.MOD_REPEAT)
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("aéß Abb")
+    fv_feed_key(mut w, mut app, 32, ui.engine.MOD_REPEAT)
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("aéß Abb ")
+    fv_feed_commit(mut w, mut app, "😀", true)
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("aéß Abb 😀")
+    fv_feed_key(mut w, mut app, 106, ui.engine.mac_mod_bits(ui.Mods { cmd: true }))
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("aéß Abb 😀")
+    fv_feed_key(mut w, mut app, 106, ui.engine.mac_mod_bits(ui.Mods { ctrl: true }))
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text(want.clone())
+    // Keep the shell alive through the final step.
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+}
+
+test "form real host events insert once for multiline" {
+    fv_host_typing_matrix(.Multiline, "aéß Abb 😀")
+}
+test "form real host events insert once for single-line" {
+    fv_host_typing_matrix(.Text, "aéß Abb 😀")
+}
+test "form real host events insert once for password" {
+    fv_host_typing_matrix(.Password, "aéß Abb 😀")
+}
+
+test "top focus target chooses form field, list query, or nothing for detail and settings" {
+    let app = fv_app()
+    app.state.mode = .Search
+    assert top_focus_target(app.state) == .Some(search_field_id())
+
+    let _ = fv_open_data(mut app, fv_form_data("issue", fv_fields_simple()))
+    assert top_focus_target(app.state) == .Some(ext_form_focus_id(0u64, .Text))
+
+    let app_form = fv_app()
+    let fields: Vec<ExtField> = [
+        test_form_field("name", "Name", .Text, Option<ExtFieldValue>.None, false, "", []),
+        test_form_field("secret", "Secret", .Password, Option<ExtFieldValue>.None, false, "", []),
+    ]
+    let _ = fv_open_data(mut app_form, fv_form_data("issue", fields))
+    let _ = app_form.state.reduce(.ExtForm { msg: .FocusField { field: 1u64 } }, app_form.index, mut app_form.ranker, mut app_form.frecency, app_form.now_s)
+    assert top_focus_target(app_form.state) == .Some(ext_form_focus_id(1u64, .Password))
+
+    let app_list = fv_app()
+    let items: Vec<ExtItem> = []
+    let _ = fv_open_data(mut app_list, .List { items, placeholder: "Filter", empty: "None", truncated: false })
+    assert top_focus_target(app_list.state) == .Some(search_field_id())
+
+    let app_detail = fv_app()
+    let meta: Vec<ExtMeta> = []
+    let acts: Vec<ExtAction> = []
+    let md = "# Detail"
+    let _ = fv_open_data(mut app_detail, .Detail { markdown: md, metadata: meta, actions: acts })
+    assert top_focus_target(app_detail.state) is .None
+
+    let app_settings = fv_app()
+    app_settings.state.mode = .Settings { recording_hotkey: false, status_note: .None }
+    assert top_focus_target(app_settings.state) is .None
+}
+
+test "hidden changed form survives blur and hotkey hide and plain summon restores it" {
+    let app = fv_app()
+    app.state.config.max_results = 8u64
+    let (w, _tok, shell, outline) = fv_open_scene_fields(mut app, fv_fields_simple())
+    fv_send_form(mut w, mut app, .FocusField { field: 0u64 })
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    fv_step_key(mut w, mut app, .Char { ch: 'A' }, ui.Mods {})
+    let h = compute_panel_height(app.state)
+    let focus_id = ext_form_focus_id(0u64, .Text)
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("A")
+
+    let blur_acts = app.state.on_blur()
+    assert blur_acts.len() == 1u64 && blur_acts[0] is .HidePanel { restore_pid: 0 }
+    assert !app.state.visible
+    assert app.state.mode is .Extension
+    assert app.state.ext_views.views.len() == 1u64
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("A")
+    assert fv_focused(app) == 0u64
+    assert compute_panel_height(app.state) == h
+    assert top_focus_target(app.state) == .Some(focus_id)
+
+    let running: Set<str> = Set.new()
+    let summon = app.state.on_summon(77, true, move running, app.index, mut app.ranker, app.frecency, app.now_s)
+    assert app.state.visible && app.state.mode is .Extension
+    assert app.state.ext_views.views.len() == 1u64
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("A")
+    assert fv_focused(app) == 0u64
+    assert compute_panel_height(app.state) == h
+    let saw_resize = false
+    let saw_show = false
+    let saw_focus = false
+    for act in move summon {
+        match act {
+            .ResizePanel { height_pt } => {
+                assert height_pt == h
+                saw_resize = true
+            }
+            .ShowPanel => saw_show = true
+            .FocusSearch => assert false
+            .FocusFormField { id } => { assert id == focus_id; saw_focus = true }
+            _ => ()
+        }
+    }
+    assert saw_resize && saw_show && saw_focus
+
+    // Hotkey hide (Dismiss) preserves a changed form the same way.
+    let diss = app.state.reduce(.Dismiss, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert diss.len() == 1u64 && diss[0] is .HidePanel { restore_pid: 77 }
+    assert !app.state.visible && app.state.mode is .Extension
+    assert app.state.ext_views.views.len() == 1u64
+    let running2: Set<str> = Set.new()
+    let summon2 = app.state.on_summon(77, true, move running2, app.index, mut app.ranker, app.frecency, app.now_s)
+    assert app.state.visible && app.state.mode is .Extension
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("A")
+    assert app.state.ext_views.views.len() == 1u64
+    for act in move summon2 {
+        if act is .ResizePanel { .. } || act is .ShowPanel || act is .FocusFormField { .. } || act is .UpdateTheme { .. } { } else { assert false }
+    }
+}
+
+test "blur clears clean forms, settings summon clears kept forms and Escape twice discards" {
+    let app = fv_app()
+    app.state.config.max_results = 8u64
+    let (w, _tok, shell, outline) = fv_open_scene_fields(mut app, fv_fields_simple())
+    let blur = app.state.on_blur()
+    assert blur.len() == 1u64
+    assert app.state.ext_views.views.is_empty()
+    assert app.state.mode is .Search
+    assert app.state.visible == false
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+
+    // Kept changed form followed by a settings summon clears it.
+    let app2 = fv_app()
+    app2.state.config.max_results = 8u64
+    let (w2, _tok2, shell2, outline2) = fv_open_scene_fields(mut app2, fv_fields_simple())
+    fv_step_key(mut w2, mut app2, .Char { ch: 'B' }, ui.Mods {})
+    let _ = app2.state.on_blur()
+    assert app2.state.ext_views.views.len() == 1u64
+    let running: Set<str> = Set.new()
+    let _ = app2.state.on_summon_settings(77, true, move running, app2.index, mut app2.ranker, app2.frecency, app2.now_s)
+    assert app2.state.visible
+    assert app2.state.mode is .Settings { .. }
+    assert app2.state.ext_views.views.is_empty()
+    let _ = w2.step_outline_with(app2, mut shell2, outline2, draw_launcher)
+
+    // Escape twice discards even though the form had changes.
+    let app3 = fv_app()
+    app3.state.config.max_results = 8u64
+    let (w3, _tok3, shell3, outline3) = fv_open_scene_fields(mut app3, fv_fields_simple())
+    fv_step_key(mut w3, mut app3, .Char { ch: 'C' }, ui.Mods {})
+    fv_step_key(mut w3, mut app3, .Escape, ui.Mods {})
+    assert app3.state.mode is .Extension && fv_discard_armed(app3)
+    fv_step_key(mut w3, mut app3, .Escape, ui.Mods {})
+    assert app3.state.mode is .Search
+    assert app3.state.ext_views.views.is_empty()
+    let running3: Set<str> = Set.new()
+    let _ = app3.state.on_summon(77, true, move running3, app3.index, mut app3.ranker, app3.frecency, app3.now_s)
+    assert app3.state.mode is .Search && app3.state.ext_views.views.is_empty()
+    let _ = w3.step_outline_with(app3, mut shell3, outline3, draw_launcher)
+}
+
+test "hidden kept form ignores late replies and hides password memory with secure input off" {
+    let app = fv_app()
+    app.state.config.max_results = 8u64
+    let fields: Vec<ExtField> = [
+        test_form_field("secret", "Secret", .Password, Option<ExtFieldValue>.None, false, "", []),
+    ]
+    let (w, _tok, shell, outline) = fv_open_scene_fields(mut app, fields)
+    fv_step_key(mut w, mut app, .Char { ch: 'h' }, ui.Mods {})
+    fv_step_key(mut w, mut app, .Char { ch: 'i' }, ui.Mods {})
+    assert wants_secure_input(app.state)
+    let token = app.state.ext_views.views[0u64].token
+    let _ = app.state.on_blur()
+    assert !wants_secure_input(app.state)
+    assert !app.state.visible
+    assert app.state.ext_views.views.len() == 1u64
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("hi")
+
+    // A late reply with a new body and view effects cannot replace or push/pop a hidden form.
+    let items: Vec<ExtItem> = []
+    let child: ExtViewData = .List { items, placeholder: "", empty: "", truncated: false }
+    let late = app.state.reduce(.ExtReplied {
+        token
+        reply: ExtReply {
+            view: .Some(.List { items: [], placeholder: "", empty: "", truncated: false })
+            effects: [.Push { view: std.Box.new(move child) }, .Pop, .Toast { message: "late", tone: .Info }]
+        }
+    }, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert app.state.ext_views.views.len() == 1u64
+    assert app.state.ext_views.views[0u64].body is .Some(.Form { .. })
+    assert app.state.ext_views.views[0u64].form is .Some { .. }
+    assert app.state.ext_views.views[0u64].toast is .None
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("hi")
+    assert app.state.mode is .Extension
+    assert late.is_empty()
+
+    let late_fail = app.state.reduce(.ExtFailed { token, reason: "late crash", log_tail: "" }, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert late_fail.is_empty()
+    assert app.state.ext_views.views.len() == 1u64
+    assert app.state.ext_views.views[0u64].form is .Some { .. }
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("hi")
+    assert app.state.ext_note is .None
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+
+    // Summon restores the hidden form with its focus, height and password still masked.
+    let running: Set<str> = Set.new()
+    let acts = app.state.on_summon(77, true, move running, app.index, mut app.ranker, app.frecency, app.now_s)
+    assert app.state.visible && app.state.mode is .Extension
+    assert wants_secure_input(app.state)
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("hi")
+    assert top_focus_target(app.state) == .Some(ext_form_focus_id(0u64, .Password))
+    let h = compute_panel_height(app.state)
+    let resized = false
+    for act in move acts {
+        if act is .ResizePanel { height_pt } { assert height_pt == h; resized = true }
+    }
+    assert resized
+}
+
+test "form multiline accepts the largest protocol field value and can edit it" {
+    let app = fv_app()
+    app.state.config.max_results = 8u64
+    let big = std.text.repeat("a", MAX_MESSAGE_BYTES)
+    let fields: Vec<ExtField> = [
+        test_form_field("body", "Body", .Multiline, Option<ExtFieldValue>.Some(.Text(big.clone())), false, "", []),
+    ]
+    let (w, _tok, shell, outline) = fv_open_scene_fields(mut app, fields)
+    let f = match app.state.ext_views.views[0u64].form {
+        .Some(form) => form
+        .None => { assert false; return }
+    }
+    assert f.docs.len() == 1u64
+    assert f.docs[0u64].doc.to_str().len == MAX_MESSAGE_BYTES
+    assert f.docs[0u64].doc.to_str() == big
+    let field_block = ui.key("root").child("ext_form").child("form_body").child("fields").index(0u64)
+    assert w.slab.v.decl.find(field_block.child("control")) is .Some
+    assert fv_decl_text(w, field_block.child("error_row").child("error")) == ""
+    // The largest value is not an error and remains editable.
+    let _ = app.state.reduce(.ExtForm { msg: .DocInsert { field: 0u64, text: "b" } }, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("${big}b")
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+}
+test "form flush rebuilds the shared document from real text when edit_document fails" {
+    let app = fv_app()
+    app.state.config.max_results = 8u64
+    let fields: Vec<ExtField> = [
+        test_form_field("body", "Body", .Multiline, Option<ExtFieldValue>.Some(.Text("base")), false, "", []),
+    ]
+    let _ = fv_open_data(mut app, fv_form_data("issue", fields))
+    let _ = app.state.reduce(.ExtForm { msg: .DocInsert { field: 0u64, text: "x" } }, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("basex")
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, ext_form_panel_height(app.state.config.max_results))
+    // Not drawn yet: there is no editor route, so edit_document returns None.
+    ext_form_flush_ops(mut w, mut app)
+    let form = match app.state.ext_views.views[0u64].form {
+        .Some(f) => f
+        .None => { assert false; return }
+    }
+    assert form.docs.len() == 1u64
+    assert form.docs[0u64].doc.to_str() == "basex"
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let drawn = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+    assert drawn.contains("basex")
+    // Submitted values stay aligned with the drawn text.
+    let acts = app.state.reduce(.ExtForm { msg: .Submit }, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    let submitted = false
+    for act in move acts {
+        match move act {
+            .SendExtRequest { req, .. } => match move req {
+                .Submit { values, .. } => {
+                    assert values[0u64].value == ExtFieldValue.Text("basex")
+                    submitted = true
+                }
+                _ => ()
+            }
+            _ => ()
+        }
+    }
+    assert submitted
 }

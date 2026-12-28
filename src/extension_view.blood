@@ -1048,6 +1048,13 @@ pub fn LauncherState.reduce_ext_replied(
     let reply_effects = reply.effects
     let out: Vec<LauncherAction> = []
     let view_ix = find_view_token(state, token)
+    if view_ix is .Some(ix) && hidden_changed_form(state) {
+        state.ext_views.views[ix].settle()
+        let fresh = state.ext_views.alloc_token()
+        state.ext_views.views[ix].token = fresh
+        state.finish_panel_resize(before, mut out)
+        return move out
+    }
     if view_ix is .Some(ix) {
         let _ = state.ext_action_tokens.remove(token)
         state.ext_views.views[ix].settle()
@@ -1112,6 +1119,18 @@ pub fn LauncherState.reduce_ext_failed(
     let before = compute_panel_height(state)
     let was_action = state.ext_action_tokens.remove(token)
     let view_ix = find_view_token(state, token)
+    if view_ix is .Some(ix) && hidden_changed_form(state) {
+        state.ext_views.views[ix].status = .Ready
+        state.ext_views.views[ix].menu = .None
+        state.ext_views.views[ix].show_spinner = false
+        state.ext_views.views[ix].spinner_armed = false
+        state.ext_views.views[ix].toast = .None
+        let fresh = state.ext_views.alloc_token()
+        state.ext_views.views[ix].token = fresh
+        let ignored: Vec<LauncherAction> = []
+        state.finish_panel_resize(before, mut ignored)
+        return move ignored
+    }
     if view_ix is .Some(ix) {
         state.ext_views.views[ix].status = .Failed {
             message: reason.clone()
@@ -1120,7 +1139,7 @@ pub fn LauncherState.reduce_ext_failed(
         state.ext_views.views[ix].menu = .None
         state.ext_views.views[ix].show_spinner = false
         state.ext_views.views[ix].spinner_armed = false
-        ext_form_on_failed(mut state.ext_views.views[ix])
+        ext_form_on_settle(mut state.ext_views.views[ix])
         // Rotate so a late reply to the failed request can never match this view again.
         let fresh = state.ext_views.alloc_token()
         state.ext_views.views[ix].token = fresh
@@ -1493,5 +1512,36 @@ pub fn LauncherState.arm_ext_timers(mut state: LauncherState, mark: ExtTimerMark
             let token = state.ext_noview_pending[i].token
             cmds.after(std.time.millis(300), .ExtSpinnerDue { token })
         }
+    }
+}
+
+pub fn top_focus_target(state: LauncherState) -> Option<ui.Id> {
+    match state.mode {
+        .Search => .Some(search_field_id()),
+        .Settings { .. } => .None,
+        .Extension => {
+            let n = state.ext_views.views.len()
+            if n == 0u64 { return .None }
+            let view = state.ext_views.views[n - 1u64]
+            match view.view_kind {
+                .Form => ext_form_top_focus_id(state),
+                .Detail => .None,
+                .List => .Some(search_field_id()),
+                .NoView => .None,
+            }
+        }
+    }
+}
+
+pub fn hidden_changed_form(state: LauncherState) -> bool {
+    if state.visible { return false }
+    if !(state.mode is .Extension) { return false }
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return false }
+    let view = state.ext_views.views[n - 1u64]
+    if !(view.body is .Some(.Form { .. })) { return false }
+    match view.form {
+        .Some(form) => !form.state.submitting && form.state.has_changes()
+        .None => false
     }
 }

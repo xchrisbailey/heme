@@ -346,6 +346,7 @@ pub struct FakePlatformConfig {
     pub secure_input_log: u64 = 0u64
 }
 
+@derive(Copy)
 pub struct FakeSecureInputLog {
     pub on: u64
     pub off: u64
