@@ -39,3 +39,61 @@ pub fn bench_markdown_200k_parse_layout(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+priv fn md_bench_mix_512k() -> str {
+    let tick = std.text.from_scalar(96u32)
+    let fence = std.text.repeat(tick, 3u64)
+    let full = "## Heading with **bold** and *italic*\n\nThe **quick** *brown* ~~fox~~ jumps over "
+    full.push(tick)
+    full.push("code")
+    full.push(tick)
+    full.push(" and [a link](https://example.com/page) with many short styled words in a realistic paragraph.\n\n| Name | Value | Note |\n|---|---|---|\n| alpha | 12 | **bold** value |\n| beta | 345 | ")
+    full.push(tick)
+    full.push("code")
+    full.push(tick)
+    full.push(" and [link](https://example.com/x) |\n\n")
+    full.push(fence)
+    full.push("\nlet x = compute(1, 2, 3);\nlet y = x + 4;\n")
+    full.push(fence)
+    full.push("\n\n- list item one with **bold**\n- list item two with ")
+    full.push(tick)
+    full.push("code")
+    full.push(tick)
+    full.push("\n\n")
+    let copies = 512u64 * 1024u64 / full.len() + 1u64
+    std.text.repeat(full, copies)
+}
+
+pub fn bench_markdown_512k_parse(mut b: std.perf.Bencher) -> u64 {
+    let text = md_bench_mix_512k()
+    let acc = 0u64
+    while b.step() {
+        let doc = MarkdownDoc.parse(text)
+        acc = acc + doc.blocks.len()
+    }
+    acc
+}
+
+pub fn bench_markdown_512k_layout(mut b: std.perf.Bencher) -> u64 {
+    let text = md_bench_mix_512k()
+    let doc = MarkdownDoc.parse(text)
+    let acc = 0u64
+    while b.step() {
+        let v = ui.View.new<LauncherMsg>(16u64, 580.0, 100.0)
+        let lay = MarkdownLayout.wrap(doc, 580.0, 1.0, mut v)
+        acc = acc + lay.lines.len()
+    }
+    acc
+}
+
+pub fn bench_markdown_512k_parse_layout(mut b: std.perf.Bencher) -> u64 {
+    let text = md_bench_mix_512k()
+    let acc = 0u64
+    while b.step() {
+        let doc = MarkdownDoc.parse(text)
+        let v = ui.View.new<LauncherMsg>(16u64, 580.0, 100.0)
+        let lay = MarkdownLayout.wrap(doc, 580.0, 1.0, mut v)
+        acc = acc + lay.lines.len()
+    }
+    acc
+}

@@ -140,6 +140,7 @@ test "markdown parses every block type, nested lists, tasks, quotes, tables and 
                 rows += 1u64
                 assert cells.len() == 2u64
             }
+            .Metadata { .. } => { assert false }
             .Paragraph { runs } => {
                 if b.quote_depth == 0u16 && para_runs.len() == 0u64 {
                     for r in runs.view_of() {
@@ -293,9 +294,9 @@ test "markdown styles map to distinct fonts and breaks split lines" {
         if r.text == "code" { f_code = r.font.face }
         if r.text == "gone" && r.style.strike { strike_ok = true }
     }
-    assert f_bold == ui.FACE_BOLD && f_italic == ui.FACE_LIGHT && f_both == ui.FACE_SEMIBOLD
+    assert f_bold == ui.FACE_BOLD && f_italic == ui.FACE_LIGHT && f_both == ui.FACE_BOLD
     assert f_plain == ui.FACE_REGULAR && f_code == ui.FACE_MONO && strike_ok
-    assert f_bold != f_italic && f_italic != f_both && f_bold != f_both
+    assert f_bold != f_italic && f_italic != f_both
     let brk = md_build("one  \ntwo\nthree", 500.0, 1.0)
     assert brk.lines.len() == 2u64
     assert md_line_text(brk, 0u64) == "one"
@@ -389,8 +390,8 @@ test "markdown layout gives tables shrink, nested list indentation and quotes" {
         assert r.x + r.w <= 220.5
     }
     let quote_bars = 0u64
-    for i in 0..lay.rects.len() {
-        if lay.rects[i].role is .QuoteBar { quote_bars += 1u64 }
+    for i in 0..lay.bars.len() {
+        if lay.bars[i].role is .QuoteBar { quote_bars += 1u64 }
     }
     assert quote_bars >= 2u64
     let narrow = md_build("| A very long header cell | Second long header cell |\n|---|---|\n| first long cell content here | second long cell content here |\n", 150.0, 1.0)
@@ -523,4 +524,114 @@ test "markdown 200KB document parses and lays out once then scrolls with zero al
         md_scroll_step_zero_alloc(mut w, app, mut shell, outline)
         y = y + 456.0
     }
+}
+
+priv fn md_drawn_quads(fb: ui.engine.FrameBuffers) -> Vec<ui.Rect> {
+    let out: Vec<ui.Rect> = []
+    for i in 0..fb.quads.len() {
+        let r = fb.quads[i]
+        let a = std.simd.f32x4.to_array(r.rect)
+        out.push(ui.Rect.new(a[0u64], a[1u64], a[2u64], a[3u64]))
+    }
+    out
+}
+
+test "markdown table with too many columns falls back to plain text within time bound" {
+    let doc_text = std.text.repeat("a|", 10_000u64)
+    doc_text.push("\n")
+    doc_text.push(std.text.repeat("-|", 10_000u64))
+    doc_text.push("\n")
+    doc_text.push(std.text.repeat("| x |\n", 30_000u64))
+    assert doc_text.len() > 200_000u64
+    let t0 = std.perf.now_ns()
+    let doc = MarkdownDoc.parse(doc_text)
+    let v = ui.View.new<LauncherMsg>(16u64, 300.0, 100.0)
+    let lay = MarkdownLayout.wrap(doc, 300.0, 1.0, mut v)
+    let elapsed = std.perf.now_ns() - t0
+    assert doc.blocks.len() == 1u64
+    assert doc.blocks[0u64].body is .Paragraph { .. }
+    assert lay.total_height > 0.0 && lay.lines.len() > 0u64
+    assert std.text.contains(md_all_text(lay), "| x |")
+    assert elapsed < 5_000_000_000u64
+}
+
+test "markdown cuts documents over 512 KiB at a line end with a muted notice" {
+    let unit = "A line of ordinary markdown text with **bold** words.\n"
+    let copies = MD_DOC_CAP_BYTES / unit.len() + 100u64
+    let big = std.text.repeat(unit, copies)
+    assert big.len() > MD_DOC_CAP_BYTES
+    let doc = MarkdownDoc.parse(big)
+    let last = doc.blocks.len() - 1u64
+    if doc.blocks[last].body is .Paragraph { runs } {
+        assert runs.len() == 1u64
+        assert runs[0u64].text == MD_CUT_NOTICE
+        assert runs[0u64].style.muted
+    }
+    let lay = md_build(big, 400.0, 1.0)
+    assert md_all_text(lay).contains(MD_CUT_NOTICE)
+    // Cutting inside a multibyte scalar still yields valid UTF-8 with the notice.
+    let wide = std.text.repeat("中", 180_000u64)
+    let doc2 = MarkdownDoc.parse(wide)
+    let last2 = doc2.blocks.len() - 1u64
+    if doc2.blocks[last2].body is .Paragraph { runs } {
+        assert runs[0u64].text == MD_CUT_NOTICE
+    }
+}
+
+test "markdown quote bars stay ordered around quoted tables and join neighbouring blocks" {
+    let body = std.text.repeat("> | Name | Value |\n> |---|---|\n> | row | 12345 |\n", 30u64)
+    let src = "> first paragraph\n>\n> second paragraph\n>\n"
+    src.push(body)
+    src.push(">\n> trailing paragraph\n")
+    let doc = MarkdownDoc.parse(src)
+    let width = 300.0
+    let v = ui.View.new<LauncherMsg>(16u64, width, 100.0)
+    let lay = MarkdownLayout.wrap(doc, width, 1.0, mut v)
+    assert lay.bars.len() == 1u64
+    let bar = lay.bars[0u64]
+    assert bar.h > 200.0
+    // Bar spans the first paragraph through the trailing paragraph, covering gaps.
+    assert bar.y <= lay.lines[0u64].y + 0.01
+    let last_line = lay.lines[lay.lines.len() - 1u64]
+    assert bar.y + bar.h >= last_line.y + last_line.height - 0.01
+    // Only the bar is visible in the gap after the table before the trailing paragraph.
+    let table_bottom: f32 = 0.0
+    let next_top: f32 = -1.0
+    for i in 0..lay.lines.len() {
+        let a = lay.lines[i].a11y
+        if a.contains("trailing") && next_top < 0.0 { next_top = lay.lines[i].y }
+        if a.contains("row") || a.contains("12345") { if lay.lines[i].y + lay.lines[i].height > table_bottom { table_bottom = lay.lines[i].y + lay.lines[i].height } }
+    }
+    assert next_top > table_bottom
+    let gap_scroll = (table_bottom + next_top) * 0.5
+    let pal = palette_for(.Dark)
+    let drawn = md_draw_scene_quads(lay, pal, width, 1.0, gap_scroll)
+    let found_bar = false
+    for i in 0..drawn.quads.len() {
+        let q = drawn.quads[i]
+        if q.w <= 3.0 && q.h > 0.5 && q.x < 5.0 { found_bar = true }
+    }
+    assert found_bar
+    assert drawn.runs.is_empty()
+}
+
+priv struct MdSceneDraw {
+    quads: Vec<ui.Rect>
+    runs: Vec<str>
+}
+
+priv fn md_draw_scene_quads(layout: MarkdownLayout, pal: HemePalette, vp_w: f32, vp_h: f32, scroll_y: f32) -> MdSceneDraw {
+    let app = MdTestApp { scroll_y, viewport_h: vp_h }
+    let w = ui.Scene.open<LauncherMsg>(256u64, vp_w, vp_h)
+    let shell = ui.FakeShell {}
+    let _ = w.step_outline_with(app, mut shell, ui.OutlineText {}, |_a, mut v| {
+        draw_markdown(mut v, layout, pal, scroll_y, vp_h)
+    })
+    let fb = md_encode_scene(w)
+    let quads = md_drawn_quads(fb)
+    let bytes = w.slab.v.decl.bytes.view_of()
+    let runs: Vec<str> = []
+    let visible = md_visible_runs(fb, bytes)
+    for i in 0..visible.len() { runs.push(visible[i].text.clone()) }
+    MdSceneDraw { quads, runs }
 }

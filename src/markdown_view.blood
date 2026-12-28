@@ -7,6 +7,7 @@ pub struct MarkdownStyle {
     pub italic: bool = false
     pub code: bool = false
     pub strike: bool = false
+    pub muted: bool = false
 }
 
 pub fn MarkdownStyle.plain() -> MarkdownStyle { MarkdownStyle {} }
@@ -51,7 +52,12 @@ pub enum MarkdownBlockBody {
     ListItem { marker: MarkdownMarker, task: MarkdownTask, runs: Vec<MarkdownRun> }
     TableHeader { aligns: Vec<MarkdownAlign>, cells: Vec<Vec<MarkdownRun>> }
     TableRow { cells: Vec<Vec<MarkdownRun>> }
+    Metadata { label: str, value: str }
 }
+
+pub const MD_DOC_CAP_BYTES: u64 = 512u64 * 1024u64
+pub const MD_TABLE_MAX_COLUMNS: u64 = 32u64
+pub const MD_CUT_NOTICE: str = "Document cut at 512 KB"
 
 pub struct MarkdownBlock {
     pub quote_depth: u16
@@ -298,7 +304,7 @@ priv fn markdown_align(a: md.Align) -> MarkdownAlign {
     }
 }
 
-priv fn line_end_from(bytes: [u8], from: u64) -> u64 {
+priv fn md_line_end(bytes: [u8], from: u64) -> u64 {
     let n = bytes.len
     let i = from
     while i < n && bytes[i] != 10u8 { i += 1u64 }
@@ -308,6 +314,16 @@ priv fn line_end_from(bytes: [u8], from: u64) -> u64 {
 priv fn process_table(batch: md.Batch, mut inl: md.Inlines, mut b: DocBuilder, text_span: md.Span, layout: md.TableLayout) {
     let table_text = text_span.slice(batch.text)
     let cols = layout.end - layout.start
+    let q = b.quote_depth
+    let ld = if b.item_depth > 0u64 { b.item_depth - 1u64 } else { 0u64 }
+    if cols > MD_TABLE_MAX_COLUMNS {
+        let raw = std.text.from_utf8_lossy(table_text)
+        let raw_s = strip_trailing_newline(move raw)
+        let runs: Vec<MarkdownRun> = []
+        push_run(mut runs, raw_s, MarkdownStyle.plain(), .None)
+        b.push_block(q, ld, .Paragraph { runs: move runs })
+        return
+    }
     let aligns: Vec<MarkdownAlign> = []
     let header: Vec<Vec<MarkdownRun>> = []
     for c in 0..cols {
@@ -317,13 +333,11 @@ priv fn process_table(batch: md.Batch, mut inl: md.Inlines, mut b: DocBuilder, t
         let runs = parse_inline(mut inl, cell_bytes, true, mut b)
         header.push(move runs)
     }
-    let q = b.quote_depth
-    let ld = if b.item_depth > 0u64 { b.item_depth - 1u64 } else { 0u64 }
     b.push_block(q, ld, .TableHeader { aligns: move aligns, cells: move header })
     let next = layout.body
     let total = table_text.len
     while next < total {
-        let end = line_end_from(table_text, next)
+        let end = md_line_end(table_text, next)
         let row_bytes = table_text[next..end]
         let spans: Vec<md.Span> = []
         md.split_table_row(row_bytes, mut spans)
@@ -437,10 +451,33 @@ priv fn process_batch(batch: md.Batch, mut inl: md.Inlines, mut b: DocBuilder) {
     }
 }
 
+priv fn markdown_cut_at(text: str) -> u64 {
+    let limit = MD_DOC_CAP_BYTES
+    if text.len() <= limit { return text.len() }
+    let n = limit
+    while n > 0u64 {
+        if std.text.byte(text, n - 1u64) == 10u8 { return n }
+        n -= 1u64
+    }
+    std.text.floor_char_boundary(text, limit)
+}
+
 pub fn MarkdownDoc.parse(text: str) -> MarkdownDoc {
     let b = DocBuilder.new()
-    md.parse_events(text, .Gfm, |batch, mut inl| { process_batch(batch, mut inl, mut b) })
+    let cut = text.len() > MD_DOC_CAP_BYTES
+    if cut {
+        let end = markdown_cut_at(text)
+        let prefix = text[0u64..end]
+        md.parse_events(prefix, .Gfm, |batch, mut inl| { process_batch(batch, mut inl, mut b) })
+    } else {
+        md.parse_events(text, .Gfm, |batch, mut inl| { process_batch(batch, mut inl, mut b) })
+    }
     b.flush_pending()
+    if cut {
+        let runs: Vec<MarkdownRun> = []
+        push_run(mut runs, MD_CUT_NOTICE.clone(), MarkdownStyle { muted: true, ..MarkdownStyle.plain() }, .None)
+        b.push_block(0u64, 0u64, .Paragraph { runs: move runs })
+    }
     for i in 0..b.links.len() {
         if b.links[i].title.is_empty() {
             b.links[i].title = b.links[i].url.clone()
@@ -509,9 +546,18 @@ pub struct MarkdownLayout {
     pub lines: Vec<MarkdownLine>
     pub runs: Vec<MarkdownLayoutRun>
     pub rects: Vec<MarkdownRect>
+    pub bars: Vec<MarkdownRect>
+    pub max_bar_h: f32
     pub total_height: f32
     pub width: f32
     pub scale: f32
+}
+
+pub fn MarkdownLayout.empty() -> MarkdownLayout {
+    MarkdownLayout {
+        lines: [], runs: [], rects: [], bars: [], max_bar_h: 0.0,
+        total_height: 0.0, width: 0.0, scale: 1.0
+    }
 }
 
 priv struct WrapRun {
@@ -548,14 +594,12 @@ priv fn md_line_height(size_pt: f32) -> f32 {
     size_pt * 1.45
 }
 
-/// ui.Font has no italic face in the pinned ui package; italic runs use the light weight and
-/// bold+italic the semibold weight so the four combinations stay visually distinct.
+/// ui.Font 0.0.25 has no oblique or variation flag. Italic uses the light weight;
+/// bold+italic keeps bold emphasis since losing weight is worse than losing the slant.
 priv fn md_font(size_pt: f32, style: MarkdownStyle, force_bold: bool) -> ui.Font {
     let bold = style.bold || force_bold
     let face: u8 = if style.code {
         ui.FACE_MONO
-    } else if bold && style.italic {
-        ui.FACE_SEMIBOLD
     } else if bold {
         ui.FACE_BOLD
     } else if style.italic {
@@ -788,62 +832,147 @@ priv fn md_marker_text(marker: MarkdownMarker, task: MarkdownTask) -> str {
     }
 }
 
+@derive(Copy)
+priv struct MdIndent {
+    quote_x: f32
+    list_x: f32
+    x0: f32
+    max_w: f32
+}
+
+priv fn md_indent(width: f32, q: u64, l: u64, scale: f32, list_col: f32) -> MdIndent {
+    let quote_x = q.to_f32() * MD_QUOTE_STEP * scale
+    let list_x = quote_x + l.to_f32() * MD_LIST_STEP * scale
+    let x0 = if l > 0u64 { list_x + list_col } else { quote_x }
+    let max_w = if width - x0 > 12.0 * scale { width - x0 } else { 12.0 * scale }
+    MdIndent { quote_x, list_x, x0, max_w }
+}
+
+@derive(Copy)
+priv struct MdFlowStyle {
+    size_pt: f32
+    line_h: f32
+    force_bold: bool
+    ink: MarkdownInk
+    heading_level: u8
+}
+
+priv struct MdFlowFrame {
+    marker: str
+    marker_x: f32
+    x0: f32
+    max_w: f32
+    scale: f32
+    line_h: f32
+}
+
 priv fn layout_flow_block(
     mut layout: MarkdownLayout,
     runs: [MarkdownRun],
-    quote_depth: u16,
-    list_depth: u16,
-    size_pt: f32,
-    force_bold: bool,
-    ink: MarkdownInk,
-    heading_level: u8,
-    marker: str,
-    marker_x: f32,
-    x0: f32,
-    max_w: f32,
-    scale: f32,
+    style: MdFlowStyle,
+    mut frame: MdFlowFrame,
     mut v: ui.View<LauncherMsg>,
 ) {
-    let line_h = md_line_height(size_pt)
-    let marker_font = ui.Font.sized(MD_BODY_PT * scale, ui.FACE_REGULAR)
-    let wrapped = wrap_runs(runs, max_w, size_pt, force_bold, ink, mut v)
-    let marker_left = marker.clone()
+    let marker_font = ui.Font.sized(MD_BODY_PT * frame.scale, ui.FACE_REGULAR)
+    let wrapped = wrap_runs(runs, frame.max_w, style.size_pt, style.force_bold, style.ink, mut v)
     for wl in move wrapped {
         let y = layout.total_height
         let start = layout.runs.len()
         let joined = ""
-        if marker_left.len() > 0u64 {
-            let m = std.mem.take(mut marker_left)
+        if frame.marker.len() > 0u64 {
+            let m = std.mem.take(mut frame.marker)
             let mw = v.measure_text(m, marker_font)
             joined.push(m)
             layout.runs.push(MarkdownLayoutRun {
-                x: marker_x, y, w: mw, h: line_h, text: move m,
+                x: frame.marker_x, y, w: mw, h: frame.line_h, text: move m,
                 font: marker_font, style: MarkdownStyle.plain(), link: .None, ink: .Muted
             })
         }
         joined.push(wl.text)
         for r in move wl.runs {
             layout.runs.push(MarkdownLayoutRun {
-                x: x0 + r.x, y, w: r.w, h: line_h, text: move r.text,
+                x: frame.x0 + r.x, y, w: r.w, h: frame.line_h, text: move r.text,
                 font: r.font, style: r.style, link: r.link, ink: r.ink
             })
         }
         let run_len = layout.runs.len() - start
         layout.lines.push(MarkdownLine {
-            y, height: line_h, run_start: start.to_u32(), run_len: run_len.to_u32(),
-            a11y: move joined, heading_level
+            y, height: frame.line_h, run_start: start.to_u32(), run_len: run_len.to_u32(),
+            a11y: move joined, heading_level: style.heading_level
         })
-        layout.total_height = y + line_h
+        layout.total_height = y + frame.line_h
     }
 }
 
-priv fn layout_quote_bars(mut layout: MarkdownLayout, quote_depth: u16, y0: f32, y1: f32, scale: f32) {
-    let q = if quote_depth.to_u64() > 6u64 { 6u64 } else { quote_depth.to_u64() }
-    if q == 0u64 || y1 <= y0 { return }
-    for level in 0..q {
-        let bx = level.to_f32() * MD_QUOTE_STEP * scale + 1.0 * scale
-        layout.rects.push(MarkdownRect { x: bx, y: y0, w: 2.0 * scale, h: y1 - y0, role: .QuoteBar })
+priv struct QuoteRun {
+    y0s: Vec<f32>
+    end_y: f32 = 0.0
+    prev_quote: bool = false
+    scale: f32
+}
+
+priv fn quote_run_close(mut qr: QuoteRun, mut layout: MarkdownLayout, keep: u64) {
+    for level in keep..qr.y0s.len() {
+        let by0 = qr.y0s[level]
+        let h = qr.end_y - by0
+        if h > 0.0 {
+            layout.bars.push(MarkdownRect {
+                x: level.to_f32() * MD_QUOTE_STEP * qr.scale + 1.0 * qr.scale,
+                y: by0,
+                w: 2.0 * qr.scale,
+                h,
+                role: .QuoteBar,
+            })
+        }
     }
+    qr.y0s.truncate(keep)
+}
+
+priv fn quote_run_observe(mut qr: QuoteRun, mut layout: MarkdownLayout, quote_depth: u16, y0: f32, y1: f32) {
+    let raw = quote_depth.to_u64()
+    let d = if raw > 6u64 { 6u64 } else { raw }
+    if d == 0u64 {
+        quote_run_close(mut qr, mut layout, 0u64)
+        qr.prev_quote = false
+        return
+    }
+    let open = qr.y0s.len()
+    if qr.prev_quote {
+        if d < open {
+            quote_run_close(mut qr, mut layout, d)
+        } else if d > open {
+            for _level in open..d { qr.y0s.push(y0) }
+        }
+    } else {
+        quote_run_close(mut qr, mut layout, 0u64)
+        for _level in 0..d { qr.y0s.push(y0) }
+    }
+    qr.end_y = y1
+    qr.prev_quote = true
+}
+
+priv fn quote_run_finish(mut qr: QuoteRun, mut layout: MarkdownLayout) {
+    quote_run_close(mut qr, mut layout, 0u64)
+    let n = layout.bars.len()
+    if n > 1u64 {
+        for i in 1u64..n {
+            let j = i
+            while j > 0u64 {
+                let a = layout.bars[j - 1u64]
+                let b = layout.bars[j]
+                if a.y <= b.y { break }
+                let _ = std.mem.replace(mut layout.bars[j - 1u64], b)
+                let _ = std.mem.replace(mut layout.bars[j], a)
+                j -= 1u64
+            }
+        }
+    }
+    let mh: f32 = 0.0
+    for i in 0..n {
+        let h = layout.bars[i].h
+        if h > mh { mh = h }
+    }
+    layout.max_bar_h = mh
 }
 
 priv fn layout_code_block(
@@ -855,9 +984,8 @@ priv fn layout_code_block(
     scale: f32,
     mut v: ui.View<LauncherMsg>,
 ) {
-    let quote_x = q.to_f32() * MD_QUOTE_STEP * scale
-    let list_x = quote_x + l.to_f32() * MD_LIST_STEP * scale
-    let bx = if l > 0u64 { list_x } else { quote_x }
+    let ind = md_indent(width, q, l, scale, MD_LIST_MARKER * scale)
+    let bx = ind.list_x
     let avail_w = if width - bx > 40.0 * scale { width - bx } else { 40.0 * scale }
     let pad = 7.0 * scale
     let size_pt = MD_CODE_PT * scale
@@ -870,7 +998,7 @@ priv fn layout_code_block(
     let n = text.len
     let at = 0u64
     loop {
-        let end = line_end_from_bytes(text, at)
+        let end = md_line_end(text, at)
         if at >= end {
             layout.lines.push(MarkdownLine {
                 y: layout.total_height, height: line_h, run_start: layout.runs.len().to_u32(),
@@ -925,13 +1053,6 @@ priv fn layout_code_block(
     layout.total_height = y_end
 }
 
-priv fn line_end_from_bytes(s: str, from: u64) -> u64 {
-    let n = s.len
-    let i = from
-    while i < n && std.text.byte(s, i) != 10u8 { i += 1u64 }
-    i
-}
-
 priv fn cell_natural_width(runs: [MarkdownRun], size_pt: f32, force_bold: bool, mut v: ui.View<LauncherMsg>) -> f32 {
     let w: f32 = 0.0
     for ri in 0..runs.len() {
@@ -940,6 +1061,70 @@ priv fn cell_natural_width(runs: [MarkdownRun], size_pt: f32, force_bold: bool, 
         w = w + v.measure_text(r.text, font)
     }
     w
+}
+
+priv fn layout_metadata_block(
+    mut layout: MarkdownLayout,
+    label: str,
+    value: str,
+    x0: f32,
+    max_w: f32,
+    scale: f32,
+    mut v: ui.View<LauncherMsg>,
+) {
+    let body_pt = MD_BODY_PT * scale
+    let label_pt = 11.5 * scale
+    let line_h = md_line_height(body_pt)
+    let raw_col = max_w * 0.27
+    let label_col = if raw_col < 70.0 * scale {
+        70.0 * scale
+    } else if raw_col > 170.0 * scale {
+        170.0 * scale
+    } else {
+        raw_col
+    }
+    let gap = 10.0 * scale
+    let value_x = x0 + label_col + gap
+    let value_w = if max_w - label_col - gap > 30.0 * scale { max_w - label_col - gap } else { 30.0 * scale }
+    let label_runs: Vec<MarkdownRun> = []
+    push_run(mut label_runs, label.clone(), MarkdownStyle { muted: true, ..MarkdownStyle.plain() }, .None)
+    let value_runs: Vec<MarkdownRun> = []
+    push_run(mut value_runs, value.clone(), MarkdownStyle.plain(), .None)
+    let lwrapped = wrap_runs(label_runs.view_of(), label_col, label_pt, false, .Muted, mut v)
+    let vwrapped = wrap_runs(value_runs.view_of(), value_w, body_pt, false, .Primary, mut v)
+    let rows = if lwrapped.len() > vwrapped.len() { lwrapped.len() } else { vwrapped.len() }
+    for li in 0..rows {
+        let y = layout.total_height
+        let start = layout.runs.len()
+        let joined = ""
+        if li < lwrapped.len() {
+            let cell = std.mem.replace(mut lwrapped[li], WrapLine { runs: [], text: "" })
+            joined.push(cell.text)
+            for r in move cell.runs {
+                layout.runs.push(MarkdownLayoutRun {
+                    x: x0 + r.x, y, w: r.w, h: line_h, text: move r.text,
+                    font: r.font, style: r.style, link: r.link, ink: .Muted
+                })
+            }
+        }
+        if li < vwrapped.len() {
+            let cell = std.mem.replace(mut vwrapped[li], WrapLine { runs: [], text: "" })
+            if joined.len() > 0u64 { joined.push("  ") }
+            joined.push(cell.text)
+            for r in move cell.runs {
+                layout.runs.push(MarkdownLayoutRun {
+                    x: value_x + r.x, y, w: r.w, h: line_h, text: move r.text,
+                    font: r.font, style: r.style, link: r.link, ink: r.ink
+                })
+            }
+        }
+        let run_len = layout.runs.len() - start
+        layout.lines.push(MarkdownLine {
+            y, height: line_h, run_start: start.to_u32(), run_len: run_len.to_u32(),
+            a11y: move joined, heading_level: 0u8
+        })
+        layout.total_height = y + line_h
+    }
 }
 
 priv fn lay_table_block(
@@ -956,16 +1141,14 @@ priv fn lay_table_block(
 ) -> u64 {
     let cols = aligns.len()
     if cols == 0u64 { return bi + 1u64 }
-    // Collect the row blocks that follow the header.
     let row_end = bi + 1u64
     while row_end < doc_blocks.len() && doc_blocks[row_end].body is .TableRow { row_end += 1u64 }
     let size_pt = MD_BODY_PT * scale
     let line_h = md_line_height(size_pt)
     let pad = 6.0 * scale
     let min_w = 28.0 * scale
-    let quote_x = q.to_f32() * MD_QUOTE_STEP * scale
-    let list_x = quote_x + l.to_f32() * MD_LIST_STEP * scale
-    let table_x = if l > 0u64 { list_x + MD_LIST_MARKER * scale } else { quote_x }
+    let ind = md_indent(width, q, l, scale, MD_LIST_MARKER * scale)
+    let table_x = ind.list_x
     let avail_w = if width - table_x > 20.0 * scale { width - table_x } else { 20.0 * scale }
 
     let natural: Vec<f32> = Vec.filled(cols, min_w)
@@ -1013,7 +1196,6 @@ priv fn lay_table_block(
     }
     let table_w = acc - table_x
 
-    // Header row.
     let header_y = layout.total_height
     let header_h = lay_table_row(
         mut layout, header_cells, aligns, col_x.view_of(), col_w.view_of(),
@@ -1022,17 +1204,12 @@ priv fn lay_table_block(
     layout.rects.push(MarkdownRect { x: table_x, y: header_y, w: table_w, h: header_h, role: .TableHeaderBg })
     layout.rects.push(MarkdownRect { x: table_x, y: header_y + header_h, w: table_w, h: 1.0 * scale, role: .TableLine })
     layout.total_height = layout.total_height + 1.0 * scale
-    // Body rows.
     for rj in bi + 1u64..row_end {
         if doc_blocks[rj].body is .TableRow { cells } {
-            let ry = layout.total_height
-            let rh = lay_table_row(
+            let _ = lay_table_row(
                 mut layout, cells, aligns, col_x.view_of(), col_w.view_of(),
                 size_pt, line_h, false, pad, scale, mut v
             )
-            let _ = ry
-            layout.total_height = layout.total_height + 0.0
-            if rh <= 0.0 { }
         }
     }
     row_end
@@ -1105,84 +1282,77 @@ pub fn MarkdownLayout.wrap(
 ) -> MarkdownLayout {
     let s = md_scale_value(scale)
     let w = if std.f32.is_finite(width) && width > 16.0 * s { width } else { 16.0 * s }
-    let layout = MarkdownLayout { lines: [], runs: [], rects: [], total_height: 0.0, width: w, scale: s }
+    let layout = MarkdownLayout {
+        lines: [], runs: [], rects: [], bars: [], max_bar_h: 0.0,
+        total_height: 0.0, width: w, scale: s
+    }
+    let qr = QuoteRun { y0s: [], end_y: 0.0, prev_quote: false, scale: s }
     let bi: u64 = 0u64
     while bi < doc.blocks.len() {
         let block = doc.blocks[bi]
         let q = md_visual_quote(block)
         let l = md_visual_list(block)
         let prev_height = layout.total_height
-        let is_list = match block.body { .ListItem { .. } => true, _ => false }
-        let marker_none = match block.body { .ListItem { marker, .. } => marker is .None, _ => false }
         if prev_height > 0.0 {
             let gap: f32 = match block.body {
-                .ListItem { .. } => if marker_none || is_list { 2.0 * s } else { 4.0 * s }
+                .ListItem { marker, .. } => if marker is .None { 3.0 * s } else { 2.0 * s }
                 .Heading { .. } => 9.0 * s
                 .Paragraph { .. } => 8.0 * s
                 .Code { .. } => 9.0 * s
                 .Rule => 8.0 * s
                 .TableHeader { .. } => 9.0 * s
                 .TableRow { .. } => 0.0
+                .Metadata { .. } => 6.0 * s
             }
             layout.total_height = prev_height + gap
         }
         let block_y0 = layout.total_height
         match block.body {
             .Paragraph { runs } => {
-                let quote_x = q.to_f32() * MD_QUOTE_STEP * s
-                let list_x = quote_x + l.to_f32() * MD_LIST_STEP * s
-                let x0 = if l > 0u64 { list_x + MD_LIST_MARKER * s } else { quote_x }
-                let max_w = if w - x0 > 12.0 * s { w - x0 } else { 12.0 * s }
+                let ind = md_indent(w, q, l, s, MD_LIST_MARKER * s)
                 layout_flow_block(
-                    mut layout, runs.view_of(), block.quote_depth, block.list_depth,
-                    MD_BODY_PT * s, false, md_block_ink(block.quote_depth), 0u8, "", x0, x0, max_w, s, mut v
+                    mut layout, runs.view_of(),
+                    MdFlowStyle { size_pt: MD_BODY_PT * s, line_h: md_line_height(MD_BODY_PT * s), force_bold: false, ink: md_block_ink(block.quote_depth), heading_level: 0u8 },
+                    mut MdFlowFrame { marker: "", marker_x: ind.x0, x0: ind.x0, max_w: ind.max_w, scale: s, line_h: md_line_height(MD_BODY_PT * s) },
+                    mut v
                 )
-                layout_quote_bars(mut layout, block.quote_depth, block_y0, layout.total_height, s)
                 bi += 1u64
             }
             .Heading { level, runs } => {
-                let quote_x = q.to_f32() * MD_QUOTE_STEP * s
-                let list_x = quote_x + l.to_f32() * MD_LIST_STEP * s
-                let x0 = if l > 0u64 { list_x + MD_LIST_MARKER * s } else { quote_x }
-                let max_w = if w - x0 > 12.0 * s { w - x0 } else { 12.0 * s }
+                let ind = md_indent(w, q, l, s, MD_LIST_MARKER * s)
                 let size_pt = md_heading_pt(level) * s
+                let lh = md_line_height(size_pt)
                 layout_flow_block(
-                    mut layout, runs.view_of(), block.quote_depth, block.list_depth,
-                    size_pt, true, .Primary, level, "", x0, x0, max_w, s, mut v
+                    mut layout, runs.view_of(),
+                    MdFlowStyle { size_pt, line_h: lh, force_bold: true, ink: .Primary, heading_level: level },
+                    mut MdFlowFrame { marker: "", marker_x: ind.x0, x0: ind.x0, max_w: ind.max_w, scale: s, line_h: lh },
+                    mut v
                 )
-                layout_quote_bars(mut layout, block.quote_depth, block_y0, layout.total_height, s)
                 bi += 1u64
             }
-            .Code { language, text } => {
+            .Code { text, .. } => {
                 layout_code_block(mut layout, text, q, l, w, s, mut v)
-                layout_quote_bars(mut layout, block.quote_depth, block_y0, layout.total_height, s)
                 bi += 1u64
             }
             .Rule => {
-                let quote_x = q.to_f32() * MD_QUOTE_STEP * s
-                let list_x = quote_x + l.to_f32() * MD_LIST_STEP * s
-                let x0 = if l > 0u64 { list_x + MD_LIST_MARKER * s } else { quote_x }
-                let rw = if w - x0 > 12.0 * s { w - x0 } else { 12.0 * s }
-                layout.rects.push(MarkdownRect { x: x0, y: block_y0, w: rw, h: 1.0 * s, role: .Rule })
+                let ind = md_indent(w, q, l, s, MD_LIST_MARKER * s)
+                layout.rects.push(MarkdownRect { x: ind.x0, y: block_y0, w: ind.max_w, h: 1.0 * s, role: .Rule })
                 layout.total_height = block_y0 + 8.0 * s
-                layout_quote_bars(mut layout, block.quote_depth, block_y0, layout.total_height, s)
                 bi += 1u64
             }
             .ListItem { marker, task, runs } => {
-                let quote_x = q.to_f32() * MD_QUOTE_STEP * s
-                let list_x = quote_x + l.to_f32() * MD_LIST_STEP * s
-                let marker_x = list_x
                 let mk = md_marker_text(marker, task)
                 let mk_font = ui.Font.sized(MD_BODY_PT * s, ui.FACE_REGULAR)
                 let mk_w = if mk.len() > 0u64 { v.measure_text(mk, mk_font) } else { 0.0 }
                 let col_w = if mk_w + 4.0 * s > MD_LIST_MARKER * s { mk_w + 4.0 * s } else { MD_LIST_MARKER * s }
-                let x0 = list_x + col_w
-                let max_w = if w - x0 > 12.0 * s { w - x0 } else { 12.0 * s }
+                let ind = md_indent(w, q, l, s, col_w)
+                let lh = md_line_height(MD_BODY_PT * s)
                 layout_flow_block(
-                    mut layout, runs.view_of(), block.quote_depth, block.list_depth,
-                    MD_BODY_PT * s, false, md_block_ink(block.quote_depth), 0u8, mk, marker_x, x0, max_w, s, mut v
+                    mut layout, runs.view_of(),
+                    MdFlowStyle { size_pt: MD_BODY_PT * s, line_h: lh, force_bold: false, ink: md_block_ink(block.quote_depth), heading_level: 0u8 },
+                    mut MdFlowFrame { marker: mk, marker_x: ind.list_x, x0: ind.x0, max_w: ind.max_w, scale: s, line_h: lh },
+                    mut v
                 )
-                layout_quote_bars(mut layout, block.quote_depth, block_y0, layout.total_height, s)
                 bi += 1u64
             }
             .TableHeader { aligns, cells } => {
@@ -1190,14 +1360,21 @@ pub fn MarkdownLayout.wrap(
                     mut layout, doc.blocks.view_of(), bi, aligns.view_of(), cells.view_of(),
                     q, l, w, s, mut v
                 )
-                layout_quote_bars(mut layout, block.quote_depth, block_y0, layout.total_height, s)
                 bi = next
             }
             .TableRow { cells } => {
+                let _ = cells
+                bi += 1u64
+            }
+            .Metadata { label, value } => {
+                let ind = md_indent(w, q, l, s, MD_LIST_MARKER * s)
+                layout_metadata_block(mut layout, label, value, ind.x0, ind.max_w, s, mut v)
                 bi += 1u64
             }
         }
+        quote_run_observe(mut qr, mut layout, block.quote_depth, block_y0, layout.total_height)
     }
+    quote_run_finish(mut qr, mut layout)
     if layout.total_height > 0.0 { layout.total_height = layout.total_height + 6.0 * s }
     layout
 }
@@ -1245,8 +1422,20 @@ priv fn md_first_rect(layout: MarkdownLayout, scroll_y: f32) -> u64 {
     lo
 }
 
-/// Draws only the lines and decoration rectangles intersecting [scroll_y, scroll_y + viewport_h].
-/// The visible lines are located by binary search; warm frames make no heap allocations.
+priv fn md_first_bar(layout: MarkdownLayout, scroll_y: f32) -> u64 {
+    let need = scroll_y - layout.max_bar_h
+    let lo: u64 = 0u64
+    let hi: u64 = layout.bars.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if layout.bars[mid].y < need { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+/// Draws only the lines, bars and decoration rectangles intersecting
+/// [scroll_y, scroll_y + viewport_h]. Visible lines are located by binary search;
+/// warm frames make no heap allocations.
 pub fn draw_markdown(
     mut v: ui.View<LauncherMsg>,
     layout: MarkdownLayout,
@@ -1268,11 +1457,25 @@ pub fn draw_markdown(
         while ri < layout.rects.len() {
             let rc = layout.rects[ri]
             if rc.y >= bottom { break }
-            let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(rc.x, rc.y - sy, rc.w, rc.h),
-                fill: md_rect_color(pal, rc.role),
-            })
+            if rc.y + rc.h > sy {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(rc.x, rc.y - sy, rc.w, rc.h),
+                    fill: md_rect_color(pal, rc.role),
+                })
+            }
             ri += 1u64
+        }
+        let bi = md_first_bar(layout, sy)
+        while bi < layout.bars.len() {
+            let bar = layout.bars[bi]
+            if bar.y >= bottom { break }
+            if bar.y + bar.h > sy {
+                let _ = v.paint_rect(ui.PaintRect {
+                    at: ui.Rect.new(bar.x, bar.y - sy, bar.w, bar.h),
+                    fill: md_rect_color(pal, bar.role),
+                })
+            }
+            bi += 1u64
         }
         let li = md_first_line(layout, sy)
         while li < layout.lines.len() {
@@ -1300,30 +1503,21 @@ pub fn draw_markdown(
                         fill: pal.text_secondary,
                     })
                 }
-            }
-            li += 1u64
-        }
-        let li2 = md_first_line(layout, sy)
-        while li2 < layout.lines.len() {
-            let line = layout.lines[li2]
-            if line.y >= bottom { break }
-            for k in 0..line.run_len {
-                let run = layout.runs[line.run_start + k]
                 if run.text.len() > 0u64 {
                     let _ = v.paint_text(run.text, ui.PaintText {
-                        at: ui.Rect.new(run.x, run.y - sy, run.w + 1.0, run.h),
+                        at: ui.Rect.new(run.x, ry, run.w + 1.0, run.h),
                         color: md_ink_color(pal, run.ink),
                         font: run.font,
                     })
                 }
             }
-            li2 += 1u64
+            li += 1u64
         }
         let cur_y: f32 = 0.0
         let child_ix: u64 = 0u64
-        let li3 = md_first_line(layout, sy)
-        while li3 < layout.lines.len() {
-            let line = layout.lines[li3]
+        let li2 = md_first_line(layout, sy)
+        while li2 < layout.lines.len() {
+            let line = layout.lines[li2]
             if line.y >= bottom { break }
             let want_y = if line.y > sy { line.y - sy } else { 0.0 }
             if want_y > cur_y + 0.01 {
@@ -1340,7 +1534,7 @@ pub fn draw_markdown(
             }
             child_ix += 1u64
             cur_y = cur_y + lh
-            li3 += 1u64
+            li2 += 1u64
         }
     }
 }
