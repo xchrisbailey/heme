@@ -12,6 +12,7 @@ priv fn cmd_entry(
         ext_id: ext_id.clone()
         ext_name: "Ext ${ext_id}"
         command_id: command_id.clone()
+        ext_dir: "/cfg/extensions/${ext_id}"
         title: title.clone()
         keyword: keyword.clone()
         icon: .Symbol("star")
@@ -381,8 +382,8 @@ test "escape steps, back, and nested push and pop navigate extension views" {
     let _ = open_ready_pr(mut app)
     assert app.state.mode is .Extension
     assert app.state.ext_views.views[0].query.is_empty()
-    let _ = reduce_ext(mut app, .QueryChanged("abc"))
-    assert app.state.ext_views.views[0].query == "abc"
+    let _ = reduce_ext(mut app, .QueryChanged("a"))
+    assert app.state.ext_views.views[0].query == "a"
     let menu_acts = reduce_ext(mut app, .OpenActionMenu)
     assert menu_acts.is_empty()
     match app.state.ext_views.views[0].menu {
@@ -397,7 +398,7 @@ test "escape steps, back, and nested push and pop navigate extension views" {
     let esc_menu = reduce_ext(mut app, .EscapePressed)
     assert esc_menu.is_empty()
     assert app.state.ext_views.views[0].menu is .None
-    assert app.state.ext_views.views[0].query == "abc"
+    assert app.state.ext_views.views[0].query == "a"
     let _ = reduce_ext(mut app, .MoveNext)
     assert app.state.ext_views.views[0].selected == 1u64
 

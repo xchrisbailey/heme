@@ -1,49 +1,268 @@
 namespace heme
 
-pub fn draw_ext_icon(
+@derive(Copy)
+pub struct HemeListStyles {
+    pub divider: ui.StyleId
+    pub row_normal: ui.StyleId
+    pub row_selected: ui.StyleId
+    pub name: ui.StyleId
+    pub name_selected: ui.StyleId
+    pub subtitle: ui.StyleId
+    pub dir: ui.StyleId
+    pub dot: ui.StyleId
+    pub empty: ui.StyleId
+    pub footer_hint: ui.StyleId
+    pub footer_btn: ui.StyleId
+    pub chip: ui.StyleId
+}
+
+/// Shared row, text, footer and search-chrome styles for app results and extension lists.
+pub fn heme_list_styles(mut v: ui.View<LauncherMsg>, pal: HemePalette) -> HemeListStyles {
+    let divider = v.style(ui.Style { bg: .Some(pal.divider) })
+    let row_normal = v.style(ui.Style {
+        radius: 10.0
+        hover_bg: .Some(pal.row_hover_bg)
+    })
+    let row_selected = v.style(ui.Style {
+        bg: .Some(pal.row_selected_bg)
+        radius: 10.0
+        hover_bg: .Some(pal.row_selected_bg)
+    })
+    let name = v.style(ui.Style {
+        color: .Some(pal.text_primary)
+        font: ui.Font.sized(15.0, ui.FACE_MEDIUM)
+        text_trim: .Cap
+    })
+    let name_selected = v.style(ui.Style {
+        color: .Some(pal.text_primary)
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+        text_trim: .Cap
+    })
+    let subtitle = v.style(ui.Style {
+        color: .Some(pal.text_muted)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        text_trim: .Cap
+    })
+    let dot = v.style(ui.Style { bg: .Some(pal.running_dot), radius: 2.5 })
+    let empty = v.style(ui.Style {
+        color: .Some(pal.text_muted)
+        font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+    })
+    let footer_hint = v.style(ui.Style {
+        color: .Some(pal.text_muted)
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
+    let footer_btn = v.style(ui.Style {
+        color: .Some(pal.text_secondary)
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        radius: 5.0
+        pad: ui.Insets.xy(6.0, 3.0)
+        hover_bg: .Some(pal.row_hover_bg)
+    })
+    let chip = v.style(ui.Style {
+        bg: .Some(pal.pill_bg)
+        color: .Some(pal.pill_text)
+        font: ui.Font.sized(12.0, ui.FACE_MONO)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+        text_trim: .Cap
+    })
+    HemeListStyles {
+        divider
+        row_normal
+        row_selected
+        name
+        name_selected
+        subtitle
+        dir: subtitle
+        dot
+        empty
+        footer_hint
+        footer_btn
+        chip
+    }
+}
+
+pub fn heme_row_box(selected: bool, styles: HemeListStyles) -> ui.Box {
+    ui.Box {
+        w: .Fill
+        h: .Fixed { pt: ROW_H_PT }
+        align: .Center
+        gap: 12.0
+        pad: ui.Insets.xy(10.0, 0.0)
+        style: if selected { styles.row_selected } else { styles.row_normal }
+    }
+}
+
+pub fn heme_footer_box() -> ui.Box {
+    ui.Box {
+        w: .Fill
+        h: .Fixed { pt: FOOTER_H_PT }
+        align: .Center
+        justify: .SpaceBetween
+        pad: ui.Insets.xy(16.0, 0.0)
+    }
+}
+
+pub fn heme_shortcut_label(ix: u64) -> str {
+    match ix {
+        0u64 => "⌘1"
+        1u64 => "⌘2"
+        2u64 => "⌘3"
+        3u64 => "⌘4"
+        4u64 => "⌘5"
+        5u64 => "⌘6"
+        6u64 => "⌘7"
+        7u64 => "⌘8"
+        8u64 => "⌘9"
+        _ => ""
+    }
+}
+
+pub fn heme_field_font() -> ui.Font {
+    ui.Font.sized(20.0, ui.FACE_REGULAR)
+}
+
+pub fn heme_field_style(mut v: ui.View<LauncherMsg>, pal: HemePalette) -> ui.StyleId {
+    let font = heme_field_font()
+    v.style(ui.Style {
+        bg: .Some(pal.field_bg)
+        color: .Some(pal.text_primary)
+        font
+        border_w: 0.0
+        pad: ui.Insets.zero()
+    })
+}
+
+pub fn heme_query_field(
+    mut v: ui.View<LauncherMsg>,
+    placeholder: str,
+    value: str,
+    font: ui.Font,
+    style: ui.StyleId,
+) {
+    v.field(
+        "query",
+        placeholder,
+        value,
+        ui.FieldSpec {
+            w: .Fill
+            h: .Fixed { pt: 34.0 }
+            font: .Some(font)
+            style
+        },
+        { move next => LauncherMsg.QueryChanged(move next) },
+    )
+}
+
+@derive(Copy, Eq)
+pub enum ExtIconClass {
+    None
+    File
+    Emoji
+    Symbol
+}
+
+/// Pure icon classifier for protocol item icons: paths and image names are files, non-ASCII is an
+/// emoji, an ASCII name is an SF Symbol, and an empty string draws no icon.
+pub fn classify_ext_icon(raw: str) -> ExtIconClass {
+    if raw.is_empty() {
+        return .None
+    }
+    if raw.byte(0u64) >= 128u8 {
+        return .Emoji
+    }
+    if raw.byte(0u64) == 47u8 || raw.starts_with("~/") {
+        return .File
+    }
+    if raw.starts_with("~") {
+        return .None
+    }
+    let path_like = std.text.contains(raw, "/") || ext_image_path(raw)
+    if path_like {
+        if ext_path_has_dotdot(raw) {
+            return .None
+        }
+        return .File
+    }
+    .Symbol
+}
+
+pub fn draw_ext_icon_value(
     mut v: ui.View<LauncherMsg>,
     key: str,
     icon: ExtIcon,
+    ext_dir: str,
     box_size: ui.Size,
     symbol_color: ui.Color,
+    images: ExtImageCache,
 ) {
-    let kind: ui.IconKind = .File
-    let tint: ui.IconTint = .Native { alpha: 1.0 }
-    let pt_size: f32 = 0.0
-    let text = match icon {
-        .Symbol(name) => {
-            kind = .Symbol
-            tint = .Color { color: symbol_color }
-            pt_size = 20.0
-            name
+    match icon {
+        .Symbol(name) => draw_ext_icon(mut v, key, name, ext_dir, box_size, symbol_color, images)
+        .File(path) => draw_ext_icon(mut v, key, path, ext_dir, box_size, symbol_color, images)
+        .Emoji(glyph) => draw_ext_icon(mut v, key, glyph, ext_dir, box_size, symbol_color, images)
+    }
+}
+
+pub fn draw_ext_icon(
+    mut v: ui.View<LauncherMsg>,
+    key: str,
+    raw: str,
+    ext_dir: str,
+    box_size: ui.Size,
+    symbol_color: ui.Color,
+    images: ExtImageCache,
+) {
+    match classify_ext_icon(raw) {
+        .None => {
+            v.spacer(key, .Fixed { pt: box_size.w }, .Fixed { pt: box_size.h })
         }
-        .File(path) => path
-        .Emoji(glyph) => {
-            kind = .Emoji
-            glyph
+        .File => {
+            let is_abs = raw.byte(0u64) == 47u8 || raw.starts_with("~/")
+            if is_abs || ext_dir.is_empty() {
+                if ext_image_path(raw) {
+                    if images.ready_id(raw) is .Some(id) {
+                        v.image(key, box_size, id)
+                        return
+                    }
+                }
+                let spec = ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } }
+                v.icon(key, raw, box_size, spec)
+            } else {
+                let path = "${ext_dir}/${raw}"
+                if ext_image_path(path) {
+                    if images.ready_id(path) is .Some(id) {
+                        v.image(key, box_size, id)
+                        return
+                    }
+                }
+                let spec = ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } }
+                v.icon(key, path, box_size, spec)
+            }
+        }
+        .Emoji => {
+            let spec = ui.IconSpec { kind: .Emoji, tint: .Native { alpha: 1.0 } }
+            v.icon(key, raw, box_size, spec)
+        }
+        .Symbol => {
+            let spec = ui.IconSpec {
+                kind: .Symbol
+                pt_size: 20.0
+                tint: .Color { color: symbol_color }
+            }
+            v.icon(key, raw, box_size, spec)
         }
     }
-    let spec = ui.IconSpec { kind, pt_size, tint }
-    v.icon(key, text, box_size, spec)
 }
 
-priv fn ext_current_title(app: LauncherApp) -> str {
-    let n = app.state.ext_views.views.len()
-    if n == 0u64 { return "" }
-    app.state.ext_views.views[n - 1u64].title.clone()
-}
+pub const EXT_NOTE_H_PT: f32 = 40.0
 
-priv fn ext_current_query(app: LauncherApp) -> str {
-    let n = app.state.ext_views.views.len()
-    if n == 0u64 { return "" }
-    app.state.ext_views.views[n - 1u64].query.clone()
-}
-
-priv fn ext_current_placeholder(app: LauncherApp) -> str {
-    let n = app.state.ext_views.views.len()
-    if n == 0u64 { return "Search…" }
-    let p = app.state.ext_views.views[n - 1u64].placeholder
-    if p.is_empty() { "Search…" } else { p.clone() }
+pub fn ext_tone_color(tone: ExtTone, pal: HemePalette) -> ui.Color {
+    match tone {
+        .Info => pal.text_secondary
+        .Success => ui.Color.srgb(48u8, 185u8, 96u8, 1.0)
+        .Error => ui.Color.srgb(235u8, 76u8, 66u8, 1.0)
+    }
 }
 
 priv fn bind_ext_key(
@@ -84,25 +303,250 @@ priv fn attach_extension_shortcuts(mut v: ui.View<LauncherMsg>, on_field: bool) 
     }
 }
 
-pub fn draw_extension_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<LauncherMsg>) {
-    attach_extension_shortcuts(mut v, false)
-    let field_font = ui.Font.sized(20.0, ui.FACE_REGULAR)
-    let field_style = v.style(ui.Style {
-        bg: .Some(pal.field_bg)
-        color: .Some(pal.text_primary)
-        font: field_font
-        border_w: 0.0
-        pad: ui.Insets.zero()
+priv fn ext_tail_end(log_tail: str) -> str {
+    let limit: u64 = 480u64
+    if log_tail.is_empty() {
+        return ""
+    }
+    if log_tail.len() <= limit {
+        return log_tail.clone()
+    }
+    let mut_start = log_tail.len() - limit
+    while mut_start < log_tail.len() && (log_tail.byte(mut_start) & 0xC0u8) == 0x80u8 {
+        mut_start = mut_start + 1u64
+    }
+    let b = std.text.Builder.new()
+    b.push_str_range(log_tail, mut_start, log_tail.len() - mut_start)
+    b.finish()
+}
+
+priv fn draw_ext_rows(
+    app: LauncherApp,
+    view: ExtensionView,
+    pal: HemePalette,
+    styles: HemeListStyles,
+    theme: ui.tokens.Theme,
+    mut v: ui.View<LauncherMsg>,
+) {
+    let page = ext_page_size(app.state)
+    let count = view.visible.len()
+    let first = if view.first_visible > count { count } else { view.first_visible }
+    let end = std.num.min(count, first + page)
+    if count == 0u64 {
+        return
+    }
+    for pos in first..end {
+        let offset = pos - first
+        let item_ix = view.visible[pos]
+        match view.body {
+            .Some(.List { items, .. }) => {
+                if item_ix >= items.len() {
+                    continue
+                }
+                let is_sel = pos == view.selected
+                v.row_ix(pos, heme_row_box(is_sel, styles)) { mut v =>
+                    if item_ix < view.row_labels.len() {
+                        v.describe(ui.SELECTABLE | (if is_sel { ui.SELECTED } else { 0u8 }), view.row_labels[item_ix])
+                    } else {
+                        v.describe(ui.SELECTABLE | (if is_sel { ui.SELECTED } else { 0u8 }), "")
+                    }
+                    draw_ext_icon(
+                        mut v,
+                        "ic",
+                        items[item_ix].icon,
+                        view.ext_dir,
+                        ui.Size { w: 32.0, h: 32.0 },
+                        pal.text_primary,
+                        app.ext_images,
+                    )
+                    v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                        v.text_box(
+                            "nm",
+                            items[item_ix].title,
+                            .Fill,
+                            .Hug,
+                            if is_sel { styles.name_selected } else { styles.name },
+                        )
+                        if !items[item_ix].subtitle.is_empty() {
+                            v.text_box("sub", items[item_ix].subtitle, .Fill, .Hug, styles.subtitle)
+                        }
+                    })
+                    if !items[item_ix].accessory.is_empty() {
+                        v.text("acc", items[item_ix].accessory, styles.dir)
+                    }
+                    if offset < 9u64 {
+                        ui.kit.kbd(mut v, "k", heme_shortcut_label(offset), theme)
+                    }
+                }
+                v.on_click(.ActivateIndex(offset))
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn draw_ext_menu(
+    app: LauncherApp,
+    view: ExtensionView,
+    pal: HemePalette,
+    styles: HemeListStyles,
+    mut v: ui.View<LauncherMsg>,
+) {
+    let menu = match view.menu {
+        .Some(m) => m
+        .None => return
+    }
+    let item_ix_opt = selected_item_index(view)
+    let .Some(item_ix) = item_ix_opt else { return }
+    let .Some(.List { items, .. }) = view.body else { return }
+    if item_ix >= items.len() {
+        return
+    }
+    let actions = items[item_ix].actions
+    let total = actions.len()
+    if total == 0u64 {
+        return
+    }
+    let max_items: u64 = 6u64
+    let mut_start: u64 = 0u64
+    if total > max_items {
+        let sel = menu.selected
+        let target = if sel > 2u64 { sel - 2u64 } else { 0u64 }
+        mut_start = target
+        if mut_start + max_items > total {
+            mut_start = total - max_items
+        }
+    }
+    let menu_end = std.num.min(total, mut_start + max_items)
+    let overlay_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(ui.Color.clear())
     })
-    let title_style = v.style(ui.Style {
-        color: .Some(pal.text_primary)
+    v.stack("menu_overlay", ui.Box { w: .Fill, h: .Fill, style: overlay_st }, |mut v| {
+        v.rect("menu_backdrop", ui.Box { w: .Fill, h: .Fill })
+        v.on_click(.EscapePressed)
+        v.decorative()
+        v.col("menu_place", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .End
+            justify: .End
+            pad: ui.Insets.xy(12.0, 12.0)
+        }) { mut v =>
+            let panel_bg = if app.state.effective_theme is .Light {
+                ui.Color.srgb(248u8, 248u8, 252u8, 0.96)
+            } else {
+                ui.Color.srgb(34u8, 34u8, 40u8, 0.96)
+            }
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(panel_bg)
+                border_w: 1.0
+                border: .Some(pal.panel_border)
+                radius: 10.0
+                pad: ui.Insets.all(6.0)
+                shadow_blur: 18.0
+                shadow_dy: 6.0
+                shadow_alpha: 0.25
+            })
+            let menu_h = (menu_end - mut_start).to_f32() * 34.0 + 12.0
+            v.col("action_menu", ui.Box {
+                style: panel_st
+                w: .Fixed { pt: 270.0 }
+                h: .Fixed { pt: menu_h }
+                gap: 2.0
+            }) { mut v =>
+                v.describe_pane_title("Actions")
+                for ax in mut_start..menu_end {
+                    let is_sel = ax == menu.selected
+                    let label = actions[ax].title
+                    v.row_ix(ax, ui.Box {
+                        w: .Fill
+                        h: .Fixed { pt: 32.0 }
+                        align: .Center
+                        pad: ui.Insets.xy(8.0, 0.0)
+                        style: if is_sel { styles.row_selected } else { styles.row_normal }
+                    }) { mut v =>
+                        v.describe(ui.SELECTABLE | (if is_sel { ui.SELECTED } else { 0u8 }), label)
+                        v.text_box("menu_txt", actions[ax].title, .Fill, .Hug, if is_sel { styles.name_selected } else { styles.name })
+                        if is_sel {
+                            ui.kit.kbd(mut v, "k", "↵", app.state.effective_theme)
+                        }
+                    }
+                    v.on_click(.RunAction(ax))
+                }
+            }
+        }
+    })
+}
+
+priv fn draw_ext_failure(
+    app: LauncherApp,
+    message: str,
+    log_tail: str,
+    styles: HemeListStyles,
+    inner_h: f32,
+    mut v: ui.View<LauncherMsg>,
+) {
+    let theme = app.state.effective_theme
+    let pal = palette_for(theme)
+    let title_st = v.style(ui.Style {
+        color: .Some(ext_tone_color(.Error, pal))
         font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
-        text_trim: .Cap
     })
-    let query = ext_current_query(app)
-    let placeholder = ext_current_placeholder(app)
-    let title = ext_current_title(app)
-    let query_empty = query.is_empty()
+    let log_st = v.style(ui.Style {
+        color: .Some(pal.text_muted)
+        font: ui.Font.sized(11.0, ui.FACE_MONO)
+    })
+    let tail = ext_tail_end(log_tail)
+    v.col("ext_failed", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: inner_h }
+        pad: ui.Insets.xy(14.0, 12.0)
+        gap: 8.0
+    }) { mut v =>
+        v.text_box("err_msg", message, .Fill, .Hug, title_st)
+        v.describe_live_polite()
+        if !tail.is_empty() {
+            v.text_box("err_log", tail, .Fill, .Hug, log_st)
+        }
+        v.row("err_actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
+            ui.kit.button(
+                mut v,
+                "retry_btn",
+                "Retry (⌘R)",
+                ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
+                theme,
+                .Retry,
+            )
+            ui.kit.button(
+                mut v,
+                "log_btn",
+                "Open Log",
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                theme,
+                .OpenLog,
+            )
+        })
+    }
+}
+
+pub fn draw_extension_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<LauncherMsg>) {
+    let n = app.state.ext_views.views.len()
+    if n == 0u64 {
+        return
+    }
+    let ix = n - 1u64
+    let view = app.state.ext_views.views[ix]
+    let theme = app.state.effective_theme
+    attach_extension_shortcuts(mut v, false)
+    let styles = heme_list_styles(mut v, pal)
+    let field_font = heme_field_font()
+    let field_style = heme_field_style(mut v, pal)
+    let query_empty = view.query.is_empty()
+
     v.row("search_bar", ui.Box {
         w: .Fill
         h: .Fixed { pt: SEARCH_BAR_H_PT }
@@ -110,19 +554,8 @@ pub fn draw_extension_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<La
         gap: 12.0
         pad: ui.Insets.xy(16.0, 0.0)
     }) { mut v =>
-        v.text_box("ext_title", title, .Hug, .Hug, title_style)
-        v.field(
-            "query",
-            placeholder,
-            query,
-            ui.FieldSpec {
-                w: .Fill
-                h: .Fixed { pt: 34.0 }
-                font: .Some(field_font)
-                style: field_style
-            },
-            { move next => LauncherMsg.QueryChanged(move next) },
-        )
+        v.text("ext_title", view.chip_title, styles.chip)
+        heme_query_field(mut v, view.placeholder, view.query, field_font, field_style)
         attach_extension_shortcuts(mut v, true)
         v.on_input(|move ev| {
             if query_empty && ev.mods.cmd == false && ev.mods.ctrl == false && ev.mods.opt == false {
@@ -134,4 +567,254 @@ pub fn draw_extension_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<La
             .Pass
         })
     }
+
+    let rows = app.state.config.max_results
+    let inner_h = rows.to_f32() * ROW_H_PT
+    let body_h = inner_h + 16.0
+
+    v.rect("div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: styles.divider })
+    v.stack("ext_body", ui.Box { w: .Fill, h: .Fixed { pt: body_h } }, |mut v| {
+        v.col("ext_list", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: body_h }
+            pad: ui.Insets.xy(8.0, 8.0)
+        }) { mut v =>
+            let has_list = view.body is .Some(.List { .. })
+            if has_list {
+                let count = view.visible.len()
+                if count == 0u64 {
+                    let empty_text = match view.body {
+                        .Some(.List { empty, .. }) => if empty.is_empty() { "No results" } else { empty }
+                        _ => "No results"
+                    }
+                    v.row("empty_row", ui.Box {
+                        w: .Fill
+                        h: .Fixed { pt: ROW_H_PT }
+                        align: .Center
+                        justify: .Center
+                    }) { mut v =>
+                        v.text("empty_txt", empty_text, styles.empty)
+                    }
+                } else {
+                    draw_ext_rows(app, view, pal, styles, theme, mut v)
+                }
+            } else if view.status is .Failed { message, log_tail } {
+                draw_ext_failure(app, message, log_tail, styles, inner_h, mut v)
+            } else if view.status is .Loading && view.show_spinner {
+                v.row("ext_loading", ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: inner_h }
+                    align: .Center
+                    justify: .Center
+                    gap: 10.0
+                }) { mut v =>
+                    ui.kit.spinner(mut v, "ext_spin", 24.0, pal.accent)
+                    v.text("ext_loading_txt", "Loading…", styles.empty)
+                }
+            }
+        }
+        v.on_input(|move ev| {
+            match ev.kind {
+                .Wheel { dy, .. } => .Send(.ExtScroll { dy })
+                _ => .Pass
+            }
+        })
+        if view.status is .Failed { message, .. } && (view.body is .Some(.List { .. })) {
+            let banner_st = v.style(ui.Style {
+                bg: .Some(ui.Color.srgb(200u8, 50u8, 44u8, 0.18))
+                radius: 6.0
+            })
+            let banner_txt_st = v.style(ui.Style {
+                color: .Some(ext_tone_color(.Error, pal))
+                font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                text_trim: .Cap
+            })
+            let line = ui.tokens.fit(message, 100u64, ui.tokens.Cut.Right)
+            v.col("fail_banner_place", ui.Box {
+                w: .Fill
+                h: .Fill
+                justify: .End
+                pad: ui.Insets.xy(10.0, 10.0)
+            }) { mut v =>
+                v.row("error_banner", ui.Box {
+                    w: .Fill
+                    h: .Fixed { pt: 26.0 }
+                    align: .Center
+                    pad: ui.Insets.xy(10.0, 0.0)
+                    style: banner_st
+                }) { mut v =>
+                    v.text_box("error_banner_txt", line, .Fill, .Hug, banner_txt_st)
+                    v.describe_live_polite()
+                }
+            }
+        }
+        if view.menu is .Some(_) {
+            draw_ext_menu(app, view, pal, styles, mut v)
+        }
+    })
+
+    v.rect("div_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: styles.divider })
+    v.row("footer", heme_footer_box()) { mut v =>
+        if view.visible.is_empty() {
+            v.text("hints", "", styles.footer_hint)
+        } else {
+            match selected_item_index(view) {
+                .Some(item_ix) => {
+                    if item_ix < view.row_hints.len() {
+                        v.text("hints", view.row_hints[item_ix], styles.footer_hint)
+                    } else {
+                        v.text("hints", "", styles.footer_hint)
+                    }
+                }
+                .None => v.text("hints", "", styles.footer_hint)
+            }
+        }
+        v.row("footer_right", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }, |mut v| {
+            let truncated = match view.body {
+                .Some(.List { truncated, .. }) => truncated
+                _ => false
+            }
+            if truncated {
+                v.text("trunc", "Showing the first 5,000 items", styles.footer_hint)
+            }
+            if view.toast is .Some(t) {
+                let toast_st = v.style(ui.Style {
+                    color: .Some(ext_tone_color(t.tone, pal))
+                    font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+                    text_trim: .Cap
+                })
+                v.text("toast", t.message, toast_st)
+                v.describe_live_polite()
+            }
+            let loading_with_body = (view.status is .Loading) && (view.body is .Some(_))
+            if loading_with_body && view.show_spinner {
+                ui.kit.spinner(mut v, "ext_prog", 14.0, pal.accent)
+            }
+        })
+    }
+}
+
+/// Warms the image cache for visible rows only (a few files per call). Runs in the event loop,
+/// never in reduce or draw, so drawing stays pure and zero-allocation when warm.
+pub fn prepare_extension_images(mut app: LauncherApp, mut sh: ui.Window) -> bool needs { MacPlatform, ui.WindowHost } {
+    let changed = false
+    let budget = EXT_IMAGE_BATCH_PER_FRAME
+    if app.state.mode is .Extension {
+        let n = app.state.ext_views.views.len()
+        if n > 0u64 {
+            let ix = n - 1u64
+            let view = app.state.ext_views.views[ix]
+            let page = ext_page_size(app.state)
+            let count = view.visible.len()
+            let first = if view.first_visible > count { count } else { view.first_visible }
+            let end = std.num.min(count, first + page)
+            let remaining = budget
+            for pos in first..end {
+                if remaining == 0u64 { break }
+                let item_ix = view.visible[pos]
+                match view.body {
+                    .Some(.List { items, .. }) => {
+                        if item_ix >= items.len() { continue }
+                        let raw = items[item_ix].icon
+                        if classify_ext_icon(raw) is .File && ext_image_path(raw) {
+                            let is_abs = raw.byte(0u64) == 47u8 || raw.starts_with("~/")
+                            let path: str = if is_abs || view.ext_dir.is_empty() {
+                                raw
+                            } else {
+                                "${view.ext_dir}/${raw}"
+                            }
+                            if app.ext_images.find(path).is_none() {
+                                app.ext_images.ensure_decoded(path)
+                                remaining = remaining - 1u64
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    } else if app.state.mode is .Search && has_active_query(app.state.query) {
+        let remaining = budget
+        for i in 0..app.state.results.len() {
+            if remaining == 0u64 { break }
+            let entry = app.index.apps[app.state.results[i].app_idx]
+            match entry.kind {
+                .Command { icon, .. } => match icon {
+                    .File(path) => {
+                        if ext_image_path(path) && app.ext_images.find(path).is_none() {
+                            app.ext_images.ensure_decoded(path)
+                            remaining = remaining - 1u64
+                        }
+                    }
+                    _ => ()
+                }
+                .App { .. } => ()
+            }
+        }
+    }
+    if app.ext_images.flush(mut sh) {
+        changed = true
+    }
+    changed
+}
+
+pub fn ext_noview_has_progress(state: LauncherState) -> bool {
+    for i in 0..state.ext_noview_pending.len() {
+        if state.ext_noview_pending[i].show_spinner {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a visible row or search result still has an image path waiting for decoding.
+pub fn extension_images_pending(app: LauncherApp) -> bool {
+    if app.state.mode is .Extension {
+        let n = app.state.ext_views.views.len()
+        if n > 0u64 {
+            let ix = n - 1u64
+            let view = app.state.ext_views.views[ix]
+            let page = ext_page_size(app.state)
+            let count = view.visible.len()
+            let first = if view.first_visible > count { count } else { view.first_visible }
+            let end = std.num.min(count, first + page)
+            for pos in first..end {
+                let item_ix = view.visible[pos]
+                match view.body {
+                    .Some(.List { items, .. }) => {
+                        if item_ix >= items.len() { continue }
+                        let raw = items[item_ix].icon
+                        if classify_ext_icon(raw) is .File && ext_image_path(raw) {
+                            let is_abs = raw.byte(0u64) == 47u8 || raw.starts_with("~/")
+                            let path: str = if is_abs || view.ext_dir.is_empty() {
+                                raw
+                            } else {
+                                "${view.ext_dir}/${raw}"
+                            }
+                            if app.ext_images.find(path).is_none() {
+                                return true
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    } else if app.state.mode is .Search && has_active_query(app.state.query) {
+        for i in 0..app.state.results.len() {
+            let entry = app.index.apps[app.state.results[i].app_idx]
+            match entry.kind {
+                .Command { icon, .. } => match icon {
+                    .File(path) => {
+                        if ext_image_path(path) && app.ext_images.find(path).is_none() {
+                            return true
+                        }
+                    }
+                    _ => ()
+                }
+                .App { .. } => ()
+            }
+        }
+    }
+    false
 }

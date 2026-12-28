@@ -7,25 +7,11 @@ pub struct LauncherApp {
     pub frecency: FrecencyStore
     pub now_s: u64
     pub pending_actions: Vec<LauncherAction>
+    pub ext_images: ExtImageCache = ExtImageCache.new()
 }
 
 pub fn search_field_id() -> ui.Id {
     ui.key("root").child("search_bar").child("query")
-}
-
-priv fn shortcut_label_for(ix: u64) -> str {
-    match ix {
-        0u64 => "⌘1"
-        1u64 => "⌘2"
-        2u64 => "⌘3"
-        3u64 => "⌘4"
-        4u64 => "⌘5"
-        5u64 => "⌘6"
-        6u64 => "⌘7"
-        7u64 => "⌘8"
-        8u64 => "⌘9"
-        _ => ""
-    }
 }
 
 priv fn attach_search_shortcuts(mut v: ui.View<LauncherMsg>, on_field: bool) {
@@ -84,14 +70,9 @@ priv fn attach_search_shortcuts(mut v: ui.View<LauncherMsg>, on_field: bool) {
 priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<LauncherMsg>) {
     attach_search_shortcuts(mut v, false)
 
-    let field_font = ui.Font.sized(20.0, ui.FACE_REGULAR)
-    let field_style = v.style(ui.Style {
-        bg: .Some(pal.field_bg)
-        color: .Some(pal.text_primary)
-        font: field_font
-        border_w: 0.0
-        pad: ui.Insets.zero()
-    })
+    let styles = heme_list_styles(mut v, pal)
+    let field_font = heme_field_font()
+    let field_style = heme_field_style(mut v, pal)
     let pill_style = v.style(ui.Style {
         bg: .Some(pal.pill_bg)
         color: .Some(pal.pill_text)
@@ -114,69 +95,65 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
             ui.Size { w: 18.0, h: 18.0 },
             ui.IconSpec { kind: .Symbol, pt_size: 17.0, tint: .Color { color: pal.text_muted } },
         )
-        v.field(
-            "query",
-            "Search applications…",
-            app.state.query,
-            ui.FieldSpec {
-                w: .Fill
-                h: .Fixed { pt: 34.0 }
-                font: .Some(field_font)
-                style: field_style
-            },
-            { move next => LauncherMsg.QueryChanged(move next) },
-        )
+        heme_query_field(mut v, "Search applications…", app.state.query, field_font, field_style)
         attach_search_shortcuts(mut v, true)
+        if ext_noview_has_progress(app.state) {
+            ui.kit.spinner(mut v, "ext_progress", 16.0, pal.accent)
+        }
         if app.state.query.is_empty() {
             v.text("hk_pill", app.state.hotkey_display, pill_style)
         }
     }
 
+    if app.state.ext_note is .Some(note) {
+        let note_style = v.style(ui.Style {
+            color: .Some(ext_tone_color(note.tone, pal))
+            font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+            text_trim: .Cap
+        })
+        v.row("ext_note", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: EXT_NOTE_H_PT }
+            align: .Center
+            gap: 10.0
+            pad: ui.Insets.xy(16.0, 0.0)
+        }) { mut v =>
+            v.text_box("ext_note_txt", note.message, .Fill, .Hug, note_style)
+            if note.retryable {
+                ui.kit.button(
+                    mut v,
+                    "ext_note_retry",
+                    "Retry",
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                    app.state.effective_theme,
+                    .Retry,
+                )
+            }
+            if !note.ext_id.is_empty() {
+                ui.kit.button(
+                    mut v,
+                    "ext_note_log",
+                    "Open Log",
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                    app.state.effective_theme,
+                    .OpenLog,
+                )
+            }
+            if !note.log_tail.is_empty() {
+                v.describe_live_polite()
+            }
+        }
+    }
+
     if has_active_query(app.state.query) {
-        let divider_style = v.style(ui.Style { bg: .Some(pal.divider) })
-        let row_normal = v.style(ui.Style {
-            radius: 10.0
-            hover_bg: .Some(pal.row_hover_bg)
-        })
-        let row_selected = v.style(ui.Style {
-            bg: .Some(pal.row_selected_bg)
-            radius: 10.0
-            hover_bg: .Some(pal.row_selected_bg)
-        })
-        let name_style = v.style(ui.Style {
-            color: .Some(pal.text_primary)
-            font: ui.Font.sized(15.0, ui.FACE_MEDIUM)
-            text_trim: .Cap
-        })
-        let name_selected_style = v.style(ui.Style {
-            color: .Some(pal.text_primary)
-            font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
-            text_trim: .Cap
-        })
-        let dir_style = v.style(ui.Style {
-            color: .Some(pal.text_muted)
-            font: ui.Font.sized(12.0, ui.FACE_REGULAR)
-            text_trim: .Cap
-        })
-        let dot_style = v.style(ui.Style {
-            bg: .Some(pal.running_dot)
-            radius: 2.5
-        })
-        let empty_style = v.style(ui.Style {
-            color: .Some(pal.text_muted)
-            font: ui.Font.sized(14.0, ui.FACE_REGULAR)
-        })
-        let footer_hint_style = v.style(ui.Style {
-            color: .Some(pal.text_muted)
-            font: ui.Font.sized(11.5, ui.FACE_REGULAR)
-        })
-        let footer_btn_style = v.style(ui.Style {
-            color: .Some(pal.text_secondary)
-            font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
-            radius: 5.0
-            pad: ui.Insets.xy(6.0, 3.0)
-            hover_bg: .Some(pal.row_hover_bg)
-        })
+        let divider_style = styles.divider
+        let name_style = styles.name
+        let name_selected_style = styles.name_selected
+        let dir_style = styles.dir
+        let dot_style = styles.dot
+        let empty_style = styles.empty
+        let footer_hint_style = styles.footer_hint
+        let footer_btn_style = styles.footer_btn
 
         // Hairline divider
         v.rect("div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: divider_style })
@@ -209,17 +186,10 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
                     } else {
                         false
                     }
-                    v.row_ix(i, ui.Box {
-                        w: .Fill
-                        h: .Fixed { pt: ROW_H_PT }
-                        align: .Center
-                        gap: 12.0
-                        pad: ui.Insets.xy(10.0, 0.0)
-                        style: if is_sel { row_selected } else { row_normal }
-                    }) { mut v =>
+                    v.row_ix(i, heme_row_box(is_sel, styles)) { mut v =>
                         match entry.kind {
                             .App { path, .. } => v.icon("ic", path, icon_size, icon_spec)
-                            .Command { icon, .. } => draw_ext_icon(mut v, "ic", icon, icon_size, pal.text_primary)
+                            .Command { icon, ext_dir, .. } => draw_ext_icon_value(mut v, "ic", icon, ext_dir, icon_size, pal.text_primary, app.ext_images)
                         }
                         v.text_box(
                             "nm",
@@ -237,7 +207,7 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
                         }
                         v.text("dir", entry.label, dir_style)
                         if i < 9u64 {
-                            ui.kit.kbd(mut v, "k", shortcut_label_for(i), theme)
+                            ui.kit.kbd(mut v, "k", heme_shortcut_label(i), theme)
                         }
                     }
                     v.on_click(.ActivateIndex(i))
@@ -247,13 +217,7 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
 
         // Footer divider & bar
         v.rect("div_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: divider_style })
-        v.row("footer", ui.Box {
-            w: .Fill
-            h: .Fixed { pt: FOOTER_H_PT }
-            align: .Center
-            justify: .SpaceBetween
-            pad: ui.Insets.xy(16.0, 0.0)
-        }) { mut v =>
+        v.row("footer", heme_footer_box()) { mut v =>
             let is_command = false
             if app.state.selected < app.state.results.len() {
                 let selected_entry = app.index.apps[app.state.results[app.state.selected].app_idx]
@@ -589,6 +553,16 @@ pub fn on_launcher_msg(
     move msg: LauncherMsg,
     move cmds: ui.Cmds<LauncherMsg>,
 ) -> ui.Cmds<LauncherMsg> {
+    let prev_toast_seq: u64 = if app.state.mode is .Extension && app.state.ext_views.views.len() > 0u64 {
+        app.state.ext_views.views[app.state.ext_views.views.len() - 1u64].toast_seq
+    } else {
+        0u64
+    }
+    let prev_top_token: u64 = if app.state.mode is .Extension && app.state.ext_views.views.len() > 0u64 {
+        app.state.ext_views.views[app.state.ext_views.views.len() - 1u64].token
+    } else {
+        0u64
+    }
     let actions = app.state.reduce(
         move msg,
         app.index,
@@ -601,6 +575,25 @@ pub fn on_launcher_msg(
             cmds.focus(search_field_id())
         }
         app.pending_actions.push(move act)
+    }
+    if app.state.mode is .Extension && app.state.ext_views.views.len() > 0u64 {
+        let ix = app.state.ext_views.views.len() - 1u64
+        if app.state.ext_views.views[ix].status is .Loading && !app.state.ext_views.views[ix].spinner_armed {
+            app.state.ext_views.views[ix].spinner_armed = true
+            cmds.after(std.time.millis(300), .ExtSpinnerDue { token: app.state.ext_views.views[ix].token })
+        }
+        if app.state.ext_views.views[ix].toast is .Some(_) && (app.state.ext_views.views[ix].toast_seq != prev_toast_seq || app.state.ext_views.views[ix].token != prev_top_token) {
+            cmds.after(std.time.millis(3000), .ExtToastExpired {
+                token: app.state.ext_views.views[ix].token
+                seq: app.state.ext_views.views[ix].toast_seq
+            })
+        }
+    }
+    for i in 0..app.state.ext_noview_pending.len() {
+        if !app.state.ext_noview_pending[i].spinner_armed {
+            app.state.ext_noview_pending[i].spinner_armed = true
+            cmds.after(std.time.millis(300), .ExtSpinnerDue { token: app.state.ext_noview_pending[i].token })
+        }
     }
     move cmds
 }
