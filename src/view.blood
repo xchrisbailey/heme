@@ -80,16 +80,6 @@ priv fn attach_search_shortcuts(mut v: ui.View<LauncherMsg>, on_field: bool) {
     }
 }
 
-priv fn text_face(art: ThemeArt, face: u8, text: str) -> u8 {
-    if art.id is .PixelDungeon
-        && (text.contains("⌘") || text.contains("↵") || text.contains("⌥")
-            || text.contains("⌃") || text.contains("⌄") || text.contains("⌫")
-            || text.contains("⌦")) {
-        return face
-    }
-    theme_face(art, face)
-}
-
 priv fn caret_color(id: ThemeId, pal: HemePalette) -> ui.Color {
     match id {
         .NeonRonin | .SpiritGrove | .PixelDungeon => pal.running_dot
@@ -100,7 +90,6 @@ priv fn caret_color(id: ThemeId, pal: HemePalette) -> ui.Color {
 priv fn draw_key_chip(
     key: str,
     label: str,
-    art: ThemeArt,
     pal: HemePalette,
     text_color: ui.Color,
     mut v: ui.View<LauncherMsg>,
@@ -113,7 +102,7 @@ priv fn draw_key_chip(
         radius: 4.0
         pad: ui.Insets.xy(5.0, 2.0)
     })
-    let keys_font = ui.Font.sized(11.0, text_face(art, ui.FACE_MONO, label))
+    let keys_font = ui.Font.sized(11.0, ui.FACE_MONO)
     v.row(key, ui.Box { style: chip_style, w: .Hug, h: .Hug, align: .Center }, |mut v| {
         let keys_style = v.style(ui.Style {
             font: keys_font
@@ -123,6 +112,15 @@ priv fn draw_key_chip(
     })
 }
 
+@derive(Copy)
+priv struct RowStyles {
+    name: ui.StyleId
+    name_selected: ui.StyleId
+    dir: ui.StyleId
+    dir_selected: ui.StyleId
+    dot: ui.StyleId
+}
+
 priv fn draw_row_content(
     app: LauncherApp,
     pal: HemePalette,
@@ -130,36 +128,30 @@ priv fn draw_row_content(
     is_sel: bool,
     entry: AppEntry,
     is_run: bool,
-    name_style: ui.StyleId,
-    name_selected_style: ui.StyleId,
-    dir_style: ui.StyleId,
-    dir_selected_style: ui.StyleId,
-    dot_style: ui.StyleId,
-    icon_spec: ui.IconSpec,
-    icon_size: ui.Size,
+    styles: RowStyles,
     mut v: ui.View<LauncherMsg>,
 ) {
-    v.icon("ic", entry.path, icon_size, icon_spec)
+    v.icon("ic", entry.path, ui.Size { w: 32.0, h: 32.0 }, ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } })
     v.text_box(
         "nm",
         entry.name,
         .Fill,
         .Hug,
-        if is_sel { name_selected_style } else { name_style },
+        if is_sel { styles.name_selected } else { styles.name },
     )
     if is_run {
         v.rect("dot", ui.Box {
             w: .Fixed { pt: 5.0 }
             h: .Fixed { pt: 5.0 }
-            style: dot_style
+            style: styles.dot
         })
     }
-    v.text("dir", entry.dir_label, if is_sel { dir_selected_style } else { dir_style })
+    v.text("dir", entry.dir_label, if is_sel { styles.dir_selected } else { styles.dir })
     if ix < 9u64 {
         let label = shortcut_label_for(ix)
         if ThemeId.is_custom(app.state.theme_id()) {
             let text_color = if is_sel { pal.row_selected_text } else { pal.pill_text }
-            draw_key_chip("k", label, app.art, pal, text_color, mut v)
+            draw_key_chip("k", label, pal, text_color, mut v)
         } else {
             ui.kit.kbd(mut v, "k", label, app.state.effective_theme)
         }
@@ -258,7 +250,7 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
     let pill_style = v.style(ui.Style {
         bg: .Some(pal.pill_bg)
         color: .Some(pal.pill_text)
-        font: ui.Font.sized(11.0, text_face(app.art, ui.FACE_MONO, app.state.hotkey_display))
+        font: ui.Font.sized(11.0, ui.FACE_MONO)
         radius: 6.0
         pad: ui.Insets.xy(8.0, 4.0)
     })
@@ -351,11 +343,11 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
         })
         let footer_hint_style = v.style(ui.Style {
             color: .Some(pal.text_muted)
-            font: ui.Font.sized(11.5, text_face(app.art, ui.FACE_REGULAR, "↵ Open   ⌘↵ Reveal"))
+            font: ui.Font.sized(11.5, ui.FACE_REGULAR)
         })
         let footer_btn_style = v.style(ui.Style {
             color: .Some(pal.text_secondary)
-            font: ui.Font.sized(11.5, text_face(app.art, ui.FACE_MEDIUM, "⌘, Settings"))
+            font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
             radius: 5.0
             pad: ui.Insets.xy(6.0, 3.0)
             hover_bg: .Some(pal.row_hover_bg)
@@ -380,8 +372,13 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
                     v.text("empty_txt", "No matching applications", empty_style)
                 }
             } else {
-                let icon_spec = ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } }
-                let icon_size = ui.Size { w: 32.0, h: 32.0 }
+                let row_styles = RowStyles {
+                    name: name_style
+                    name_selected: name_selected_style
+                    dir: dir_style
+                    dir_selected: dir_selected_style
+                    dot: dot_style
+                }
                 let row_pad = if id is .PixelDungeon {
                     ui.Insets { left: 36.0, right: 10.0, top: 0.0, bottom: 0.0 }
                 } else {
@@ -409,22 +406,7 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
                                 gap: 12.0
                                 pad: row_pad
                             }) { mut v =>
-                                draw_row_content(
-                                    app,
-                                    pal,
-                                    i,
-                                    is_sel,
-                                    entry,
-                                    is_run,
-                                    name_style,
-                                    name_selected_style,
-                                    dir_style,
-                                    dir_selected_style,
-                                    dot_style,
-                                    icon_spec,
-                                    icon_size,
-                                    mut v,
-                                )
+                                draw_row_content(app, pal, i, is_sel, entry, is_run, row_styles, mut v)
                             }
                         }
                         v.on_click(.ActivateIndex(i))
@@ -437,22 +419,7 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
                             pad: row_pad
                             style: if is_sel { row_selected } else { row_normal }
                         }) { mut v =>
-                            draw_row_content(
-                                app,
-                                pal,
-                                i,
-                                is_sel,
-                                entry,
-                                is_run,
-                                name_style,
-                                name_selected_style,
-                                dir_style,
-                                dir_selected_style,
-                                dot_style,
-                                icon_spec,
-                                icon_size,
-                                mut v,
-                            )
+                            draw_row_content(app, pal, i, is_sel, entry, is_run, row_styles, mut v)
                         }
                         v.on_click(.ActivateIndex(i))
                     }
