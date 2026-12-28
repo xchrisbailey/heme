@@ -786,3 +786,67 @@ size_t heme_mac_app_version(uint8_t *out_buf, size_t out_cap) {
     static const uint8_t key[] = "CFBundleShortVersionString";
     return heme_mac_info_string(key, sizeof(key) - 1u, out_buf, out_cap);
 }
+
+uint64_t heme_mac_decode_image(const uint8_t *path, size_t path_len,
+                               uint8_t *out_rgba, size_t out_cap) {
+    const size_t need = (size_t)HEME_ICON_PX * (size_t)HEME_ICON_PX * 4u;
+    if (!path || path_len == 0 || !out_rgba || out_cap < need) {
+        return 0u;
+    }
+    @autoreleasepool {
+        NSString *nsPath = ns_string_from_bytes(path, path_len);
+        if (!nsPath) {
+            return 0u;
+        }
+        if ([nsPath hasPrefix:@"~/"]) {
+            nsPath = [nsPath stringByExpandingTildeInPath];
+        }
+        struct stat st;
+        const char *cPath = [nsPath fileSystemRepresentation];
+        if (!cPath || stat(cPath, &st) != 0 || !S_ISREG(st.st_mode)) {
+            return 0u;
+        }
+        if (st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)HEME_ICON_MAX_FILE_BYTES) {
+            return 0u;
+        }
+        NSImage *img = [[NSImage alloc] initWithContentsOfFile:nsPath];
+        if (!img || !img.isValid) {
+            return 0u;
+        }
+        CGImageRef cg = [img CGImageForProposedRect:NULL context:nil hints:nil];
+        if (!cg) {
+            return 0u;
+        }
+        size_t iw = CGImageGetWidth(cg);
+        size_t ih = CGImageGetHeight(cg);
+        if (iw == 0u || ih == 0u) {
+            return 0u;
+        }
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) {
+            return 0u;
+        }
+        CGContextRef ctx = CGBitmapContextCreate(out_rgba, HEME_ICON_PX, HEME_ICON_PX, 8u,
+                                                 HEME_ICON_PX * 4u, cs,
+                                                 kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(cs);
+        if (!ctx) {
+            return 0u;
+        }
+        CGContextClearRect(ctx, CGRectMake(0.0, 0.0, HEME_ICON_PX, HEME_ICON_PX));
+        const CGFloat side = (CGFloat)HEME_ICON_PX;
+        CGFloat fw = (CGFloat)iw;
+        CGFloat fh = (CGFloat)ih;
+        CGFloat scale = side / (fw > fh ? fw : fh);
+        CGFloat dw = fw * scale;
+        CGFloat dh = fh * scale;
+        CGFloat dx = (side - dw) * 0.5;
+        CGFloat dy = (side - dh) * 0.5;
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        CGContextTranslateCTM(ctx, 0.0, side);
+        CGContextScaleCTM(ctx, 1.0, -1.0);
+        CGContextDrawImage(ctx, CGRectMake(dx, dy, dw, dh), cg);
+        CGContextRelease(ctx);
+        return ((uint64_t)HEME_ICON_PX << 32) | (uint64_t)HEME_ICON_PX;
+    }
+}
