@@ -542,7 +542,7 @@ test "extensions settings page renders rows, trust text, counts, icons, switches
     assert xst_text(w, root.child("xs_hdr").child("xs_hdr_left").child("xs_title")) == "Extensions"
     assert xst_text(w, root.child("xs_hdr").child("xs_hdr_left").child("xs_count")) == "1 on"
     assert xst_realized(w, root.child("xs_hdr").child("xs_back"))
-    assert xst_text(w, root.child("xs_body").child("xs_trust")) == "Extensions run with full access to your files and apps. Turn on only ones you trust."
+    assert xst_text(w, root.child("xs_body").child("xs_trust_box").child("xs_trust")) == "Extensions run with full access to your files and apps. Turn on only ones you trust."
     let log_acts = xst_reduce(mut app, .OpenLog)
     assert log_acts.len() == 1u64
     match log_acts[0u64] {
@@ -613,9 +613,9 @@ test "extensions settings empty state shows the folder path and open folder butt
     let outline = ui.OutlineText {}
     let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
     let body = ui.key("root").child("xs_body")
-    assert xst_text(w, body.child("xs_trust")) == EXT_SETTINGS_TRUST
+    assert xst_text(w, body.child("xs_trust_box").child("xs_trust")) == EXT_SETTINGS_TRUST
     assert xst_text(w, body.child("xs_empty").child("xs_path")) == "/cfg/extensions"
-    let empty_btn = body.child("xs_empty").child("xs_empty_open")
+    let empty_btn = ui.key("root").child("xs_ftr").child("xs_actions").child("xs_open_folder")
     assert xst_realized(w, empty_btn)
     let .Some(rect) = w.rect_of(empty_btn) else { assert false; return }
     xst_click(mut w, mut app, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
