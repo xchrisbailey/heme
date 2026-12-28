@@ -1,0 +1,526 @@
+namespace heme
+
+@derive(Copy)
+priv struct MdTestApp {
+    scroll_y: f32 = 0.0
+    viewport_h: f32 = 200.0
+}
+
+priv struct MdDrawApp {
+    layout: MarkdownLayout
+    pal: HemePalette
+    scroll_y: f32 = 0.0
+    viewport_h: f32 = 200.0
+}
+
+priv fn md_test_draw(app: MdDrawApp, mut v: ui.View<LauncherMsg>) {
+    draw_markdown(mut v, app.layout, app.pal, app.scroll_y, app.viewport_h)
+}
+
+priv fn md_build(text: str, width: f32, scale: f32) -> MarkdownLayout {
+    let doc = MarkdownDoc.parse(text)
+    let v = ui.View.new<LauncherMsg>(16u64, width, 100.0)
+    MarkdownLayout.wrap(doc, width, scale, mut v)
+}
+
+priv fn md_line_text(layout: MarkdownLayout, li: u64) -> str {
+    let line = layout.lines[li]
+    let s = ""
+    for k in 0..line.run_len {
+        let run = layout.runs[line.run_start + k]
+        s.push(run.text)
+    }
+    s
+}
+
+priv fn md_all_text(layout: MarkdownLayout) -> str {
+    let s = ""
+    for i in 0..layout.lines.len() {
+        s.push(layout.lines[i].a11y)
+        s.push("|")
+    }
+    s
+}
+
+priv fn md_encode_scene(w: ui.Scene<LauncherMsg>) -> ui.engine.FrameBuffers {
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    fb
+}
+
+priv struct MdDrawnRun {
+    pub text: str
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+    pub face: u8
+    pub size_milli: u16
+}
+
+priv fn md_visible_runs(fb: ui.engine.FrameBuffers, bytes: [u8]) -> Vec<MdDrawnRun> {
+    let out: Vec<MdDrawnRun> = []
+    for i in 0..fb.runs.len() {
+        let r = fb.runs[i]
+        if r.rgba[3] == 0u8 { continue }
+        let off = r.byte_off.to_u64()
+        let len = r.byte_len.to_u64()
+        let text = std.text.from_utf8_lossy(bytes[off..off + len])
+        let rect = std.simd.f32x4.to_array(r.rect)
+        out.push(MdDrawnRun { text, x: rect[0u64], y: rect[1u64], w: rect[2u64], h: rect[3u64], face: r.face, size_milli: r.size_milli })
+    }
+    out
+}
+
+priv fn md_draw_and_collect(layout: MarkdownLayout, pal: HemePalette, vp_w: f32, vp_h: f32, scroll_y: f32) -> Vec<MdDrawnRun> {
+    let app = MdTestApp { scroll_y, viewport_h: vp_h }
+    let w = ui.Scene.open<LauncherMsg>(256u64, vp_w, vp_h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, |_a, mut v| {
+        draw_markdown(mut v, layout, pal, scroll_y, vp_h)
+    })
+    let fb = md_encode_scene(w)
+    let bytes = w.slab.v.decl.bytes.view_of()
+    md_visible_runs(fb, bytes)
+}
+
+priv fn md_has_drawn(runs: [MdDrawnRun], text: str) -> bool {
+    for i in 0..runs.len() {
+        if runs[i].text == text { return true }
+    }
+    false
+}
+
+test "markdown parses every block type, nested lists, tasks, quotes, tables and links" {
+    let tick = std.text.from_scalar(96u32)
+    let fence = std.text.repeat(tick, 3u64)
+    let src = "# Title\n\n## Two\n\n### Three\n\n#### Four\n\n##### Five\n\n###### Six\n\nText with **bold**, *italic*, ***both***, "
+    src.push(tick)
+    src.push("code")
+    src.push(tick)
+    src.push(", ~~gone~~, [link](https://example.com/a 'A'), [again](https://example.com/a), [mail](mailto:x@y.z), ![alt text](https://example.com/i.png), <b>raw</b>.\n\n- one\n  - nested\n    1. three\n    2. four\n- [x] done\n- [ ] todo\n\n> quote\n>> deeper\n\n")
+    src.push(fence)
+    src.push("rs\nfn main() {}\n")
+    src.push(fence)
+    src.push("\n\n    indented code\n\n---\n\n| Name | Value |\n| :--- | ---: |\n| a | 1 |\n| b | 2 |\n")
+    let doc = MarkdownDoc.parse(src)
+    assert doc.blocks.len() >= 18u64
+    let headings = 0u64
+    let list_items = 0u64
+    let rows = 0u64
+    let code_blocks = 0u64
+    let rules = 0u64
+    let para_runs: Vec<MarkdownRun> = []
+    for b in doc.blocks {
+        match b.body {
+            .Heading { level, runs } => {
+                headings += 1u64
+                assert level >= 1u8 && level <= 6u8
+                let _ = runs
+            }
+            .Code { language, text } => {
+                code_blocks += 1u64
+                assert !text.is_empty()
+                if language == "rs" { assert text == "fn main() {}" }
+            }
+            .Rule => rules += 1u64
+            .ListItem { marker, task, runs } => {
+                list_items += 1u64
+                if marker is .Ordered { number } { assert number >= 1u64 }
+                if task is .Checked { assert !runs.is_empty() }
+            }
+            .TableHeader { aligns, cells } => {
+                rows += 1u64
+                assert aligns.len() == 2u64 && cells.len() == 2u64
+                assert aligns[0u64] is .Left && aligns[1u64] is .Right
+            }
+            .TableRow { cells } => {
+                rows += 1u64
+                assert cells.len() == 2u64
+            }
+            .Paragraph { runs } => {
+                if b.quote_depth == 0u16 && para_runs.len() == 0u64 {
+                    for r in runs.view_of() {
+                        para_runs.push(r.clone())
+                    }
+                }
+            }
+        }
+    }
+    assert headings == 6u64
+    assert list_items >= 5u64
+    assert code_blocks == 2u64
+    assert rules == 1u64
+    assert rows == 3u64
+
+    let bold = 0u64
+    let italic = 0u64
+    let both = 0u64
+    let code = 0u64
+    let strike = 0u64
+    let saw_raw = false
+    let saw_alt = false
+    let saw_link = false
+    let saw_rel = false
+    for r in para_runs {
+        if r.style.bold { bold += 1u64 }
+        if r.style.italic { italic += 1u64 }
+        if r.style.bold && r.style.italic { both += 1u64 }
+        if r.style.code { code += 1u64 }
+        if r.style.strike { strike += 1u64 }
+        if r.text.contains("<b>") { saw_raw = true }
+        if r.text == "alt text" { saw_alt = true; assert r.link is .None }
+        if r.text == "link" { saw_link = true; assert r.link is .Some(_) }
+        if r.text == "again" { saw_rel = true; assert r.link is .Some(_) }
+    }
+    assert bold > 0u64 && italic > 0u64 && both > 0u64 && code > 0u64 && strike > 0u64
+    assert saw_raw && saw_alt && saw_link && saw_rel
+    assert doc.links.len() == 2u64
+    assert doc.links[0u64].url == "https://example.com/a"
+    assert doc.links[0u64].title == "link"
+    assert doc.links[1u64].url == "mailto:x@y.z"
+    assert doc.links[1u64].title == "mail"
+    let raw = MarkdownDoc.parse("<div>raw block</div>\n")
+    assert raw.blocks.len() == 1u64
+    if raw.blocks[0u64].body is .Paragraph { runs } {
+        let joined = ""
+        for r in runs { joined.push(r.text) }
+        assert joined == "<div>raw block</div>"
+    }
+    let deepest = 0u16
+    let docq = MarkdownDoc.parse("> outer\n>> inner\n")
+    for b in docq.blocks { if b.quote_depth > deepest { deepest = b.quote_depth } }
+    assert deepest == 2u16
+}
+
+test "markdown leaves unsafe or relative URLs as plain text and normalizes autolinks" {
+    let src = "[js](javascript:alert(1)) [rel](./a) [ftp](ftp://x) [ok](HTTPS://e.co/p) [m](mailto:a@b.c) <https://h.co> <mailto:z@q.co> www.w.co x@y.co <xmpp:a@b>\n"
+    let doc = MarkdownDoc.parse(src)
+    assert doc.links.len() == 6u64
+    assert doc.links[0u64].url == "HTTPS://e.co/p"
+    assert doc.links[1u64].url == "mailto:a@b.c"
+    assert doc.links[2u64].url == "https://h.co"
+    assert doc.links[3u64].url == "mailto:z@q.co"
+    assert doc.links[4u64].url == "http://www.w.co"
+    assert doc.links[5u64].url == "mailto:x@y.co"
+    let plain_js = false
+    let plain_rel = false
+    let plain_ftp = false
+    let plain_xmpp = false
+    let auto_email = false
+    if doc.blocks[0u64].body is .Paragraph { runs } {
+        for r in runs {
+            if r.link is .None {
+                if r.text == "js" { plain_js = true }
+                if r.text == "rel" { plain_rel = true }
+                if r.text == "ftp" { plain_ftp = true }
+                if r.text.contains("xmpp") { plain_xmpp = true }
+            } else {
+                if r.text == "x@y.co" { auto_email = true }
+            }
+        }
+    }
+    assert plain_js && plain_rel && plain_ftp && plain_xmpp && auto_email
+    let doc2 = MarkdownDoc.parse("[a](https://x.co) [b](https://x.co) [c](https://x.co)")
+    assert doc2.links.len() == 1u64
+    if doc2.blocks[0u64].body is .Paragraph { runs } {
+        for r in runs {
+            if r.text == "a" || r.text == "b" || r.text == "c" { assert r.link is .Some { value: 0u64 } }
+        }
+    }
+}
+
+test "markdown layout wraps mixed styles without losing or doubling spaces" {
+    let text = "alpha **beta gamma** delta *epsilon* zeta omega **strong words** tail"
+    let doc = MarkdownDoc.parse(text)
+    let width = 120.0
+    let v = ui.View.new<LauncherMsg>(16u64, width, 100.0)
+    let layout = MarkdownLayout.wrap(doc, width, 1.0, mut v)
+    assert layout.lines.len() > 1u64
+    let joined = ""
+    for i in 0..layout.lines.len() {
+        let line = layout.lines[i]
+        let s = md_line_text(layout, i)
+        assert !s.starts_with(" ") && !s.ends_with(" ")
+        for k in 0..line.run_len {
+            let r = layout.runs[line.run_start + k]
+            assert r.x + r.w <= width + 0.01
+        }
+        if joined.len() > 0u64 { joined.push(" ") }
+        joined.push(s)
+    }
+    assert joined == "alpha beta gamma delta epsilon zeta omega strong words tail"
+    let faces: Vec<u8> = []
+    for i in 0..layout.runs.len() {
+        let r = layout.runs[i]
+        let found = false
+        for f in faces { if f == r.font.face { found = true } }
+        if !found { faces.push(r.font.face) }
+    }
+    assert faces.len() >= 3u64
+    let long = md_build("**A** verylongunbrokenwordwithletters", 80.0, 1.0)
+    assert long.lines.len() >= 2u64
+    let combined = ""
+    for i in 0..long.lines.len() {
+        combined.push(md_line_text(long, i))
+    }
+    assert combined == "Averylongunbrokenwordwithletters"
+    for i in 0..long.lines.len() {
+        let line = long.lines[i]
+        for k in 0..line.run_len {
+            let r = long.runs[line.run_start + k]
+            assert r.x + r.w <= 80.01
+        }
+    }
+}
+
+test "markdown styles map to distinct fonts and breaks split lines" {
+    let lay = md_build("plain **bold** *italic* ***both*** `code` ~~gone~~", 600.0, 1.0)
+    let f_plain: u8 = 0u8
+    let f_bold: u8 = 0u8
+    let f_italic: u8 = 0u8
+    let f_both: u8 = 0u8
+    let f_code: u8 = 0u8
+    let strike_ok = false
+    for i in 0..lay.runs.len() {
+        let r = lay.runs[i]
+        if r.text == "plain" { f_plain = r.font.face }
+        if r.text == "bold" { f_bold = r.font.face }
+        if r.text == "italic" { f_italic = r.font.face }
+        if r.text == "both" { f_both = r.font.face }
+        if r.text == "code" { f_code = r.font.face }
+        if r.text == "gone" && r.style.strike { strike_ok = true }
+    }
+    assert f_bold == ui.FACE_BOLD && f_italic == ui.FACE_LIGHT && f_both == ui.FACE_SEMIBOLD
+    assert f_plain == ui.FACE_REGULAR && f_code == ui.FACE_MONO && strike_ok
+    assert f_bold != f_italic && f_italic != f_both && f_bold != f_both
+    let brk = md_build("one  \ntwo\nthree", 500.0, 1.0)
+    assert brk.lines.len() == 2u64
+    assert md_line_text(brk, 0u64) == "one"
+    assert md_line_text(brk, 1u64) == "two three"
+}
+
+test "markdown long unbroken words and code wrap at grapheme boundaries" {
+    let word = std.text.repeat("W", 60u64)
+    let lay = md_build(word, 80.0, 1.0)
+    assert lay.lines.len() >= 4u64
+    let joined = ""
+    for i in 0..lay.lines.len() {
+        let line = lay.lines[i]
+        assert line.run_len >= 1u64
+        let s = md_line_text(lay, i)
+        assert lay.runs[line.run_start].w <= 80.01
+        joined.push(s)
+    }
+    assert joined == word
+
+    let accents = std.text.repeat("e\u{0301}", 20u64)
+    let lay_a = md_build(accents, 30.0, 1.0)
+    let graphemes = std.text.grapheme_count(accents)
+    assert lay_a.lines.len() > 1u64
+    let total_g = 0u64
+    let rebuilt = ""
+    for i in 0..lay_a.lines.len() {
+        let s = md_line_text(lay_a, i)
+        total_g = total_g + std.text.grapheme_count(s)
+        rebuilt.push(s)
+    }
+    assert total_g == graphemes && rebuilt == accents
+
+    let family = std.text.repeat("👨‍👩‍👧‍👦", 10u64)
+    let lay_f = md_build(family, 40.0, 1.0)
+    assert lay_f.lines.len() > 1u64
+    let fam_rebuilt = ""
+    for i in 0..lay_f.lines.len() {
+        let s = md_line_text(lay_f, i)
+        assert std.text.grapheme_count(s) >= 1u64
+        fam_rebuilt.push(s)
+    }
+    assert fam_rebuilt == family
+
+    let tick = std.text.from_scalar(96u32)
+    let fence = std.text.repeat(tick, 3u64)
+    let code_line = "abcdefghijklmnopqrstuvwxyz0123456789"
+    let code = fence.clone()
+    code.push("\n")
+    code.push(code_line)
+    code.push("\n\n")
+    code.push(fence)
+    code.push("\n")
+    let lay_c = md_build(code, 100.0, 1.0)
+    let code_text = ""
+    let code_lines = 0u64
+    for i in 0..lay_c.lines.len() {
+        let s = md_line_text(lay_c, i)
+        if s.len() > 0u64 {
+            code_lines += 1u64
+            code_text.push(s)
+        }
+    }
+    assert code_text == code_line
+    assert code_lines >= 2u64
+}
+
+test "markdown layout gives tables shrink, nested list indentation and quotes" {
+    let src = "- top\n  - nested\n    1. ordered one\n    2. ordered two\n- [x] done\n- [ ] todo\n\n3. three\n4. four\n\n> outer\n>> inner\n\n| A very long header | Second long header |\n|---|---|\n| first cell value long | second cell value long |\n"
+    let lay = md_build(src, 220.0, 1.0)
+    let text = md_all_text(lay)
+    assert text.contains("• top") && text.contains("• nested")
+    assert text.contains("1. ordered one") && text.contains("2. ordered two")
+    assert text.contains("3. three") && text.contains("4. four")
+    assert text.contains("☑ done") && text.contains("☐ todo")
+    assert text.contains("outer") && text.contains("inner")
+    let top_x: f32 = -1.0
+    let nested_x: f32 = 0.0
+    let ordered_x: f32 = 0.0
+    for i in 0..lay.runs.len() {
+        let r = lay.runs[i]
+        if r.text == "• " {
+            if top_x < 0.0 { top_x = r.x } else if nested_x == 0.0 { nested_x = r.x }
+        }
+        if r.text == "1. " { ordered_x = r.x }
+        if r.text.contains("header") || r.text.contains("cell") { assert r.x < 220.0 }
+    }
+    assert top_x >= 0.0 && nested_x > top_x && ordered_x >= nested_x
+    for i in 0..lay.runs.len() {
+        let r = lay.runs[i]
+        assert r.x + r.w <= 220.5
+    }
+    let quote_bars = 0u64
+    for i in 0..lay.rects.len() {
+        if lay.rects[i].role is .QuoteBar { quote_bars += 1u64 }
+    }
+    assert quote_bars >= 2u64
+    let narrow = md_build("| A very long header cell | Second long header cell |\n|---|---|\n| first long cell content here | second long cell content here |\n", 150.0, 1.0)
+    let header_rect_h: f32 = 0.0
+    let table_lines = 0u64
+    for i in 0..narrow.rects.len() {
+        let rc = narrow.rects[i]
+        assert rc.x + rc.w <= 150.5
+        if rc.role is .TableHeaderBg { header_rect_h = rc.h }
+    }
+    for i in 0..narrow.lines.len() {
+        let s = narrow.lines[i].a11y
+        let _ = s
+        table_lines += 1u64
+        let line = narrow.lines[i]
+        for k in 0..line.run_len {
+            let r = narrow.runs[line.run_start + k]
+            assert r.x >= 0.0 && r.x + r.w <= 150.8
+        }
+    }
+    assert table_lines > 4u64
+    assert header_rect_h > 20.0
+}
+
+test "markdown draw_markdown paints only visible lines and exposes headings to accessibility" {
+    let src = "# Heading One\n\nFirst paragraph line here.\n\n"
+    src.push(std.text.repeat("Middle paragraph text here. ", 40u64))
+    src.push("\n\n## Heading Two\n\nLast paragraph.\n")
+    let doc = MarkdownDoc.parse(src)
+    let width = 300.0
+    let v = ui.View.new<LauncherMsg>(16u64, width, 100.0)
+    let layout = MarkdownLayout.wrap(doc, width, 1.0, mut v)
+    assert layout.total_height > 300.0
+    let pal = palette_for(.Dark)
+    let top_runs = md_draw_and_collect(layout, pal, width, 120.0, 0.0)
+    assert md_has_drawn(top_runs.view_of(), "Heading One")
+    assert !md_has_drawn(top_runs.view_of(), "Last paragraph.")
+    let scroll_y = 150.0
+    let runs = md_draw_and_collect(layout, pal, width, 120.0, scroll_y)
+    let has_middle = false
+    let has_top = false
+    for i in 0..runs.len() {
+        let r = runs[i]
+        if r.text.contains("Middle") { has_middle = true }
+        if r.text.contains("Heading One") { has_top = true }
+        assert r.y >= -40.0 && r.y <= 120.0
+    }
+    assert has_middle && !has_top
+    let app = MdDrawApp { layout, pal, scroll_y: 0.0, viewport_h: 120.0 }
+    let w = ui.Scene.open<LauncherMsg>(256u64, width, 120.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_outline_with(app, mut shell, ui.OutlineText {}, md_test_draw)
+    let label = false
+    let heading = false
+    for i in 0..w.a11y.update.nodes.len() {
+        let n = w.a11y.update.nodes[i]
+        if n.role is ui.engine.Role.Heading { heading = true }
+        if n.role is ui.engine.Role.Label {
+            let said = ui.engine.Access.speak(w.a11y, n.id)
+            if said.contains("Heading One") || said.contains("First paragraph") { label = true }
+        }
+    }
+    assert label && heading
+}
+
+test "markdown adversarial input does not crash or hang" {
+    let deep_quote = std.text.repeat(">", 2000u64)
+    deep_quote.push(" deep\n")
+    let deep_list = std.text.repeat("- ", 1000u64)
+    deep_list.push("item\n")
+    let stars = std.text.repeat("*", 200_000u64)
+    let brackets = std.text.repeat("[", 200_000u64)
+    let fence = std.text.repeat(std.text.from_scalar(96u32), 3u64)
+    fence.push("\n")
+    fence.push(std.text.repeat("x", 50_000u64))
+    let inputs: Vec<str> = [deep_quote, deep_list, stars, brackets, fence]
+    for s in inputs {
+        let t0 = std.perf.now_ns()
+        let doc = MarkdownDoc.parse(s)
+        let v = ui.View.new<LauncherMsg>(16u64, 300.0, 100.0)
+        let lay = MarkdownLayout.wrap(doc, 300.0, 1.0, mut v)
+        let elapsed = std.perf.now_ns() - t0
+        assert std.f32.is_finite(lay.total_height) && lay.total_height >= 0.0
+        assert elapsed < 5_000_000_000u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn md_scroll_step_zero_alloc(
+    mut w: ui.Scene<LauncherMsg>,
+    app: MdDrawApp,
+    mut shell: ui.FakeShell,
+    outline: ui.OutlineText,
+) {
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, md_test_draw)
+}
+
+test "markdown 200KB document parses and lays out once then scrolls with zero allocations" {
+    let unit = "## Section\n\nParagraph with **bold** and *italic* words, a [link](https://example.com/page) and enough ordinary English prose to wrap across the detail pane width for testing.\n\n- first list item with text\n- second list item with "
+    unit.push(std.text.from_scalar(96u32))
+    unit.push("code")
+    unit.push(std.text.from_scalar(96u32))
+    unit.push("\n\n")
+    let unit_len = unit.len()
+    let copies = 200_000u64 / unit_len + 1u64
+    let text = std.text.repeat(unit, copies)
+    assert text.len() > 200_000u64
+    let doc = MarkdownDoc.parse(text)
+    let v = ui.View.new<LauncherMsg>(16u64, 480.0, 100.0)
+    let layout = MarkdownLayout.wrap(doc, 480.0, 1.0, mut v)
+    let total_h = layout.total_height
+    assert total_h > 1000.0
+    let pal = palette_for(.Dark)
+    let app = MdDrawApp { layout: move layout, pal, scroll_y: 0.0, viewport_h: 456.0 }
+    let w = ui.Scene.open<LauncherMsg>(256u64, 480.0, 456.0)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, md_test_draw)
+    let y: f32 = 0.0
+    while y < total_h {
+        app.scroll_y = y
+        w.invalidate()
+        let _ = w.step_outline_with(app, mut shell, outline, md_test_draw)
+        y = y + 456.0
+    }
+    y = 0.0
+    while y < total_h {
+        app.scroll_y = y
+        md_scroll_step_zero_alloc(mut w, app, mut shell, outline)
+        y = y + 456.0
+    }
+}

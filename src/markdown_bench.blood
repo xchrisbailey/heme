@@ -1,0 +1,41 @@
+namespace heme
+
+priv fn md_bench_text() -> str {
+    let unit = "## Section\n\nParagraph with **bold** and *italic* words, a [link](https://example.com/page) and enough ordinary English prose to wrap across the detail pane width for testing.\n\n- first list item with text\n- second list item with code\n\n"
+    let copies = 200_000u64 / unit.len() + 1u64
+    std.text.repeat(unit, copies)
+}
+
+pub fn bench_markdown_200k_parse(mut b: std.perf.Bencher) -> u64 {
+    let text = md_bench_text()
+    let acc = 0u64
+    while b.step() {
+        let doc = MarkdownDoc.parse(text)
+        acc = acc + doc.blocks.len()
+    }
+    acc
+}
+
+pub fn bench_markdown_200k_layout(mut b: std.perf.Bencher) -> u64 {
+    let text = md_bench_text()
+    let doc = MarkdownDoc.parse(text)
+    let acc = 0u64
+    while b.step() {
+        let v = ui.View.new<LauncherMsg>(16u64, 480.0, 100.0)
+        let lay = MarkdownLayout.wrap(doc, 480.0, 1.0, mut v)
+        acc = acc + lay.lines.len()
+    }
+    acc
+}
+
+pub fn bench_markdown_200k_parse_layout(mut b: std.perf.Bencher) -> u64 {
+    let text = md_bench_text()
+    let acc = 0u64
+    while b.step() {
+        let doc = MarkdownDoc.parse(text)
+        let v = ui.View.new<LauncherMsg>(16u64, 480.0, 100.0)
+        let lay = MarkdownLayout.wrap(doc, 480.0, 1.0, mut v)
+        acc = acc + lay.lines.len()
+    }
+    acc
+}

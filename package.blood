@@ -16,6 +16,7 @@ Package {
             allow_ffi: true
         }
         Dep { name: "lua", source: .Blood }
+        Dep { name: "md", source: .Blood }
     ]
     grants: [
         Grant { via: ["bsparkle", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
