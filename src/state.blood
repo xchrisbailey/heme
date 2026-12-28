@@ -312,6 +312,27 @@ pub fn LauncherState.on_hotkey_rebind_result(
     }
 }
 
+pub const CONFIG_BROKEN_NOTE: str = "config.toml has an error, so this change was not saved. Fix it, then restart Heme."
+pub const CONFIG_IO_NOTE: str = "config.toml could not be written, so this change was not saved"
+
+pub fn config_save_error_note(err: ConfigSaveError) -> str {
+    match err {
+        .BrokenConfig => CONFIG_BROKEN_NOTE
+        .Io => CONFIG_IO_NOTE
+    }
+}
+
+pub fn LauncherState.note_config_save_error(mut state: LauncherState, err: ConfigSaveError) -> bool {
+    if state.mode is .Settings { .. } {
+        state.mode = .Settings {
+            recording_hotkey: false
+            status_note: .Some(config_save_error_note(err))
+        }
+        return true
+    }
+    false
+}
+
 pub fn LauncherState.on_login_item_result(
     mut state: LauncherState,
     status: LoginItemStatus,

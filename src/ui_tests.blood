@@ -226,6 +226,40 @@ test "state reducer settings, hotkey recording, and theme switching" {
     assert compute_panel_height(app.state) == SETTINGS_H_PT
 }
 
+test "config broken error note appears in settings and not in search" {
+    let app = build_ui_test_app()
+    assert !app.state.note_config_save_error(.BrokenConfig)
+    assert app.state.mode is .Search
+
+    let _ = app.state.reduce(.ToggleSettings, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert app.state.note_config_save_error(.BrokenConfig)
+    let .Settings { status_note, .. } = app.state.mode else { assert false }
+    let .Some(note) = status_note else { assert false }
+    assert note == "config.toml has an error, so this change was not saved. Fix it, then restart Heme."
+
+    let _ = app.state.reduce(.EscapePressed, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert app.state.mode is .Search
+    assert !app.state.note_config_save_error(.BrokenConfig)
+    assert app.state.mode is .Search
+}
+
+test "config io error note appears in settings and not in search" {
+    let app = build_ui_test_app()
+    assert !app.state.note_config_save_error(.Io)
+    assert app.state.mode is .Search
+
+    let _ = app.state.reduce(.ToggleSettings, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert app.state.note_config_save_error(.Io)
+    let .Settings { status_note, .. } = app.state.mode else { assert false }
+    let .Some(note) = status_note else { assert false }
+    assert note == "config.toml could not be written, so this change was not saved"
+
+    let _ = app.state.reduce(.EscapePressed, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert app.state.mode is .Search
+    assert !app.state.note_config_save_error(.Io)
+    assert app.state.mode is .Search
+}
+
 test "headless UI renders search view, empty view, and settings view cleanly" {
     let app = build_ui_test_app()
     let h = compute_panel_height(app.state)
