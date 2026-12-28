@@ -34,6 +34,7 @@ priv fn attach_search_shortcuts(mut v: ui.View<LauncherMsg>, on_field: bool) {
         v.on_key(.Char { ch: 44u32 }, cmd, .ToggleSettings)
         v.on_key(.Char { ch: 113u32 }, cmd, .QuitRequested)
         v.on_key(.Char { ch: 114u32 }, cmd, .Retry)
+        v.on_key(.Char { ch: 117u32 }, cmd, .PressUpdateNotice)
         v.on_key(.Char { ch: 49u32 }, cmd, .ActivateIndex(0u64))
         v.on_key(.Char { ch: 50u32 }, cmd, .ActivateIndex(1u64))
         v.on_key(.Char { ch: 51u32 }, cmd, .ActivateIndex(2u64))
@@ -56,6 +57,7 @@ priv fn attach_search_shortcuts(mut v: ui.View<LauncherMsg>, on_field: bool) {
         v.key(.Char { ch: 44u32 }, cmd, .ToggleSettings)
         v.key(.Char { ch: 113u32 }, cmd, .QuitRequested)
         v.key(.Char { ch: 114u32 }, cmd, .Retry)
+        v.key(.Char { ch: 117u32 }, cmd, .PressUpdateNotice)
         v.key(.Char { ch: 49u32 }, cmd, .ActivateIndex(0u64))
         v.key(.Char { ch: 50u32 }, cmd, .ActivateIndex(1u64))
         v.key(.Char { ch: 51u32 }, cmd, .ActivateIndex(2u64))
@@ -290,6 +292,22 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
             ui.kit.spinner(mut v, "ext_progress", 16.0, pal.accent)
         }
         if app.state.query.is_empty() {
+            if app.state.update_notice.label() is .Some(label) {
+                if app.state.update_notice.is_pressable() {
+                    heme_button(
+                        mut v,
+                        "update_notice",
+                        label,
+                        ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
+                        app.state.effective_theme,
+                        id,
+                        pal,
+                        .PressUpdateNotice,
+                    )
+                } else {
+                    v.text("update_notice", label, pill_style)
+                }
+            }
             v.text("hk_pill", app.state.hotkey_display, pill_style)
         }
     }

@@ -4,6 +4,7 @@ pub const HOTKEY_SUMMON_ID: u32 = 1u32
 pub const EV_APP_DIR_CHANGED: u32 = 0x4001u32
 pub const EV_MENUBAR_ACTION: u32 = 0x4002u32
 pub const EV_UPDATER_EVENT: u32 = 0x4003u32
+pub const UPDATE_CHECK_INTERVAL_S: u64 = 21_600u64
 pub const EV_EXTENSION_HOST: u32 = 0x4004u32
 pub const EV_EXTENSION_DIR_CHANGED: u32 = 0x4005u32
 pub const EV_CLIPBOARD: u32 = 0x4006u32
@@ -416,6 +417,7 @@ priv fn build_updater_config(auto_check: bool) -> (bsparkle.Config, str) needs {
         current_version: eff_ver.clone()
         bundle_id: eff_bid
         auto_check
+        check_interval_s: UPDATE_CHECK_INTERVAL_S
         user_agent: "Heme/$eff_ver"
     }
     (move cfg, ver)
@@ -438,7 +440,13 @@ priv fn run_launcher() -> u8 needs {
     let cfg = Config.load()
     let (upd_cfg, bundle_ver) = build_updater_config(cfg.auto_check_updates)
 
+    // bsparkle checks at launch only when a check is due. It doesn't remember what the last one
+    // found, so without this a restart would hide a known update until the next check.
+    let last_check_s = bsparkle.load_persisted_state(bsparkle.default_state_file_path(upd_cfg.bundle_id)).last_checked_s
+    let checked_recently = last_check_s != 0u64 && now_epoch_s() < last_check_s + UPDATE_CHECK_INTERVAL_S
+
     bsparkle.with_client(upd_cfg, |upd_client| -> u8 {
+        if cfg.auto_check_updates && checked_recently { upd_client.check_now() }
         let frec = FrecencyStore.load()
         let now_s = now_epoch_s()
         let sys_dark = MacPlatform.system_is_dark()

@@ -638,3 +638,25 @@ test "writes clipboard screenshots when HEME_SHOTS is set" {
         assert shot(mut no_perm, compute_panel_height(no_perm.state), shot_join(dir, "clipboard-no-permission-dark.png"))
     }
 }
+
+test "writes update notice screenshots when HEME_SHOTS is set" {
+    provide { std.sys.SystemEnv, ui.WindowHost, HemeMacSys, MacPlatformLive } {
+        let dir = shot_dir()
+        if dir.is_empty() {
+            std.test.skip("HEME_SHOTS is not set")
+            return
+        }
+        for name in ["glass", "blood-rush", "neon-ronin", "spirit-grove", "pixel-dungeon"] {
+            let app = shot_app(.Dark, 6u64)
+            app.state.config.theme = ThemeMode.parse(name) ?? .Dark
+            app.state.set_update_state(.Available { release: notice_release("0.3.2") })
+            assert shot(mut app, compute_panel_height(app.state), shot_join(dir, "update-${name}.png"))
+        }
+        let light = shot_app(.Light, 6u64)
+        light.state.set_update_state(notice_staged("0.3.2"))
+        assert shot(mut light, compute_panel_height(light.state), shot_join(dir, "update-ready-light.png"))
+        let busy = shot_app(.Dark, 6u64)
+        busy.state.set_update_state(.Downloading { release: notice_release("0.3.2"), received: 42u64, total: 100u64 })
+        assert shot(mut busy, compute_panel_height(busy.state), shot_join(dir, "update-busy-dark.png"))
+    }
+}
