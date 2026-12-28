@@ -1,0 +1,9 @@
+{
+  "version": "0.2.1",
+  "tag": "v0.2.1",
+  "dmg_url": "https://github.com/xchrisbailey/heme/releases/download/v0.2.1/Heme-0.2.1-arm64.dmg",
+  "zip_url": "https://github.com/xchrisbailey/heme/releases/download/v0.2.1/Heme-0.2.1-arm64.zip",
+  "releases_url": "https://github.com/xchrisbailey/heme/releases/latest",
+  "min_macos": "macOS 15+",
+  "arch": "Apple Silicon"
+}
