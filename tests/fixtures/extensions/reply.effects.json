@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","result":{"effects":[{"type":"reveal","path":"/tmp/report.pdf"},{"type":"push","view":{"type":"detail","markdown":"Nested","actions":[{"id":"close","title":"Close","effects":[{"type":"close"}]}]}},{"type":"toast","message":"Done","tone":"info"},{"type":"toast","message":"Failed","tone":"error"}]},"id":5}
