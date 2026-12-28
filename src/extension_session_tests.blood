@@ -22,14 +22,14 @@ sess_ok() {
 priv struct SessChannels {
     cmds: std.sync.Channel<SessionCmd>
     cmds_tx: std.sync.Sink<SessionCmd>
-    events: std.sync.Channel<SessionEvent>
-    ev_tx: std.sync.Sink<SessionEvent>
+    events: std.sync.Channel<SessionEnvelope>
+    ev_tx: std.sync.Sink<SessionEnvelope>
 }
 
 priv fn sess_channels() -> SessChannels {
     let cmds = std.sync.Channel.unbounded<SessionCmd>()
     let cmds_tx = cmds.sink()
-    let events = std.sync.Channel.unbounded<SessionEvent>()
+    let events = std.sync.Channel.unbounded<SessionEnvelope>()
     let ev_tx = events.sink()
     SessChannels { cmds, cmds_tx, events, ev_tx }
 }
@@ -37,8 +37,8 @@ priv fn sess_channels() -> SessChannels {
 priv fn sess_close_channels(
     move cmds: std.sync.Channel<SessionCmd>,
     move cmds_tx: std.sync.Sink<SessionCmd>,
-    move events: std.sync.Channel<SessionEvent>,
-    move ev_tx: std.sync.Sink<SessionEvent>,
+    move events: std.sync.Channel<SessionEnvelope>,
+    move ev_tx: std.sync.Sink<SessionEnvelope>,
 ) {
     std.sync.Sink.release(move ev_tx)
     std.sync.Channel.release(move events)
@@ -138,29 +138,29 @@ priv fn sess_write_script(dir: str, name: str, body: str) -> str needs { std.sys
     path
 }
 
-priv fn sess_recv(events: std.sync.Channel<SessionEvent>, timeout_ms: u64) -> SessionEvent fails { ProtocolError } {
+priv fn sess_recv(events: std.sync.Channel<SessionEnvelope>, timeout_ms: u64) -> SessionEvent fails { ProtocolError } {
     let res = events.recv_timeout(timeout_ms * 1_000_000u64)
-    let .Ok(ev) = move res else {
+    let .Ok(env) = move res else {
         fail ProtocolError { message: "timed out waiting for a session event" }
     }
-    ev
+    env.event
 }
 
-priv fn sess_expect_ready(events: std.sync.Channel<SessionEvent>) fails { ProtocolError } {
+priv fn sess_expect_ready(events: std.sync.Channel<SessionEnvelope>) fails { ProtocolError } {
     let ev = sess_recv(events, 5_000u64)?
     if !(ev is .Ready) {
         fail ProtocolError { message: "expected Ready" }
     }
 }
 
-priv fn sess_expect_stopped(events: std.sync.Channel<SessionEvent>) fails { ProtocolError } {
+priv fn sess_expect_stopped(events: std.sync.Channel<SessionEnvelope>) fails { ProtocolError } {
     let ev = sess_recv(events, 5_000u64)?
     if !(ev is .Stopped) {
         fail ProtocolError { message: "expected Stopped" }
     }
 }
 
-priv fn sess_expect_replied(events: std.sync.Channel<SessionEvent>, want_token: u64) -> ExtReply fails { ProtocolError } {
+priv fn sess_expect_replied(events: std.sync.Channel<SessionEnvelope>, want_token: u64) -> ExtReply fails { ProtocolError } {
     let ev = sess_recv(events, 5_000u64)?
     match move ev {
         .Replied { token, reply } => {
@@ -173,7 +173,7 @@ priv fn sess_expect_replied(events: std.sync.Channel<SessionEvent>, want_token: 
     }
 }
 
-priv fn sess_expect_failed(events: std.sync.Channel<SessionEvent>, want_token: u64) -> SessFailure fails { ProtocolError } {
+priv fn sess_expect_failed(events: std.sync.Channel<SessionEnvelope>, want_token: u64) -> SessFailure fails { ProtocolError } {
     let ev = sess_recv(events, 5_000u64)?
     match move ev {
         .Failed { token, reason, log_tail } => {
