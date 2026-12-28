@@ -1,0 +1,58 @@
+[site]
+title = "Heme"
+url = "https://heme.srcery.computer/"
+lang = "en"
+description = "A dead-fast, native Liquid Glass macOS launcher written in Blood — sub-millisecond fuzzy search, zero idle CPU, and scriptable extensions."
+version = "0.2.1"
+repo = "https://github.com/xchrisbailey/heme"
+releases_url = "https://github.com/xchrisbailey/heme/releases/latest"
+dmg_url = "https://github.com/xchrisbailey/heme/releases/download/v0.2.1/Heme-0.2.1-arm64.dmg"
+blood_url = "https://blood-lang.org"
+
+[build]
+out_dir = "public"
+minify = false
+drafts = false
+
+[markdown]
+heading_ids = true
+unsafe_html = true
+highlight = true
+mermaid = true
+math = true
+anchor_links = "right"
+
+[images]
+widths = [256, 512, 1024]
+formats = ["webp", "original"]
+jpeg_quality = 86
+webp_quality = 86
+encoder = "native"
+
+[collections.docs]
+required = ["title", "order"]
+[collections.docs.fields]
+title = "string"
+order = "int"
+summary = "string?"
+chapter = "string?"
+group = "string?"
+prev_path = "string?"
+prev_title = "string?"
+next_path = "string?"
+next_title = "string?"
+
+[search]
+enabled = true
+path = "/search-index.json"
+excerpt_len = 240
+
+[sitemap]
+enabled = true
+path = "/sitemap.xml"
+
+[robots]
+enabled = true
+sitemap = true
+allow = ["/"]
+disallow = []
