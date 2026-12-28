@@ -9,6 +9,10 @@ pub enum ThemeMode {
     System
     Dark
     Light
+    BloodRush
+    NeonRonin
+    SpiritGrove
+    PixelDungeon
 }
 
 pub fn ThemeMode.parse(text: str) -> Option<ThemeMode> {
@@ -17,6 +21,10 @@ pub fn ThemeMode.parse(text: str) -> Option<ThemeMode> {
         "system" => .Some(.System)
         "dark" => .Some(.Dark)
         "light" => .Some(.Light)
+        "blood-rush" => .Some(.BloodRush)
+        "neon-ronin" => .Some(.NeonRonin)
+        "spirit-grove" => .Some(.SpiritGrove)
+        "pixel-dungeon" => .Some(.PixelDungeon)
         _ => .None
     }
 }
@@ -26,6 +34,10 @@ pub fn ThemeMode.to_str(m: ThemeMode) -> str {
         .System => "system"
         .Dark => "dark"
         .Light => "light"
+        .BloodRush => ThemeId.slug(ThemeId.of(m))
+        .NeonRonin => ThemeId.slug(ThemeId.of(m))
+        .SpiritGrove => ThemeId.slug(ThemeId.of(m))
+        .PixelDungeon => ThemeId.slug(ThemeId.of(m))
     }
 }
 

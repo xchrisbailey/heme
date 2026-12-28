@@ -531,7 +531,7 @@ priv fn draw_settings_mode(
 }
 
 pub fn draw_launcher(app: LauncherApp, mut v: ui.View<LauncherMsg>) {
-    let pal = palette_for(app.state.effective_theme)
+    let pal = palette_for(app.state.theme_id(), app.state.effective_theme)
     let root_style = v.style(ui.Style {
         bg: .Some(pal.panel_bg)
         border_w: 1.0
