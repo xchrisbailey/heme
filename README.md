@@ -28,6 +28,8 @@ blood check        # typecheck & ownership check
 blood test         # unit, macOS bridge, and headless UI tests (incl. 0-alloc warm frame)
 blood lint         # soundness, style, and dead-code lints
 blood bench        # 250-app fuzzy+frecency latency benchmarks
+blood run heme.theme_shots.main -- OUTDIR  # PNG of every theme and view
+./scripts/render-theme-art.sh               # re-render packaging/themes from scripts/theme-art
 ```
 
 ## Build & Run `.app` Bundle
