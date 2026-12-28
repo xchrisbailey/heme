@@ -894,8 +894,10 @@ pub fn draw_extension_form(app: LauncherApp, view: ExtensionView, pal: HemePalet
                     _ => ()
                 }
             } else {
-                let hint = if state.discard_armed { EXT_FORM_DISCARD_HINT } else { EXT_FORM_SUBMIT_HINT }
-                v.text_box("hints", hint, .Fill, .Hug, hint_st)
+                if !draw_ext_footer_notice(view, pal, mut v) {
+                    let hint = if state.discard_armed { EXT_FORM_DISCARD_HINT } else { EXT_FORM_SUBMIT_HINT }
+                    v.text_box("hints", hint, .Fill, .Hug, hint_st)
+                }
                 v.row("footer_right", ui.Box {
                     w: .Fill
                     h: .Hug

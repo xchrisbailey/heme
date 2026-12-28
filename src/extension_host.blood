@@ -66,6 +66,7 @@ pub enum SlotState {
     Empty
     Idle { pub last_used: u64 }
     Busy { pub in_flight: u64 }
+    Retiring
     Stopping
 }
 
@@ -73,6 +74,7 @@ pub enum SlotState {
 priv struct SlotToken {
     token: u64
     is_query: bool
+    is_protected: bool
     seq: u64
 }
 
@@ -150,6 +152,14 @@ priv fn host_req_is_query(req: ExtRequest) -> bool {
     }
 }
 
+priv fn host_req_is_protected(req: ExtRequest) -> bool {
+    match req {
+        .Action { .. } => true
+        .Submit { .. } => true
+        _ => false
+    }
+}
+
 priv fn SlotTable.find_live(t: SlotTable, ext_id: str) -> Option<u64> {
     for i in 0..t.slots.len() {
         let slot = t.slots[i]
@@ -180,7 +190,7 @@ priv fn SlotTable.find_empty(t: SlotTable) -> Option<u64> {
 
 priv fn SlotTable.has_stopping(t: SlotTable) -> bool {
     for i in 0..t.slots.len() {
-        if t.slots[i].state is .Stopping {
+        if t.slots[i].state is .Stopping || t.slots[i].state is .Retiring {
             return true
         }
     }
@@ -190,7 +200,7 @@ priv fn SlotTable.has_stopping(t: SlotTable) -> bool {
 priv fn SlotTable.is_stopping_ext(t: SlotTable, ext_id: str) -> bool {
     for i in 0..t.slots.len() {
         let slot = t.slots[i]
-        if slot.ext_id == ext_id && slot.state is .Stopping {
+        if slot.ext_id == ext_id && (slot.state is .Stopping || slot.state is .Retiring) {
             return true
         }
     }
@@ -219,8 +229,8 @@ priv fn SlotTable.find_lru_idle(t: SlotTable) -> Option<u64> {
     move found
 }
 
-priv fn SlotTable.add_token(mut t: SlotTable, slot_ix: u64, token: u64, is_query: bool, seq: u64) {
-    t.slots[slot_ix].tokens.push(SlotToken { token, is_query, seq })
+priv fn SlotTable.add_token(mut t: SlotTable, slot_ix: u64, token: u64, is_query: bool, is_protected: bool, seq: u64) {
+    t.slots[slot_ix].tokens.push(SlotToken { token, is_query, is_protected, seq })
     let count = t.slots[slot_ix].tokens.len()
     t.slots[slot_ix].state = .Busy { in_flight: count }
 }
@@ -263,7 +273,8 @@ priv fn SlotTable.drain(mut t: SlotTable, now: u64) -> Vec<SlotDecision> {
             let .Some(w) = move w_opt else { break }
             let WaitingRequest { token, ext_id: w_ext, req, seq } = move w
             let is_query = host_req_is_query(req)
-            t.add_token(ix, token, is_query, seq)
+            let is_protected = host_req_is_protected(req)
+            t.add_token(ix, token, is_query, is_protected, seq)
             out.push(.Send { slot: ix, token, ext_id: w_ext.clone(), req })
             continue
         }
@@ -273,9 +284,10 @@ priv fn SlotTable.drain(mut t: SlotTable, now: u64) -> Vec<SlotDecision> {
             let .Some(w) = move w_opt else { break }
             let WaitingRequest { token, ext_id: w_ext, req, seq } = move w
             let is_query = host_req_is_query(req)
+            let is_protected = host_req_is_protected(req)
             t.slots[ix].ext_id = w_ext.clone()
             t.slots[ix].tokens.clear()
-            t.add_token(ix, token, is_query, seq)
+            t.add_token(ix, token, is_query, is_protected, seq)
             out.push(.Send { slot: ix, token, ext_id: w_ext.clone(), req })
             continue
         }
@@ -300,9 +312,10 @@ pub fn SlotTable.arrive(mut t: SlotTable, token: u64, ext_id: str, move req: Ext
     t.next_seq += 1u64
     let seq = t.next_seq
     let is_query = host_req_is_query(req)
+    let is_protected = host_req_is_protected(req)
     let live_opt = t.find_live(ext_id)
     if live_opt is .Some(ix) && !t.has_waiting_for(ext_id) {
-        t.add_token(ix, token, is_query, seq)
+        t.add_token(ix, token, is_query, is_protected, seq)
         let out: Vec<SlotDecision> = [.Send {
             slot: ix
             token
@@ -348,6 +361,14 @@ pub fn SlotTable.finish_token(mut t: SlotTable, token: u64, now: u64) -> Vec<Slo
         kept.push(item)
     }
     let _old = std.mem.replace(mut t.slots[ix].tokens, move kept)
+    if t.slots[ix].state is .Retiring {
+        if t.slots[ix].tokens.len() == 0u64 {
+            t.slots[ix].state = .Stopping
+            let stop: Vec<SlotDecision> = [.Stop { slot: ix }]
+            return move stop
+        }
+        return []
+    }
     if t.slots[ix].state is .Stopping {
         return []
     }
@@ -363,7 +384,7 @@ pub fn SlotTable.finish_token(mut t: SlotTable, token: u64, now: u64) -> Vec<Slo
 pub fn SlotTable.slot_life_stopped(mut t: SlotTable, slot_ix: u64, now: u64) -> SlotOutcome {
     let failed: Vec<u64> = Vec.new<u64>()
     let slot_state = t.slots[slot_ix].state
-    if slot_state is .Stopping {
+    if slot_state is .Stopping || slot_state is .Retiring {
         for j in 0..t.slots[slot_ix].tokens.len() {
             failed.push(t.slots[slot_ix].tokens[j].token)
         }
@@ -402,12 +423,55 @@ pub fn SlotTable.stop_extension(mut t: SlotTable, ext_id: str, now: u64) -> Slot
     let decisions: Vec<SlotDecision> = []
     for i in 0..t.slots.len() {
         let slot = t.slots[i]
-        if slot.ext_id == ext_id && (slot.state is .Idle { .. } || slot.state is .Busy { .. }) {
+        if slot.ext_id == ext_id && (slot.state is .Idle { .. } || slot.state is .Busy { .. } || slot.state is .Retiring) {
             t.slots[i].state = .Stopping
             decisions.push(.Stop { slot: i })
         }
     }
     SlotOutcome { failed_tokens: move failed, decisions }
+}
+
+pub fn SlotTable.retire_extension(mut t: SlotTable, ext_id: str, now: u64) -> SlotOutcome {
+    let _ = now
+    let failed: Vec<u64> = Vec.new<u64>()
+    let slot_opt = t.find_live(ext_id)
+    let .Some(ix) = slot_opt else {
+        return SlotOutcome { failed_tokens: move failed, decisions: [] }
+    }
+    let has_protected = false
+    for j in 0..t.slots[ix].tokens.len() {
+        if t.slots[ix].tokens[j].is_protected {
+            has_protected = true
+        }
+    }
+    if has_protected {
+        let kept: Vec<SlotToken> = Vec.new<SlotToken>()
+        for j in 0..t.slots[ix].tokens.len() {
+            let tok = t.slots[ix].tokens[j]
+            if tok.is_protected {
+                kept.push(tok)
+            } else {
+                failed.push(tok.token)
+            }
+        }
+        let _old = std.mem.replace(mut t.slots[ix].tokens, move kept)
+        t.slots[ix].state = .Retiring
+        return SlotOutcome { failed_tokens: move failed, decisions: [] }
+    }
+    t.slots[ix].state = .Stopping
+    let decisions: Vec<SlotDecision> = [.Stop { slot: ix }]
+    SlotOutcome { failed_tokens: move failed, decisions }
+}
+
+pub fn SlotTable.owns_token(t: SlotTable, token: u64) -> bool {
+    for i in 0..t.slots.len() {
+        for j in 0..t.slots[i].tokens.len() {
+            if t.slots[i].tokens[j].token == token {
+                return true
+            }
+        }
+    }
+    false
 }
 
 
@@ -622,6 +686,23 @@ pub fn ExtensionHost.stop_extension(mut h: ExtensionHost, ext_id: str) needs { M
     }
 }
 
+pub fn ExtensionHost.retire_extension(mut h: ExtensionHost, ext_id: str) needs { MacPlatform } {
+    if h.closed {
+        return
+    }
+    h.tick += 1u64
+    let now = h.tick
+    let before = h.queued.len()
+    let outcome = h.table.retire_extension(ext_id, now)
+    for tok in move outcome.failed_tokens {
+        h.queued.push(.Failed { token: tok, reason: EXTENSION_STOPPED_REASON.clone(), log_tail: "" })
+    }
+    apply_decisions(mut h, move outcome.decisions)
+    if h.queued.len() > before {
+        host_wake(h)
+    }
+}
+
 priv fn send_slot_cmd(mut h: ExtensionHost, slot: u64, move cmd: SessionCmd) {
     if slot < h.cmds.len() {
         let _ = h.cmds[slot].send(move cmd)
@@ -665,15 +746,21 @@ pub fn ExtensionHost.drain_events(mut h: ExtensionHost) -> Vec<HostEvent> {
                     .Replied { token, reply } => {
                         h.tick += 1u64
                         let now = h.tick
+                        let owned = h.table.owns_token(token)
                         let decisions = h.table.finish_token(token, now)
-                        out.push(.Replied { token, reply })
+                        if owned {
+                            out.push(.Replied { token, reply })
+                        }
                         apply_decisions(mut h, move decisions)
                     }
                     .Failed { token, reason, log_tail } => {
                         h.tick += 1u64
                         let now = h.tick
+                        let owned = h.table.owns_token(token)
                         let decisions = h.table.finish_token(token, now)
-                        out.push(.Failed { token, reason, log_tail })
+                        if owned || token == 0u64 {
+                            out.push(.Failed { token, reason, log_tail })
+                        }
                         apply_decisions(mut h, move decisions)
                     }
                     .Stopped => {

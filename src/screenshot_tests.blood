@@ -312,3 +312,138 @@ test "writes launcher screenshots when HEME_SHOTS is set" {
         assert shot(mut form_select, compute_panel_height(form_select.state), shot_join(dir, "form-select-dark.png"))
     }
 }
+
+priv fn shot_ext_loaded(
+    id: str,
+    name: str,
+    description: str,
+    icon: ExtIcon,
+    runtime: RuntimeKind,
+) -> ExtensionManifest {
+    let dir = "/Users/chris/.config/heme/extensions/${id}"
+    let commands: Vec<CommandSpec> = [CommandSpec {
+        id: "search"
+        title: "Search ${name}"
+        subtitle: ""
+        keyword: ""
+        icon: icon.clone()
+        view: .List
+        filter: .Heme
+    }]
+    ExtensionManifest {
+        id: id.clone()
+        name: name.clone()
+        description: description.clone()
+        icon: icon.clone()
+        runtime
+        engine: .Auto
+        entry: "main.lua"
+        args: []
+        build: ""
+        commands
+        dir
+    }
+}
+
+priv fn shot_extensions_app(theme: ui.tokens.Theme, empty: bool) -> LauncherApp {
+    let app = shot_app(theme, 8u64)
+    let root = "/Users/chris/.config/heme/extensions"
+    if empty {
+        app.state.ext_settings = ExtSettingsState.empty(root)
+        app.state.mode = .ExtensionSettings
+        app.state.visible = true
+        return move app
+    }
+    let rgba = shot_icon_rgba()
+    app.ext_images.entries.push(ExtImageEntry {
+        path: "/shots/icon.png"
+        state: .Decoded { width: 64u32, height: 64u32, rgba }
+        last_used: 1u64
+    })
+    let loaded: Vec<ExtensionManifest> = [
+        shot_ext_loaded("lua-notes", "Lua Notes", "Search and open notes in your vault", .Symbol("note.text"), .Lua)
+        shot_ext_loaded("github-prs", "GitHub Pull Requests", "Review pull requests waiting on you", .File("/shots/icon.png"), .TypeScript)
+        shot_ext_loaded("build-watch", "Build Watch", "Show recent CI build results", .Symbol("hammer.fill"), .Exec)
+        shot_ext_loaded("weather", "Weather", "Forecast for the next few days", .Emoji("🌤️"), .Lua)
+        shot_ext_loaded("deployments", "Deployments", "Check production release status", .Symbol("shippingbox.fill"), .TypeScript)
+    ]
+    loaded.sort_by { a, b => compare_str_asc(a.id, b.id) }
+    let scan = ExtensionScan {
+        loaded
+        failed: [ManifestError {
+            id: "broken-ext"
+            dir: "${root}/broken-ext"
+            message: "extension.toml is not valid TOML at line 2, column 1: expected a value"
+        }]
+    }
+    let store = ExtensionStore.new()
+    for i in 0..3u64 {
+        let m = scan.loaded[i]
+        store.set_enabled(m.id, m.dir, true)
+    }
+    let settings = ExtSettingsState.from_scan(scan, store, root)
+    settings.select_row(3u64)
+    app.state.ext_settings = move settings
+    app.state.mode = .ExtensionSettings
+    app.state.visible = true
+    move app
+}
+
+priv fn shot_settings_app(theme: ui.tokens.Theme) -> LauncherApp {
+    let app = shot_app(theme, 8u64)
+    let root = "/Users/chris/.config/heme/extensions"
+    let scan = ExtensionScan {
+        loaded: [
+            shot_ext_loaded("lua-notes", "Lua Notes", "Search and open notes in your vault", .Symbol("note.text"), .Lua)
+            shot_ext_loaded("github-prs", "GitHub Pull Requests", "Review pull requests waiting on you", .Symbol("arrow.triangle.pull"), .TypeScript)
+            shot_ext_loaded("build-watch", "Build Watch", "Show recent CI build results", .Symbol("hammer.fill"), .Exec)
+        ]
+        failed: []
+    }
+    let store = ExtensionStore.new()
+    for i in 0..3u64 {
+        let m = scan.loaded[i]
+        store.set_enabled(m.id, m.dir, true)
+    }
+    app.state.ext_settings = ExtSettingsState.from_scan(scan, store, root)
+    app.state.login_status = .Enabled
+    app.state.mode = .Settings {
+        recording_hotkey: false
+        status_note: .Some("Saved shortcut ⌥ Space")
+    }
+    let sample_rel = bsparkle.ReleaseInfo {
+        version: "0.2.0"
+        build: "0.2.0"
+        pub_date: ""
+        min_macos: "15.0"
+        notes_markdown: ""
+        notes_url: ""
+        asset: bsparkle.TargetAsset {
+            url: "https://example.com/Heme-0.2.0-arm64.zip"
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+            size: 100u64
+        }
+    }
+    app.state.set_install_capability(.ReadyDirect)
+    app.state.set_update_state(.Available { release: sample_rel })
+    app.state.visible = true
+    move app
+}
+
+test "writes extension settings screenshots when HEME_SHOTS is set" {
+    provide { std.sys.SystemEnv, ui.WindowHost } {
+        let dir = shot_dir()
+        if dir.is_empty() {
+            std.test.skip("HEME_SHOTS is not set")
+            return
+        }
+        let light = shot_extensions_app(.Light, false)
+        assert shot(mut light, compute_panel_height(light.state), shot_join(dir, "extensions-light.png"))
+        let dark = shot_extensions_app(.Dark, false)
+        assert shot(mut dark, compute_panel_height(dark.state), shot_join(dir, "extensions-dark.png"))
+        let empty = shot_extensions_app(.Dark, true)
+        assert shot(mut empty, compute_panel_height(empty.state), shot_join(dir, "extensions-empty-dark.png"))
+        let settings = shot_settings_app(.Dark)
+        assert shot(mut settings, compute_panel_height(settings.state), shot_join(dir, "settings-dark.png"))
+    }
+}
