@@ -106,3 +106,9 @@ An unknown view, field, effect or tone type is an error. Decoding errors name th
 | `open`, `query` | spinner after 300 ms, stopped after 10 s |
 | `action`, `submit` timeout | 60 s |
 | Idle shutdown | 5 minutes |
+
+## Lua host notes
+
+Heme runs `runtime = "lua"` extensions with its built-in Lua 5.1 host (`heme --extension-host lua <folder>`). The Lua interpreter is sandboxed: `require`, `io`, `os`, `coroutine`, `debug`, `package`, `load`, `loadstring`, `dofile` and `loadfile` are not available. Errors do not include file or line numbers; `error("message")` and runtime errors report the message plus the entry file name (for example `main.lua: message`).
+
+Host functions live in the `heme` table: `run`, `http`, `read_file`, `write_file`, `list_dir`, `json_encode`, `json_decode`, `env`, `now`, `log`, `settings`, `data_dir` and `cache_dir`. `print` and `heme.log` write to stderr, never stdout. `heme.http` accepts only `http` and `https`, follows at most 5 redirects, returns response header names in lowercase, and fails with `nil, message` on transport errors. `heme.json_decode` maps JSON `null` in objects to `nil` (the key is omitted); in arrays it leaves a hole at that index. Each callback runs with limits of 50,000,000 steps and 64 MiB.

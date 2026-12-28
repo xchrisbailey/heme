@@ -1,0 +1,694 @@
+namespace heme
+
+priv const INIT_LINE: str = "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":{\"api\":1,\"heme_version\":\"0.2.1\",\"extension_id\":\"demo\",\"settings\":{\"token\":\"abc\"},\"data_dir\":\"/data/demo\",\"cache_dir\":\"/cache/demo\",\"appearance\":\"dark\"},\"id\":1}"
+
+priv const HTTP_FIXTURE_PY: str = """
+import http.server, sys, time
+class H(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *args): pass
+    def body(self):
+        n = int(self.headers.get('Content-Length', '0') or '0')
+        return self.rfile.read(n) if n else b''
+    def do_GET(self):
+        if self.path == '/redirect':
+            self.send_response(302)
+            self.send_header('Location', '/final')
+            self.send_header('X-Redirect', 'yes')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+        elif self.path == '/final':
+            data = b'final'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain')
+            self.send_header('X-Final', 'yes')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        elif self.path == '/slow':
+            time.sleep(2)
+            data = b'slow'
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        elif self.path == '/large':
+            data = b'x' * (9 * 1024 * 1024)
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        else:
+            self.send_response(404)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+    def do_POST(self):
+        data = self.body()
+        if self.path == '/echo':
+            payload = self.headers.get('X-Test', '').encode() + b'|' + data
+            self.send_response(201)
+            self.send_header('X-Echo', 'yes')
+            self.send_header('Content-Length', str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+        else:
+            self.send_response(404)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+srv.daemon_threads = True
+print(srv.server_address[1], flush=True)
+srv.serve_forever()
+"""
+
+priv fn write_extension(dir: str, source: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let manifest = """
+api = 1
+id = "demo"
+name = "Demo"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "search"
+title = "Search Demo"
+"""
+    std.sys.write_text("${dir}/extension.toml", manifest)?
+    std.sys.write_text("${dir}/main.lua", source)?
+}
+
+priv fn send(mut host: LuaHost, line: str) -> Vec<str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let bytes = std.bytes.of_str(line)
+    host.handle_line(bytes.view_of())
+}
+
+priv fn reply_raw(lines: Vec<str>, want_id: i64) -> str {
+    assert lines.len() == 1u64
+    let bytes = std.bytes.of_str(lines[0].clone())
+    match decode_line(bytes.view_of()) {
+        .Reply { id, raw } => {
+            assert id == want_id
+            raw
+        }
+        .RemoteError { id, .. } => {
+            assert id == want_id
+            assert false
+            ""
+        }
+        _ => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn error_message(lines: Vec<str>, want_id: i64) -> str {
+    assert lines.len() == 1u64
+    let bytes = std.bytes.of_str(lines[0].clone())
+    match decode_line(bytes.view_of()) {
+        .RemoteError { id, message } => {
+            assert id == want_id
+            message
+        }
+        _ => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn error_code(line: str) -> i64 fails { jsonrpc.Error } {
+    let bytes = std.bytes.of_str(line)
+    let response = jsonrpc.parse_response_bytes(bytes.view_of())?
+    match response.outcome {
+        .Error { error } => error.code.to_i64()
+        .Result { .. } => {
+            assert false
+            0i64
+        }
+    }
+}
+
+priv fn detail_markdown(raw: str) -> str fails { ProtocolError } {
+    let reply = decode_reply(raw)?
+    match reply.view {
+        .Some(.Detail { markdown, .. }) => markdown
+        _ => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn init_ok(mut host: LuaHost) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let lines = send(mut host, INIT_LINE)
+    let raw = reply_raw(lines, 1i64)
+    assert raw == "{}"
+}
+
+priv fn test_extension(dir: str) -> str {
+    "${dir}/demo"
+}
+
+test "lua host initializes, runs every callback, and encodes empty arrays" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-lua-callbacks-")?
+        defer { tmp.close_quiet() }
+        let dir = test_extension(tmp.path())
+        let source = """
+assert(heme.settings().token == "abc" and heme.data_dir() == "/data/demo")
+function open(command, query)
+  return { view = { type = "list", placeholder = command, empty = query, items = {} }, effects = {} }
+end
+function query(command, text)
+  return { view = { type = "list", items = { { id = "i1", title = command .. ":" .. text, subtitle = "s", accessory = "a", keywords = {}, actions = {} } } } }
+end
+function action(command, action, item)
+  return { view = { type = "detail", markdown = command .. "|" .. action .. "|" .. tostring(item), metadata = {}, actions = {} }, effects = { { type = "copy", text = "copied" } } }
+end
+function submit(command, form, values)
+  local parts = {}
+  for i = 1, #values do
+    parts[#parts + 1] = values[i].id .. "=" .. tostring(values[i].value)
+  end
+  return { view = { type = "detail", markdown = command .. "|" .. form .. "|" .. table.concat(parts, ",") } }
+end
+"""
+        write_extension(dir, source)?
+        let host = LuaHost.open(dir)?
+        init_ok(mut host)
+
+        let open_lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"open\",\"params\":{\"command\":\"search\",\"query\":\"hello\"},\"id\":2}")
+        let open_raw = reply_raw(open_lines, 2i64)
+        assert open_raw.contains("\"items\":[]")
+        assert open_raw.contains("\"effects\":[]")
+        let open_reply = decode_reply(open_raw)?
+        match open_reply.view {
+            .Some(.List { items, placeholder, empty, truncated }) => {
+                assert items.is_empty()
+                assert placeholder == "search"
+                assert empty == "hello"
+                assert !truncated
+            }
+            _ => assert false
+        }
+        assert open_reply.effects.is_empty()
+
+        let query_lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"query\",\"params\":{\"command\":\"search\",\"text\":\"login\"},\"id\":3}")
+        let query_raw = reply_raw(query_lines, 3i64)
+        let query_reply = decode_reply(query_raw)?
+        match query_reply.view {
+            .Some(.List { items, .. }) => {
+                assert items.len() == 1u64
+                assert items[0].id == "i1"
+                assert items[0].title == "search:login"
+                assert items[0].keywords.is_empty()
+                assert items[0].actions.is_empty()
+            }
+            _ => assert false
+        }
+
+        let action_lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"action\",\"params\":{\"command\":\"search\",\"action\":\"go\",\"item\":\"pr-42\"},\"id\":4}")
+        let action_raw = reply_raw(action_lines, 4i64)
+        assert detail_markdown(action_raw)? == "search|go|pr-42"
+        let action_reply = decode_reply(action_raw)?
+        assert action_reply.effects.len() == 1u64
+        match action_reply.effects[0] {
+            .Copy { text } => assert text == "copied"
+            _ => assert false
+        }
+        let no_item_lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"action\",\"params\":{\"command\":\"search\",\"action\":\"go\"},\"id\":5}")
+        let no_item_raw = reply_raw(no_item_lines, 5i64)
+        assert detail_markdown(no_item_raw)? == "search|go|nil"
+
+        let submit_lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"submit\",\"params\":{\"command\":\"new\",\"form\":\"issue\",\"values\":[{\"id\":\"title\",\"value\":\"Fix login\"},{\"id\":\"private\",\"value\":false}]},\"id\":6}")
+        let submit_raw = reply_raw(submit_lines, 6i64)
+        assert detail_markdown(submit_raw)? == "new|issue|title=Fix login,private=false"
+    }
+}
+
+test "lua host reports missing callbacks, Lua errors, load errors, and bad api versions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-lua-errors-")?
+        defer { tmp.close_quiet() }
+
+        let partial_dir = "${tmp.path()}/partial/demo"
+        write_extension(partial_dir, """
+function open()
+  return { view = { type = "list", items = {} } }
+end
+""")?
+        let partial_host = LuaHost.open(partial_dir)?
+        init_ok(mut partial_host)
+        let missing = send(mut partial_host, "{\"jsonrpc\":\"2.0\",\"method\":\"action\",\"params\":{\"command\":\"c\",\"action\":\"a\"},\"id\":2}")
+        let missing_msg = error_message(missing, 2i64)
+        assert missing_msg == "main.lua does not define action(command, action, item)"
+        let missing_query = send(mut partial_host, "{\"jsonrpc\":\"2.0\",\"method\":\"query\",\"params\":{\"command\":\"c\",\"text\":\"t\"},\"id\":3}")
+        assert error_message(missing_query, 3i64) == "main.lua does not define query(command, text)"
+
+        let boom_dir = "${tmp.path()}/boom/demo"
+        write_extension(boom_dir, """
+function open()
+  error("boom")
+end
+""")?
+        let boom_host = LuaHost.open(boom_dir)?
+        init_ok(mut boom_host)
+        let boom_lines = send(mut boom_host, "{\"jsonrpc\":\"2.0\",\"method\":\"open\",\"params\":{\"command\":\"c\",\"query\":\"q\"},\"id\":4}")
+        let boom_msg = error_message(boom_lines, 4i64)
+        assert boom_msg.contains("main.lua") && boom_msg.contains("boom")
+
+        let syntax_dir = "${tmp.path()}/syntax/demo"
+        write_extension(syntax_dir, "function open(\n")?
+        let syntax_host = LuaHost.open(syntax_dir)?
+        let syntax_lines = send(mut syntax_host, INIT_LINE)
+        let syntax_msg = error_message(syntax_lines, 1i64)
+        assert syntax_msg.contains("main.lua")
+
+        let noentry_dir = "${tmp.path()}/noentry/demo"
+        write_extension(noentry_dir, "function open() return {} end\n")?
+        std.sys.Fs.remove("${noentry_dir}/main.lua")?
+        let noentry_host = LuaHost.open(noentry_dir)?
+        let noentry_lines = send(mut noentry_host, INIT_LINE)
+        assert error_message(noentry_lines, 1i64).contains("main.lua")
+
+        let api_dir = "${tmp.path()}/badapi/demo"
+        write_extension(api_dir, "function open() return {} end\n")?
+        let api_host = LuaHost.open(api_dir)?
+        let bad_api = "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":{\"api\":2,\"settings\":{}},\"id\":7}"
+        let api_lines = send(mut api_host, bad_api)
+        let api_msg = error_message(api_lines, 7i64)
+        assert api_msg.contains("supports api = 1")
+        assert error_code(api_lines[0])? == -32602i64
+        init_ok(mut api_host)
+    }
+}
+
+test "lua host enforces step and memory limits and recovers on the next request" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-lua-limits-")?
+        defer { tmp.close_quiet() }
+        let dir = test_extension(tmp.path())
+        write_extension(dir, """
+function query(command, text)
+  if text == "loop" then
+    while true do end
+  end
+  if text == "mem" then
+    local s = string.rep("x", 100000000)
+    return { view = { type = "detail", markdown = string.len(s) } }
+  end
+  return { view = { type = "detail", markdown = "ok:" .. text } }
+end
+""")?
+        let host = LuaHost.open(dir)?
+        init_ok(mut host)
+        let loop_lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"query\",\"params\":{\"command\":\"c\",\"text\":\"loop\"},\"id\":2}")
+        let loop_msg = error_message(loop_lines, 2i64)
+        assert loop_msg.contains("main.lua")
+        assert loop_msg.contains("steps")
+        let after_loop = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"query\",\"params\":{\"command\":\"c\",\"text\":\"ok\"},\"id\":3}")
+        assert detail_markdown(reply_raw(after_loop, 3i64))? == "ok:ok"
+        let mem_lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"query\",\"params\":{\"command\":\"c\",\"text\":\"mem\"},\"id\":4}")
+        assert error_message(mem_lines, 4i64).contains("main.lua")
+        let after_mem = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"query\",\"params\":{\"command\":\"c\",\"text\":\"back\"},\"id\":5}")
+        assert detail_markdown(reply_raw(after_mem, 5i64))? == "ok:back"
+    }
+}
+
+test "lua host JSON encoding and decoding follow the strict rules" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-lua-json-")?
+        defer { tmp.close_quiet() }
+        let dir = test_extension(tmp.path())
+        write_extension(dir, """
+function open()
+  assert(heme.json_encode({ items = {} }) == '{"items":[]}')
+  assert(heme.json_encode({ actions = {} }) == '{"actions":[]}')
+  assert(heme.json_encode({ effects = {} }) == '{"effects":[]}')
+  assert(heme.json_encode({ keywords = {} }) == '{"keywords":[]}')
+  assert(heme.json_encode({ metadata = {} }) == '{"metadata":[]}')
+  assert(heme.json_encode({ fields = {} }) == '{"fields":[]}')
+  assert(heme.json_encode({ options = {} }) == '{"options":[]}')
+  assert(heme.json_encode({ values = {} }) == '{"values":{}}')
+  assert(heme.json_encode({ other = {} }) == '{"other":{}}')
+  assert(heme.json_encode({}) == '{}')
+  assert(heme.json_encode({1,2,3}) == '[1,2,3]')
+  assert(heme.json_encode({a=1}) == '{"a":1}')
+  assert(heme.json_encode({n=42}) == '{"n":42}')
+  assert(heme.json_encode({n=42.0}) == '{"n":42}')
+  assert(heme.json_encode({n=1.5}) == '{"n":1.5}')
+  assert(heme.json_encode({{1},{2}}) == '[[1],[2]]')
+
+  local ok, err = pcall(heme.json_encode, {1, x = 2})
+  assert(not ok and tostring(err):find("mixes", 1, true), tostring(err))
+  local ok2, err2 = pcall(heme.json_encode, { items = { [1] = "a", [3] = "b" } })
+  assert(not ok2 and tostring(err2):find("items", 1, true), tostring(err2))
+  local ok3, err3 = pcall(heme.json_encode, { value = 0/0 })
+  assert(not ok3 and tostring(err3):find("finite", 1, true), tostring(err3))
+  local ok4, err4 = pcall(heme.json_encode, { value = math.huge })
+  assert(not ok4, tostring(err4))
+  local t = {}; t.self = t
+  local ok5, err5 = pcall(heme.json_encode, t)
+  assert(not ok5 and tostring(err5):find("cyclic", 1, true), tostring(err5))
+  local deep = {}; local cur = deep
+  for i = 1, 65 do local nxt = {}; cur.next = nxt; cur = nxt end
+  local ok6, err6 = pcall(heme.json_encode, deep)
+  assert(not ok6 and tostring(err6):find("nested", 1, true), tostring(err6))
+  local ok7 = pcall(heme.json_encode, function() end)
+  assert(not ok7)
+
+  local bad = string.char(255) .. "a"
+  local enc = heme.json_encode(bad)
+  assert(enc == '"' .. string.char(239, 191, 189) .. 'a"', enc)
+
+  local d = heme.json_decode('{"a":1,"b":null,"c":[10,null,30]}')
+  assert(d.a == 1 and d.b == nil and d.c[1] == 10 and d.c[2] == nil and d.c[3] == 30)
+  local round = heme.json_decode(heme.json_encode({ s = "h\\195\\169llo\\n" }))
+  assert(round.s == "h\\195\\169llo\\n")
+  local ok8 = pcall(heme.json_decode, "{bad")
+  assert(not ok8)
+  return { view = { type = "detail", markdown = "ok" } }
+end
+function query()
+  return { view = { type = "detail", markdown = string.char(255) .. "ok" } }
+end
+""")?
+        let host = LuaHost.open(dir)?
+        init_ok(mut host)
+        let lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"open\",\"params\":{\"command\":\"c\",\"query\":\"q\"},\"id\":2}")
+        match decode_line(std.bytes.of_str(lines[0].clone()).view_of()) {
+            .RemoteError { message, .. } => {
+                std.r#test.fail_msg("json test failed: ${message}")
+                return
+            }
+            _ => ()
+        }
+        assert detail_markdown(reply_raw(lines, 2i64))? == "ok"
+        let query_lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"query\",\"params\":{\"command\":\"c\",\"text\":\"t\"},\"id\":3}")
+        let q_md = detail_markdown(reply_raw(query_lines, 3i64))?
+        assert q_md.len() == 5u64
+        assert q_md.ends_with("ok")
+    }
+}
+
+test "lua host file, env, time, and settings helpers" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-lua-files-")?
+        defer { tmp.close_quiet() }
+        let ext_dir = test_extension(tmp.path())
+        let data_dir = "${tmp.path()}/files"
+        std.sys.Fs.make_dir_all(data_dir)?
+        std.sys.write_text("${data_dir}/c.txt", "c")?
+        std.sys.write_text("${data_dir}/a.txt", "a")?
+        std.sys.Fs.make_dir_all("${data_dir}/b")?
+        let target = "${data_dir}/written.txt"
+        let missing_parent = "${data_dir}/missing/child.txt"
+        let lua_template = """
+function open()
+  local missing, err = heme.read_file("__MISSING__")
+  assert(missing == nil and err ~= nil)
+  local ok = heme.write_file("__TARGET__", "hello")
+  assert(ok == true)
+  assert(heme.read_file("__TARGET__") == "hello")
+  local ok2 = heme.write_file("__TARGET__", "replaced")
+  assert(ok2 == true)
+  assert(heme.read_file("__TARGET__") == "replaced")
+  local ok3, err3 = heme.write_file("__MISSING_PARENT__", "x")
+  assert(ok3 == nil and err3 ~= nil)
+  local ls = heme.list_dir("__DATA_DIR__")
+  local parts = {}
+  for i = 1, #ls do parts[#parts + 1] = ls[i].name .. ":" .. ls[i].kind end
+  assert(table.concat(parts, ",") == "a.txt:file,b:dir,c.txt:file,written.txt:file", table.concat(parts, ","))
+  assert(heme.env("HEME_SURELY_MISSING_VAR_12345") == nil)
+  assert(type(heme.env("PATH")) == "string")
+  assert(type(heme.now()) == "number" and heme.now() > 1000000000)
+  assert(heme.settings().token == "abc")
+  assert(heme.data_dir() == "/data/demo")
+  assert(heme.cache_dir() == "/cache/demo")
+  return { view = { type = "detail", markdown = "ok" } }
+end
+"""
+        let source = lua_template.replace("__MISSING__", "${data_dir}/nope.txt")
+        source = source.replace("__TARGET__", target)
+        source = source.replace("__MISSING_PARENT__", missing_parent)
+        source = source.replace("__DATA_DIR__", data_dir)
+        write_extension(ext_dir, source)?
+        let host = LuaHost.open(ext_dir)?
+        init_ok(mut host)
+        let lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"open\",\"params\":{\"command\":\"c\",\"query\":\"q\"},\"id\":2}")
+        assert detail_markdown(reply_raw(lines, 2i64))? == "ok"
+        assert std.sys.Fs.read_text(target)? == "replaced"
+        let parent_exists = std.sys.Fs.exists("${data_dir}/missing") catch { std.sys.IoError { .. } => false }
+        assert !parent_exists
+    }
+}
+
+test "lua host run helper executes programs directly, caps output, and reports failures" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-lua-run-")?
+        defer { tmp.close_quiet() }
+        let dir = test_extension(tmp.path())
+        write_extension(dir, """
+function open()
+  local r = heme.run { cmd = "/bin/echo", args = { "hello", "world" } }
+  assert(r ~= nil and r.status == 0 and r.stdout == "hello world\\n" and r.stderr == "")
+  local r2 = heme.run { cmd = "echo", args = { "onpath" } }
+  assert(r2 ~= nil and r2.status == 0 and r2.stdout == "onpath\\n", tostring(r2 and r2.stdout))
+  local r3 = heme.run { cmd = "/bin/echo", args = { "a; echo bad" } }
+  assert(r3 ~= nil and r3.stdout == "a; echo bad\\n")
+  local r4 = heme.run { cmd = "/bin/cat", stdin = "piped input" }
+  assert(r4 ~= nil and r4.stdout == "piped input")
+  local r5 = heme.run { cmd = "/usr/bin/false" }
+  assert(r5 ~= nil and r5.status == 1)
+  local r6, err6 = heme.run { cmd = "/no/such/heme-program" }
+  assert(r6 == nil and err6 ~= nil)
+  local t0 = heme.now()
+  local r7, err7 = heme.run { cmd = "/bin/sleep", args = { "5" }, timeout = 0.1 }
+  assert(r7 == nil and err7 ~= nil)
+  assert(heme.now() - t0 < 2)
+  local r8 = heme.run { cmd = "/bin/sh", args = { "-c", "printf err >&2" } }
+  assert(r8 ~= nil and r8.status == 0 and r8.stderr == "err")
+  local r9 = heme.run { cmd = "/bin/dd", args = { "if=/dev/zero", "bs=65536", "count=140" } }
+  assert(r9 ~= nil and r9.status == 0 and #r9.stdout == 8 * 1024 * 1024, tostring(r9 and #r9.stdout))
+  local r10, err10 = heme.run { }
+  assert(r10 == nil and err10 ~= nil)
+  return { view = { type = "detail", markdown = "ok" } }
+end
+""")?
+        let host = LuaHost.open(dir)?
+        init_ok(mut host)
+        let lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"open\",\"params\":{\"command\":\"c\",\"query\":\"q\"},\"id\":2}")
+        match decode_line(std.bytes.of_str(lines[0].clone()).view_of()) {
+            .RemoteError { message, .. } => {
+                std.r#test.fail_msg("run test failed: ${message}")
+                return
+            }
+            _ => ()
+        }
+        assert detail_markdown(reply_raw(lines, 2i64))? == "ok"
+    }
+}
+
+priv fn start_http_fixture(script_path: str) -> (std.sys.IoChild, u16) needs {
+    std.sys.Process,
+} fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let cmd = std.sys.command("/usr/bin/python3")
+    cmd.args.push("-u")
+    cmd.args.push(script_path.clone())
+    let opts = std.sys.SpawnOptions.piped()
+    let child = std.sys.spawn_io(cmd, opts)?
+    let c = child
+    errdefer std.sys.IoChild.abort(move c)
+    std.sys.IoChild.close_stdin(mut c)
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let n = std.sys.IoChild.read_stdout_within(mut c, mut out, 5_000_000_000u64)?
+    if n == 0u64 {
+        fail std.sys.IoError { kind: .Other { code: 1 }, path: script_path.clone() }
+    }
+    let text = std.bytes.Bytes.to_str(out)?
+    let port = std.num.parse_u64(text.trim())?
+    (c, port.to_u16())
+}
+
+priv fn http_lua_source(base: str) -> str {
+    let template = """
+function open()
+  local base = "__BASE__"
+  local r = heme.http { url = base .. "/final" }
+  assert(r ~= nil and r.status == 200 and r.body == "final", heme.json_encode(r or {}))
+  assert(r.headers["content-type"] == "text/plain" and r.headers["x-final"] == "yes")
+  local r2 = heme.http { url = base .. "/redirect" }
+  assert(r2 ~= nil and r2.status == 200 and r2.body == "final")
+  assert(r2.headers["x-final"] == "yes" and r2.headers["x-redirect"] == nil)
+  local payload = "@not-a-file"
+  local r3 = heme.http { url = base .. "/echo", method = "POST", headers = { ["X-Test"] = "abc" }, body = payload }
+  assert(r3 ~= nil and r3.status == 201, heme.json_encode(r3 or {}))
+  assert(r3.body == "abc|@not-a-file", r3.body)
+  assert(r3.headers["x-echo"] == "yes")
+  local tricky = "a" .. string.char(34) .. "b" .. string.char(92) .. "c" .. string.char(10) .. "d" .. string.char(9) .. "e"
+  local r4 = heme.http { url = base .. "/echo", method = "POST", headers = { ["X-Test"] = "q" }, body = tricky }
+  assert(r4 ~= nil and r4.status == 201, heme.json_encode(r4 or {}))
+  assert(r4.body == "q|" .. tricky, r4.body)
+  local ok, err = pcall(heme.http, { url = base .. "/final", headers = { ["X-Bad"] = "a" .. string.char(10) .. "b" } })
+  assert(not ok and tostring(err):find("newline", 1, true), tostring(err))
+  local bad, msg = heme.http { url = "http://127.0.0.1:1/" }
+  assert(bad == nil and msg ~= nil)
+  local ok2 = pcall(heme.http, { url = "file:///etc/passwd" })
+  assert(not ok2)
+  local ok3 = pcall(heme.http, { url = base .. "/echo", method = "POST", body = "a" .. string.char(0) .. "b" })
+  assert(not ok3)
+  local slow, slow_err = heme.http { url = base .. "/slow", timeout = 0.2 }
+  assert(slow == nil and slow_err ~= nil)
+  local large = heme.http { url = base .. "/large" }
+  assert(large ~= nil and large.status == 200 and #large.body == 8 * 1024 * 1024, tostring(large and #large.body))
+  return { view = { type = "detail", markdown = "ok" } }
+end
+"""
+    template.replace("__BASE__", base)
+}
+
+test "lua host http helper works against a local fixture" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-lua-http-")?
+        defer { tmp.close_quiet() }
+        let script = "${tmp.path()}/server.py"
+        std.sys.write_text(script, HTTP_FIXTURE_PY)?
+        let (server, port) = start_http_fixture(script)?
+        defer { std.sys.IoChild.abort(move server) }
+        let dir = test_extension(tmp.path())
+        let base = "http://127.0.0.1:${port}"
+        write_extension(dir, http_lua_source(base))?
+
+        let host = LuaHost.open(dir)?
+        init_ok(mut host)
+        let lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"open\",\"params\":{\"command\":\"c\",\"query\":\"q\"},\"id\":2}")
+        match decode_line(std.bytes.of_str(lines[0].clone()).view_of()) {
+            .RemoteError { message, .. } => {
+                std.r#test.fail_msg("http test failed: ${message}")
+                return
+            }
+            _ => ()
+        }
+        assert detail_markdown(reply_raw(lines, 2i64))? == "ok"
+    }
+}
+
+test "lua host logs bad JSON, answers unknown methods, ignores cancel, and exits on shutdown" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-lua-proto-")?
+        defer { tmp.close_quiet() }
+        let dir = test_extension(tmp.path())
+        write_extension(dir, """
+function open()
+  return { view = { type = "detail", markdown = "ok" } }
+end
+""")?
+        let host = LuaHost.open(dir)?
+        init_ok(mut host)
+        let bad = send(mut host, "not json")
+        assert bad.is_empty()
+        let err_text = std.sys.Stdio.Capture.stderr_text()?
+        assert err_text.contains("invalid JSON")
+
+        let unknown = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"nope\",\"id\":5}")
+        assert error_code(unknown[0])? == -32601i64
+        assert error_message(unknown, 5i64).contains("nope")
+
+        let cancel = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"cancel\",\"params\":{\"id\":3}}")
+        assert cancel.is_empty()
+        let shutdown = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}")
+        assert shutdown.is_empty()
+        assert host.should_exit
+
+        let usage = lua_host_cli(["--extension-host", "lua"])
+        assert usage is .Some(2u8)
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("usage: heme --extension-host lua")
+    }
+}
+
+test "lua host prints and logs to stderr with one line per call, and writes only protocol lines to stdout" {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemProcess,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Stdio.Capture,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-lua-stdio-")?
+        defer { tmp.close_quiet() }
+        let dir = test_extension(tmp.path())
+        write_extension(dir, """
+print("hello", 5)
+heme.log("world", 1)
+function open()
+  print("during-open")
+  return { view = { type = "detail", markdown = "ok" } }
+end
+""")?
+        let host = LuaHost.open(dir)?
+        std.sys.Stdio.Capture.clear_stderr()
+        let init_lines = send(mut host, INIT_LINE)
+        assert init_lines.len() == 1u64
+        let open_lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"open\",\"params\":{\"command\":\"c\",\"query\":\"q\"},\"id\":2}")
+        assert open_lines.len() == 1u64
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("hello\t5\n")
+        assert err.contains("world\t1\n")
+        assert err.contains("during-open\n")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let loop_host = LuaHost.open(dir)?
+        std.sys.Stdio.Capture.feed_text("${INIT_LINE}\n{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"open\",\"params\":{\"command\":\"c\",\"query\":\"q\"},\"id\":2}\n")
+        let code = run_lua_host_stdio(mut loop_host)
+        assert code == 0u8
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("\"result\":{}")
+        assert out.contains("\"id\":1")
+        assert !out.contains("\"id\":2")
+    }
+}
+
+test "lua host turns replies over 4 MiB into error replies" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-lua-big-")?
+        defer { tmp.close_quiet() }
+        let dir = test_extension(tmp.path())
+        write_extension(dir, """
+function open()
+  return { view = { type = "detail", markdown = string.rep("x", 4 * 1024 * 1024 + 1000) } }
+end
+""")?
+        let host = LuaHost.open(dir)?
+        init_ok(mut host)
+        let lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"open\",\"params\":{\"command\":\"c\",\"query\":\"q\"},\"id\":2}")
+        let msg = error_message(lines, 2i64)
+        assert msg.contains("4 MiB")
+        assert lines[0].len() < MAX_MESSAGE_BYTES + 2u64
+    }
+}
