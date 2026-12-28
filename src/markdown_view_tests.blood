@@ -638,3 +638,68 @@ priv fn md_draw_scene_quads(layout: MarkdownLayout, pal: HemePalette, vp_w: f32,
     for i in 0..visible.len() { runs.push(visible[i].text.clone()) }
     MdSceneDraw { quads, runs }
 }
+
+test "markdown list spacing, marker columns and metadata divider" {
+    let src = "Before paragraph.\n\n- [x] done\n- [ ] todo\n- plain\n\nAfter paragraph.\n\n9. nine\n10. ten\n"
+    let lay = md_build(src, 420.0, 1.0)
+    let before_y: f32 = -1.0
+    let before_bottom: f32 = -1.0
+    let first_item_y: f32 = -1.0
+    let last_item_bottom: f32 = -1.0
+    let after_y: f32 = -1.0
+    let done_x: f32 = -1.0
+    let todo_x: f32 = -1.0
+    let nine_x: f32 = -1.0
+    let ten_x: f32 = -1.0
+    for i in 0..lay.lines.len() {
+        let line = lay.lines[i]
+        if line.a11y == "Before paragraph." {
+            before_y = line.y
+            before_bottom = line.y + line.height
+        }
+        if line.a11y == "[x] done" || line.a11y == "[ ] todo" || line.a11y == "• plain" {
+            if first_item_y < 0.0 { first_item_y = line.y }
+            last_item_bottom = line.y + line.height
+        }
+        if line.a11y == "After paragraph." { after_y = line.y }
+        for k in 0..line.run_len {
+            let r = lay.runs[line.run_start + k]
+            if r.text == "done" { done_x = r.x }
+            if r.text == "todo" { todo_x = r.x }
+            if r.text == "nine" { nine_x = r.x }
+            if r.text == "ten" { ten_x = r.x }
+        }
+    }
+    assert before_y >= 0.0 && first_item_y > before_bottom && last_item_bottom > first_item_y && after_y > last_item_bottom
+    assert (first_item_y - before_bottom) >= 7.5 && (first_item_y - before_bottom) <= 8.5
+    assert (after_y - last_item_bottom) >= 7.5 && (after_y - last_item_bottom) <= 8.5
+    assert done_x > 0.0 && (done_x - todo_x).abs() < 0.01
+    assert nine_x > 0.0 && ten_x > 0.0 && (nine_x - ten_x).abs() < 0.01
+
+    let doc = MarkdownDoc.parse("# Doc\n\nBody text.\n")
+    doc.blocks.push(MarkdownBlock {
+        quote_depth: 0u16
+        list_depth: 0u16
+        body: .Metadata { label: "Owner", value: "Chris" }
+    })
+    let v = ui.View.new<LauncherMsg>(16u64, 420.0, 100.0)
+    let mlay = MarkdownLayout.wrap(doc, 420.0, 1.0, mut v)
+    let divider_y: f32 = -1.0
+    let divider_h: f32 = -1.0
+    for i in 0..mlay.rects.len() {
+        if mlay.rects[i].role is .MetadataDivider {
+            divider_y = mlay.rects[i].y
+            divider_h = mlay.rects[i].h
+        }
+    }
+    let body_bottom: f32 = -1.0
+    let meta_y: f32 = -1.0
+    for i in 0..mlay.lines.len() {
+        if mlay.lines[i].a11y == "Body text." { body_bottom = mlay.lines[i].y + mlay.lines[i].height }
+        if mlay.lines[i].a11y == "Owner  Chris" || mlay.lines[i].a11y.contains("Owner") { if meta_y < 0.0 { meta_y = mlay.lines[i].y } }
+    }
+    assert divider_y >= 0.0 && divider_h >= 0.5
+    assert body_bottom >= 0.0 && meta_y >= 0.0
+    assert (divider_y - body_bottom) >= 11.5 && (divider_y - body_bottom) <= 12.5
+    assert (meta_y - divider_y) >= 8.0
+}
