@@ -1,0 +1,58 @@
+namespace heme
+
+priv fn linear_luminance(c: ui.Color) -> f64 {
+    0.2126 * c.r.to_f64() + 0.7152 * c.g.to_f64() + 0.0722 * c.b.to_f64()
+}
+
+priv fn contrast_ratio(a: ui.Color, b: ui.Color) -> f64 {
+    let la = linear_luminance(a)
+    let lb = linear_luminance(b)
+    let hi = if la >= lb { la } else { lb }
+    let lo = if la >= lb { lb } else { la }
+    (hi + 0.05) / (lo + 0.05)
+}
+
+test "theme segment indexes round-trip for all seven modes" {
+    let modes: Vec<ThemeMode> = [.System, .Dark, .Light, .BloodRush, .NeonRonin, .SpiritGrove, .PixelDungeon]
+    for ix in 0..modes.len() {
+        let mode = modes[ix]
+        assert theme_to_segment_index(mode) == ix
+        assert theme_from_segment_index(ix) == mode
+    }
+    assert theme_from_segment_index(7u64) is .System
+    assert theme_from_segment_index(99u64) is .System
+}
+
+test "selecting a custom theme pins its base theme and emits UpdateTheme with id" {
+    let state = LauncherState.new(Config.default(), true, .RequiresAppBundle)
+    let index = AppIndex { apps: [] }
+    let ranker = Ranker.new()
+    let frec = FrecencyStore.new()
+    let acts = state.reduce(.SelectTheme(5u64), index, mut ranker, mut frec, 100u64)
+    assert state.config.theme is .SpiritGrove
+    assert state.theme_id() == .SpiritGrove
+    assert state.effective_theme is .Light
+    assert acts.len() == 2u64
+    assert acts[1] is .SaveConfig
+    match acts[0] {
+        .UpdateTheme { theme, id } => {
+            assert theme is .Light
+            assert id == ThemeId.SpiritGrove
+        }
+        _ => assert false
+    }
+    assert resolve_theme(.SpiritGrove, false) is .Light
+    assert resolve_theme(.BloodRush, false) is .Dark
+    assert resolve_theme(.NeonRonin, false) is .Dark
+    assert resolve_theme(.PixelDungeon, false) is .Dark
+}
+
+test "custom theme palettes meet WCAG contrast thresholds" {
+    let ids: Vec<ThemeId> = [.BloodRush, .NeonRonin, .SpiritGrove, .PixelDungeon]
+    for id in ids {
+        let pal = palette_for(id, .Dark)
+        assert contrast_ratio(pal.text_primary, pal.panel_bg) >= 7.0
+        assert contrast_ratio(pal.text_muted, pal.panel_bg) >= 4.5
+        assert contrast_ratio(pal.row_selected_text, pal.row_selected_bg) >= 4.5
+    }
+}
