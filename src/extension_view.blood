@@ -1,0 +1,28 @@
+namespace heme
+
+pub fn draw_ext_icon(
+    mut v: ui.View<LauncherMsg>,
+    key: str,
+    icon: ExtIcon,
+    box_size: ui.Size,
+    symbol_color: ui.Color,
+) {
+    let kind: ui.IconKind = .File
+    let tint: ui.IconTint = .Native { alpha: 1.0 }
+    let pt_size: f32 = 0.0
+    let text = match icon {
+        .Symbol(name) => {
+            kind = .Symbol
+            tint = .Color { color: symbol_color }
+            pt_size = 20.0
+            name
+        }
+        .File(path) => path
+        .Emoji(glyph) => {
+            kind = .Emoji
+            glyph
+        }
+    }
+    let spec = ui.IconSpec { kind, pt_size, tint }
+    v.icon(key, text, box_size, spec)
+}

@@ -192,7 +192,7 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
                     align: .Center
                     justify: .Center
                 }) { mut v =>
-                    v.text("empty_txt", "No matching applications", empty_style)
+                    v.text("empty_txt", "No results", empty_style)
                 }
             } else {
                 let icon_spec = ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } }
@@ -202,7 +202,11 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
                     let res = app.state.results[i]
                     let entry = app.index.apps[res.app_idx]
                     let is_sel = i == app.state.selected
-                    let is_run = !entry.bundle_id.is_empty() && app.state.running_bundle_ids.contains(entry.bundle_id)
+                    let is_run = if entry.kind is .App { bundle_id, .. } {
+                        !bundle_id.is_empty() && app.state.running_bundle_ids.contains(bundle_id)
+                    } else {
+                        false
+                    }
                     v.row_ix(i, ui.Box {
                         w: .Fill
                         h: .Fixed { pt: ROW_H_PT }
@@ -211,7 +215,10 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
                         pad: ui.Insets.xy(10.0, 0.0)
                         style: if is_sel { row_selected } else { row_normal }
                     }) { mut v =>
-                        v.icon("ic", entry.path, icon_size, icon_spec)
+                        match entry.kind {
+                            .App { path, .. } => v.icon("ic", path, icon_size, icon_spec)
+                            .Command { icon, .. } => draw_ext_icon(mut v, "ic", icon, icon_size, pal.text_primary)
+                        }
                         v.text_box(
                             "nm",
                             entry.name,
@@ -226,7 +233,7 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
                                 style: dot_style
                             })
                         }
-                        v.text("dir", entry.dir_label, dir_style)
+                        v.text("dir", entry.label, dir_style)
                         if i < 9u64 {
                             ui.kit.kbd(mut v, "k", shortcut_label_for(i), theme)
                         }
@@ -245,7 +252,13 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
             justify: .SpaceBetween
             pad: ui.Insets.xy(16.0, 0.0)
         }) { mut v =>
-            v.text("hints", "↵ Open   ⌘↵ Reveal", footer_hint_style)
+            let is_command = false
+            if app.state.selected < app.state.results.len() {
+                let selected_entry = app.index.apps[app.state.results[app.state.selected].app_idx]
+                is_command = selected_entry.kind is .Command { .. }
+            }
+            let hint = if is_command { "↵ Open" } else { "↵ Open   ⌘↵ Reveal" }
+            v.text("hints", hint, footer_hint_style)
             v.text("settings_btn", "⌘, Settings", footer_btn_style)
             v.on_click(.ToggleSettings)
         }
