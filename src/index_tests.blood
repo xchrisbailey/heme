@@ -18,7 +18,7 @@ priv fn fake_meta(
     }
 }
 
-test "indexer scans depth 2, skips app internals, deduplicates Safari, and filters helpers" {
+test "indexer scans depth 2, includes LSUIElement apps, skips app internals, deduplicates Safari, and filters background helpers and self" {
     let entries: Vec<FakeBundleEntry> = [
         FakeBundleEntry {
             path: "/Applications/Safari.app"
@@ -49,6 +49,10 @@ test "indexer scans depth 2, skips app internals, deduplicates Safari, and filte
             meta: fake_meta("MenuAgent", "com.example.agent", "/Applications/MenuAgent.app", true, false, 600i64)
         }
         FakeBundleEntry {
+            path: "/Applications/Heme.app"
+            meta: fake_meta("Heme", "com.xchrisbailey.heme", "/Applications/Heme.app", true, false, 650i64)
+        }
+        FakeBundleEntry {
             path: "/Applications/Excluded.app"
             meta: fake_meta("Excluded App", "com.example.excluded", "/Applications/Excluded.app", false, false, 700i64)
         }
@@ -72,22 +76,24 @@ test "indexer scans depth 2, skips app internals, deduplicates Safari, and filte
         std.sys.Fs.make_dir_all("/Applications/Utilities/TerminalTool.app")?
         std.sys.Fs.make_dir_all("/Applications/BgDaemon.app")?
         std.sys.Fs.make_dir_all("/Applications/MenuAgent.app")?
+        std.sys.Fs.make_dir_all("/Applications/Heme.app")?
         std.sys.Fs.make_dir_all("/Applications/Excluded.app")?
         std.sys.Fs.make_dir_all("/System/Cryptexes/App/System/Applications/Safari.app")?
         std.sys.Fs.make_dir_all("/System/Library/CoreServices/Finder.app")?
         std.sys.Fs.make_dir_all("/opt/custom/Extra.app")?
 
         let idx = AppIndex.scan_roots(roots.view_of(), .Some(FINDER_APP_PATH), excluded.view_of())
-        assert idx.apps.len() == 5u64
-        // Sorted alphabetically by name_lower: Extra, Finder, Safari, Terminal Tool, Visual Studio Code
+        assert idx.apps.len() == 6u64
+        // Sorted alphabetically by name_lower: Extra, Finder, MenuAgent, Safari, Terminal Tool, Visual Studio Code
         assert idx.apps[0].name == "Extra"
         assert idx.apps[1].name == "Finder"
-        assert idx.apps[2].name == "Safari"
-        assert idx.apps[2].path == "/Applications/Safari.app"
-        assert idx.apps[3].name == "Terminal Tool"
-        assert idx.apps[3].dir_label == "Utilities"
-        assert idx.apps[4].name == "Visual Studio Code"
-        assert idx.apps[4].alt_name == "Code"
+        assert idx.apps[2].name == "MenuAgent"
+        assert idx.apps[3].name == "Safari"
+        assert idx.apps[3].path == "/Applications/Safari.app"
+        assert idx.apps[4].name == "Terminal Tool"
+        assert idx.apps[4].dir_label == "Utilities"
+        assert idx.apps[5].name == "Visual Studio Code"
+        assert idx.apps[5].alt_name == "Code"
     }
 }
 
