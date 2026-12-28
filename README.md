@@ -127,8 +127,6 @@ extra_dirs = []
 excluded_apps = []
 ```
 
-`theme` selects the glass appearance with `"system"`, `"dark"`, or `"light"`, or a custom theme with `"blood-rush"`, `"neon-ronin"`, `"spirit-grove"`, or `"pixel-dungeon"`.
-
 Frecency data is persisted at `~/Library/Application Support/heme/frecency.json`.
 
 ## Manual macOS Desktop Checklist

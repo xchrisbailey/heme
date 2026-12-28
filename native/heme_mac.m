@@ -1,8 +1,10 @@
 #include "heme_mac.h"
 
 #import <AppKit/AppKit.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <CoreServices/CoreServices.h>
 #import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
 #import <ServiceManagement/ServiceManagement.h>
 
 #include <errno.h>
@@ -754,4 +756,113 @@ size_t heme_mac_info_string(const uint8_t *key, size_t key_len,
 size_t heme_mac_app_version(uint8_t *out_buf, size_t out_cap) {
     static const uint8_t key[] = "CFBundleShortVersionString";
     return heme_mac_info_string(key, sizeof(key) - 1u, out_buf, out_cap);
+}
+
+size_t heme_mac_decode_image(const uint8_t *path, size_t path_len,
+                             uint8_t *out_buf, size_t out_cap,
+                             int32_t *out_dims) {
+    if (!path || path_len == 0 || !out_dims) {
+        return 0;
+    }
+    @autoreleasepool {
+        NSString *nsPath = ns_string_from_bytes(path, path_len);
+        if (!nsPath) {
+            return 0;
+        }
+        NSURL *url = [NSURL fileURLWithPath:nsPath];
+        if (!url) {
+            return 0;
+        }
+        CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL);
+        if (!src) {
+            return 0;
+        }
+        CGImageRef image = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+        CFRelease(src);
+        if (!image) {
+            return 0;
+        }
+        size_t w = CGImageGetWidth(image);
+        size_t h = CGImageGetHeight(image);
+        if (w == 0 || h == 0 || w > 4096u || h > 4096u) {
+            CGImageRelease(image);
+            return 0;
+        }
+        out_dims[0] = (int32_t)w;
+        out_dims[1] = (int32_t)h;
+        size_t needed = w * h * 4u;
+        if (!out_buf || out_cap < needed) {
+            CGImageRelease(image);
+            return needed;
+        }
+
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) {
+            CGImageRelease(image);
+            return 0;
+        }
+        uint8_t *px = (uint8_t *)calloc(1u, needed);
+        if (!px) {
+            CGColorSpaceRelease(cs);
+            CGImageRelease(image);
+            return 0;
+        }
+        CGContextRef ctx = CGBitmapContextCreate(
+            px, w, h, 8u, w * 4u, cs,
+            (uint32_t)kCGImageAlphaPremultipliedLast | (uint32_t)kCGBitmapByteOrder32Big
+        );
+        CGColorSpaceRelease(cs);
+        if (!ctx) {
+            free(px);
+            CGImageRelease(image);
+            return 0;
+        }
+        CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)w, (CGFloat)h), image);
+        CGContextRelease(ctx);
+        CGImageRelease(image);
+
+        // CoreGraphics only renders premultiplied alpha; callers expect straight RGBA.
+        for (size_t i = 0; i < w * h; i++) {
+            uint8_t *p = px + i * 4u;
+            uint32_t a = p[3];
+            if (a == 0u) {
+                p[0] = 0u;
+                p[1] = 0u;
+                p[2] = 0u;
+            } else if (a < 255u) {
+                for (size_t c = 0; c < 3u; c++) {
+                    uint32_t v = ((uint32_t)p[c] * 255u + a / 2u) / a;
+                    p[c] = (uint8_t)(v > 255u ? 255u : v);
+                }
+            }
+        }
+        memcpy(out_buf, px, needed);
+        free(px);
+        return needed;
+    }
+}
+
+size_t heme_mac_resource_dir(uint8_t *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap == 0) {
+        return 0;
+    }
+    @autoreleasepool {
+        if (!running_in_app_bundle()) {
+            return 0;
+        }
+        NSString *res = [[NSBundle mainBundle] resourcePath];
+        if (!res || res.length == 0) {
+            return 0;
+        }
+        const char *utf8 = [res UTF8String];
+        if (!utf8) {
+            return 0;
+        }
+        size_t len = strlen(utf8);
+        if (len == 0 || len > out_cap) {
+            return 0;
+        }
+        memcpy(out_buf, utf8, len);
+        return len;
+    }
 }

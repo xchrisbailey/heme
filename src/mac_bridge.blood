@@ -36,6 +36,8 @@ pub extern service HemeMacSys {
     fn menubar_destroy(handle: u64) = "heme_mac_menubar_destroy"
     fn app_version(mut out_buf: [u8]) -> u64 = "heme_mac_app_version"
     fn info_string(key: [u8], mut out_buf: [u8]) -> u64 = "heme_mac_info_string"
+    fn decode_image(path: [u8], mut out_buf: [u8], @ptr mut out_dims: [i32]) -> u64 = "heme_mac_decode_image"
+    fn resource_dir(mut out_buf: [u8]) -> u64 = "heme_mac_resource_dir"
 }
 
 @derive(Copy, Eq)
@@ -91,6 +93,12 @@ pub struct BundleMeta {
     pub mtime_ns: i64
 }
 
+pub struct DecodedImage {
+    pub rgba: Vec<u8>
+    pub w: u64
+    pub h: u64
+}
+
 priv fn BundleMeta.duplicate(m: BundleMeta) -> BundleMeta {
     BundleMeta {
         display_name: m.display_name.clone()
@@ -126,6 +134,8 @@ pub service MacPlatform {
     fn menubar_destroy(handle: MenuBarHandle)
     fn app_version() -> str
     fn info_string(key: str) -> str
+    fn decode_image(path: str) -> Option<DecodedImage>
+    fn resource_dir() -> str
 }
 
 priv fn decode_slice_opt(buf: [u8], off: u32, len: u32) -> Option<str> {
@@ -261,6 +271,34 @@ pub layer MacPlatformLive: MacPlatform needs { HemeMacSys } {
         }
         decode_slice_opt(buf.view_of(), 0u32, n.to_u32()) ?? ""
     }
+    fn decode_image(path: str) -> Option<DecodedImage> {
+        let pb = std.bytes.of_str(path)
+        let dims: Vec<i32> = [0, 0]
+        let empty: Vec<u8> = []
+        let needed = HemeMacSys.decode_image(pb.view_of(), mut empty.items.slice_mut(0u64, 0u64), mut dims.items.slice_mut(0u64, 2u64))
+        if needed == 0u64 || dims[0] <= 0i32 || dims[1] <= 0i32 {
+            return .None
+        }
+        let w = dims[0].to_u64()
+        let h = dims[1].to_u64()
+        if needed != w * h * 4u64 {
+            return .None
+        }
+        let buf: Vec<u8> = Vec.filled(needed, 0u8)
+        let got = HemeMacSys.decode_image(pb.view_of(), mut buf.items.slice_mut(0u64, needed), mut dims.items.slice_mut(0u64, 2u64))
+        if got != needed {
+            return .None
+        }
+        .Some(DecodedImage { rgba: move buf, w, h })
+    }
+    fn resource_dir() -> str {
+        let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+        let n = HemeMacSys.resource_dir(mut buf.items.slice_mut(0u64, 4096u64))
+        if n == 0u64 || n > buf.len() {
+            return ""
+        }
+        decode_slice_opt(buf.view_of(), 0u32, n.to_u32()) ?? ""
+    }
 }
 
 pub struct FakeBundleEntry {
@@ -275,6 +313,7 @@ pub struct FakePlatformConfig {
     pub running: Vec<str> = []
     pub login_status: LoginItemStatus = .Disabled
     pub app_version: str = ""
+    pub resource_dir: str = ""
 }
 
 pub layer MacPlatformFake(cfg: FakePlatformConfig): MacPlatform {
@@ -310,4 +349,6 @@ pub layer MacPlatformFake(cfg: FakePlatformConfig): MacPlatform {
     fn menubar_destroy(_handle: MenuBarHandle) {}
     fn app_version() -> str { cfg.app_version.clone() }
     fn info_string(_key: str) -> str { "" }
+    fn decode_image(_path: str) -> Option<DecodedImage> { .None }
+    fn resource_dir() -> str { cfg.resource_dir.clone() }
 }

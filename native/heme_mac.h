@@ -52,5 +52,9 @@ void     heme_mac_menubar_destroy(uint64_t handle);
 size_t   heme_mac_app_version(uint8_t *out_buf, size_t out_cap);
 size_t   heme_mac_info_string(const uint8_t *key, size_t key_len,
                               uint8_t *out_buf, size_t out_cap);
+size_t   heme_mac_decode_image(const uint8_t *path, size_t path_len,
+                               uint8_t *out_buf, size_t out_cap,
+                               int32_t *out_dims);
+size_t   heme_mac_resource_dir(uint8_t *out_buf, size_t out_cap);
 
 #endif

@@ -156,6 +156,11 @@ priv fn execute_actions(
             .UpdateTheme { theme, id } => {
                 let _ = sh.set_theme(theme)
                 let _ = sh.set_glass(glass_knobs_for(id, theme))
+                if id != app.art.id {
+                    let prev_art = app.art
+                    app.art = load_theme_art(mut sh, id)
+                    prev_art.release(mut sh)
+                }
                 w.invalidate()
             }
             .FocusSearch => {
@@ -300,6 +305,7 @@ priv fn run_launcher() -> u8 needs {
             }
         }
 
+        let initial_art = load_theme_art(mut sh, ThemeId.of(state.config.theme))
         let app = LauncherApp {
             state: move state
             index: move index
@@ -307,6 +313,7 @@ priv fn run_launcher() -> u8 needs {
             frecency: move frec
             now_s
             pending_actions: []
+            art: initial_art
         }
 
         let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, init_h)

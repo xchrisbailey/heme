@@ -1,0 +1,140 @@
+namespace heme.theme_shots
+
+priv fn shots_app(mode: heme.ThemeMode) -> heme.LauncherApp {
+    let idx = heme.AppIndex {
+        apps: [
+            heme.AppEntry.make("Shortcuts", "", "/System/Applications/Shortcuts.app", "/System/Applications/Shortcuts.app", "com.apple.shortcuts", "System", 1i64)
+            heme.AppEntry.make("Stickies", "", "/System/Applications/Stickies.app", "/System/Applications/Stickies.app", "com.apple.Stickies", "System", 2i64)
+            heme.AppEntry.make("Stocks", "", "/System/Applications/Stocks.app", "/System/Applications/Stocks.app", "com.apple.stocks", "System", 3i64)
+            heme.AppEntry.make("System Settings", "", "/System/Applications/System Settings.app", "/System/Applications/System Settings.app", "com.apple.systempreferences", "System", 4i64)
+            heme.AppEntry.make("Safari", "", "/System/Cryptexes/App/System/Applications/Safari.app", "/System/Cryptexes/App/System/Applications/Safari.app", "com.apple.Safari", "System", 5i64)
+        ]
+    }
+    let frec = heme.FrecencyStore.new()
+    let cfg = heme.Config.default()
+    cfg.theme = mode
+    let state = heme.LauncherState.new(move cfg, true, .RequiresAppBundle)
+    let ranker = heme.Ranker.new()
+    let running: Set<str> = Set.new()
+    running.insert("com.apple.Safari")
+    let _ = state.on_summon(0, true, move running, idx, mut ranker, frec, 10_000u64)
+    heme.LauncherApp {
+        state: move state
+        index: move idx
+        ranker: move ranker
+        frecency: move frec
+        now_s: 10_000u64
+        pending_actions: []
+        art: heme.ThemeArt.none(heme.ThemeId.of(mode))
+    }
+}
+
+priv fn resize_view(
+    mut app: heme.LauncherApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<heme.LauncherMsg>,
+    height_pt: f32,
+) needs { ui.WindowHost } {
+    let h = std.num.max(height_pt, heme.SEARCH_BAR_H_PT)
+    sh.set_logical_size(heme.PANEL_WIDTH_PT.to_u32(), h.to_u32())
+    w.input_with(
+        mut app,
+        ui.Input.Resize { width: heme.PANEL_WIDTH_PT, height: h },
+        heme.draw_launcher,
+        heme.on_launcher_msg,
+    )
+    w.invalidate()
+}
+
+priv fn settle_frames(
+    app: heme.LauncherApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<heme.LauncherMsg>,
+    frames: u64,
+) needs { ui.WindowHost } {
+    for _ in 0..frames {
+        let kind = w.step_host_with(app, mut sh, heme.draw_launcher)
+        let _ = sh.present_offscreen(mut w, kind, false)
+    }
+}
+
+priv fn capture(
+    app: heme.LauncherApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<heme.LauncherMsg>,
+    path: str,
+) -> bool needs { ui.WindowHost, std.sys.Stdio } {
+    settle_frames(app, mut sh, mut w, 12u64)
+    if !sh.screenshot(path) {
+        std.sys.Stdio.eprintln("heme.theme_shots: screenshot failed: ${path}")
+        return false
+    }
+    true
+}
+
+pub fn shoot_theme(mode: heme.ThemeMode, out_dir: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.WindowHost, heme.MacPlatform } {
+    std.sys.Fs.make_dir_all(out_dir) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("heme.theme_shots: cannot create output directory: ${out_dir}")
+            return false
+        }
+    }
+    let app = shots_app(mode)
+    let slug = heme.ThemeId.slug(heme.ThemeId.of(mode))
+    let w = ui.Scene.open<heme.LauncherMsg>(2048u64, heme.PANEL_WIDTH_PT, heme.SEARCH_BAR_H_PT)
+    let sh = ui.Window.open(
+        heme.PANEL_WIDTH_PT,
+        heme.SEARCH_BAR_H_PT,
+        "Heme",
+        app.state.effective_theme,
+        ui.SurfaceMode.Headless {},
+    )
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("heme.theme_shots: failed to open headless window")
+        return false
+    }
+    defer sh.close()
+    app.art = heme.load_theme_art(mut sh, heme.ThemeId.of(mode))
+    defer { heme.ThemeArt.release(app.art, mut sh) }
+
+    resize_view(mut app, mut sh, mut w, heme.compute_panel_height(app.state))
+    if !capture(app, mut sh, mut w, "${out_dir}/${slug}-collapsed.png") {
+        return false
+    }
+
+    let _ = app.state.reduce(.QueryChanged("s"), app.index, mut app.ranker, mut app.frecency, app.now_s)
+    resize_view(mut app, mut sh, mut w, heme.compute_panel_height(app.state))
+    if !capture(app, mut sh, mut w, "${out_dir}/${slug}-results.png") {
+        return false
+    }
+
+    let _ = app.state.reduce(.QueryChanged("zzzznotfound"), app.index, mut app.ranker, mut app.frecency, app.now_s)
+    resize_view(mut app, mut sh, mut w, heme.compute_panel_height(app.state))
+    if !capture(app, mut sh, mut w, "${out_dir}/${slug}-no-match.png") {
+        return false
+    }
+
+    let _ = app.state.reduce(.EscapePressed, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    let _ = app.state.reduce(.ToggleSettings, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    resize_view(mut app, mut sh, mut w, heme.compute_panel_height(app.state))
+    if !capture(app, mut sh, mut w, "${out_dir}/${slug}-settings.png") {
+        return false
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, heme.HemeMacSys, heme.MacPlatformLive } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("usage: heme.theme_shots.main -- OUTDIR")
+            return 2u8
+        }
+        let modes: Vec<heme.ThemeMode> = [.Dark, .BloodRush, .NeonRonin, .SpiritGrove, .PixelDungeon]
+        let out_dir = args[0].clone()
+        for mode in modes {
+            if !shoot_theme(mode, out_dir) { return 1u8 }
+        }
+        0u8
+    }
+}

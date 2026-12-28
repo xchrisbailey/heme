@@ -7,6 +7,7 @@ pub struct LauncherApp {
     pub frecency: FrecencyStore
     pub now_s: u64
     pub pending_actions: Vec<LauncherAction>
+    pub art: ThemeArt
 }
 
 pub fn search_field_id() -> ui.Id {
@@ -314,17 +315,9 @@ priv fn theme_tile_name(id: ThemeId) -> str {
     }
 }
 
-priv fn theme_tile_msg_index(id: ThemeId) -> u64 {
-    match id {
-        .BloodRush => 3u64
-        .NeonRonin => 4u64
-        .SpiritGrove => 5u64
-        .PixelDungeon => 6u64
-        .Glass => 0u64
-    }
-}
-
-priv fn draw_theme_tile(mut v: ui.View<LauncherMsg>, id: ThemeId, active: bool) {
+priv fn draw_theme_tile(mut v: ui.View<LauncherMsg>, mode: ThemeMode, active_id: ThemeId) {
+    let id = ThemeId.of(mode)
+    let active = id == active_id
     let tile = palette_for(id, .Dark)
     let key = theme_tile_key(id)
     let name = theme_tile_name(id)
@@ -353,7 +346,7 @@ priv fn draw_theme_tile(mut v: ui.View<LauncherMsg>, id: ThemeId, active: bool) 
             ui.Sizing.Fill,
             ui.Sizing.Fill,
             st,
-            LauncherMsg.SelectTheme(theme_tile_msg_index(id)),
+            LauncherMsg.SelectTheme(theme_to_segment_index(mode)),
         )
         v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
         let content_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0) })
@@ -638,10 +631,10 @@ priv fn draw_settings_mode(
                 )
             }
             v.row("themes_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
-                draw_theme_tile(mut v, .BloodRush, theme_id == .BloodRush)
-                draw_theme_tile(mut v, .NeonRonin, theme_id == .NeonRonin)
-                draw_theme_tile(mut v, .SpiritGrove, theme_id == .SpiritGrove)
-                draw_theme_tile(mut v, .PixelDungeon, theme_id == .PixelDungeon)
+                draw_theme_tile(mut v, .BloodRush, theme_id)
+                draw_theme_tile(mut v, .NeonRonin, theme_id)
+                draw_theme_tile(mut v, .SpiritGrove, theme_id)
+                draw_theme_tile(mut v, .PixelDungeon, theme_id)
             }
         }
 

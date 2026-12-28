@@ -24,6 +24,7 @@ priv fn build_ui_test_app() -> LauncherApp {
         frecency: move frec
         now_s: 10_000u64
         pending_actions: []
+        art: ThemeArt.none(.Glass)
     }
 }
 
