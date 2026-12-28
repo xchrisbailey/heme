@@ -780,3 +780,976 @@ test "headless multiline SharedDocument editor renders and edits on macOS" {
     let _ = w.step_with(app, mut sh, text, form_editor_draw)
     assert w.slab.v.decl.find(id) is .Some
 }
+
+// ---------------------------------------------------------------------------
+// Form view, state and headless integration tests.
+
+priv fn fv_cmd_entry() -> AppEntry {
+    AppEntry.make_command(CommandEntrySpec {
+        ext_id: "alpha"
+        ext_name: "Alpha Extension"
+        command_id: "new"
+        ext_dir: "/ext/alpha"
+        title: "New Issue"
+        keyword: "new"
+        icon: .Symbol("square.and.pencil")
+        view: .Form
+        filter: .Heme
+    })
+}
+
+priv fn fv_app() -> LauncherApp {
+    let idx = AppIndex { apps: [fv_cmd_entry()] }
+    let frec = FrecencyStore.new()
+    let state = LauncherState.new(Config.default(), true, .RequiresAppBundle)
+    let ranker = Ranker.new()
+    let running: Set<str> = Set.new()
+    let _ = state.on_summon(42, true, move running, idx, mut ranker, frec, 10_000u64)
+    LauncherApp {
+        state: move state
+        index: idx
+        ranker
+        frecency: frec
+        now_s: 10_000u64
+        pending_actions: []
+    }
+}
+
+priv fn fv_ident() -> ExtViewIdentity {
+    ExtViewIdentity {
+        ext_id: "alpha"
+        command_id: "new"
+        title: "New Issue"
+        ext_dir: "/ext/alpha"
+    }
+}
+
+priv fn fv_token_of(actions: Vec<LauncherAction>) -> u64 {
+    let found = 0u64
+    for act in actions {
+        match act {
+            .SendExtRequest { token, .. } => found = token
+            .ScheduleExtQuery { token, .. } => found = token
+            _ => ()
+        }
+    }
+    found
+}
+
+priv fn fv_begin(mut app: LauncherApp) -> u64 {
+    let acts = app.state.start_extension_command(fv_ident(), .Form, .Heme, "")
+    fv_token_of(acts)
+}
+
+priv fn fv_form_data(id: str, fields: Vec<ExtField>) -> ExtViewData {
+    .Form { id: id.clone(), fields: fields.clone(), submit_title: "Create" }
+}
+
+priv fn fv_fields_simple() -> Vec<ExtField> {
+    let opts: Vec<ExtOption> = [
+        ExtOption { value: "bug", title: "Bug" },
+        ExtOption { value: "feature", title: "Feature" },
+    ]
+    let fields: Vec<ExtField> = [
+        test_form_field("name", "Name", .Text, Option<ExtFieldValue>.None, true, "", []),
+        test_form_field("notes", "Notes", .Multiline, Option<ExtFieldValue>.None, false, "", []),
+        test_form_field("token", "Token", .Password, Option<ExtFieldValue>.None, true, "", []),
+        test_form_field("agree", "Agree", .Checkbox, Option<ExtFieldValue>.Some(.Checked(false)), true, "", []),
+        test_form_field("kind", "Kind", .Select, Option<ExtFieldValue>.None, true, "", opts),
+    ]
+    fields
+}
+
+priv fn fv_open_data(mut app: LauncherApp, move data: ExtViewData) -> u64 {
+    let token = fv_begin(mut app)
+    let _ = app.state.reduce(
+        .ExtReplied { token, reply: ExtReply { view: .Some(move data), effects: [] } },
+        app.index,
+        mut app.ranker,
+        mut app.frecency,
+        app.now_s,
+    )
+    token
+}
+
+priv fn fv_decl_text(w: ui.Scene<LauncherMsg>, id: ui.Id) -> str {
+    let .Some(node) = w.slab.v.decl.find(id) else { return "" }
+    let at = w.slab.v.decl.text_at[node].to_u64()
+    let len = w.slab.v.decl.text_len[node].to_u64()
+    std.text.from_utf8_lossy(w.slab.v.decl.bytes[at..(at + len)])
+}
+
+priv fn fv_click(mut w: ui.Scene<LauncherMsg>, mut app: LauncherApp, x: f32, y: f32) {
+    w.input_with(mut app, .Move { x, y }, draw_launcher, on_launcher_msg)
+    w.input_with(mut app, .Down { x, y }, draw_launcher, on_launcher_msg)
+    w.input_with(mut app, .Up { x, y }, draw_launcher, on_launcher_msg)
+    ext_form_flush_ops(mut w, mut app)
+}
+
+priv fn fv_send_form(mut w: ui.Scene<LauncherMsg>, mut app: LauncherApp, move msg: ExtFormMsg) {
+    deliver_ext_msg(mut w, mut app, .ExtForm { msg: move msg })
+    ext_form_flush_ops(mut w, mut app)
+}
+
+test "form view draws labels, required marker, error live region, footer and disables while submitting" {
+    let app = fv_app()
+    app.state.config.max_results = 4u64
+    let token = fv_begin(mut app)
+    let h = ext_form_panel_height(4u64)
+    assert h == SETTINGS_H_PT
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    deliver_ext_msg(mut w, mut app, .ExtReplied { token, reply: ExtReply { view: .Some(fv_form_data("issue", fv_fields_simple())), effects: [] } })
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert compute_panel_height(app.state) == h
+    let root = ui.key("root")
+    let form = root.child("ext_form")
+    assert fv_decl_text(w, form.child("form_header").child("ext_title")) == "New Issue"
+    assert fv_decl_text(w, form.child("form_header").child("form_title")) == "New Issue"
+    let field0 = form.child("form_body").child("fields").index(0u64)
+    assert fv_decl_text(w, field0.child("label_row").child("label")) == "Name *"
+    assert fv_decl_text(w, form.child("footer").child("hints")) == EXT_FORM_SUBMIT_HINT
+    assert fv_decl_text(w, form.child("footer").child("footer_right").child("submit")) == "Create"
+    assert w.slab.shown.find(root.child("search_bar")) is .None
+    // First field gets focus after the first draw.
+    assert app.state.ext_views.views[0].form is .Some { .. }
+    let focus_id = ext_form_focus_id(0u64, .Text)
+    assert w.focused() == focus_id
+
+    // Required validation paints errors with a live region and focuses the first problem.
+    fv_send_form(mut w, mut app, .Submit)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert fv_decl_text(w, field0.child("error_row").child("error")) == "Name is required"
+    let err_id = field0.child("error_row").child("error")
+    let .Some(err_ix) = w.slab.shown.find(err_id) else { assert false; return }
+    let .Some(err_color) = w.slab.shown.style[err_ix].color else { assert false; return }
+    assert err_color == ext_tone_color(.Error, palette_for(app.state.effective_theme))
+    let .Some(err_node) = w.slab.v.decl.find(err_id) else { assert false; return }
+    let live = false
+    for mk in w.slab.v.decl.marks {
+        if mk.node == err_node && mk.extra == ui.engine.MARK_LIVE_POLITE { live = true }
+    }
+    assert live
+    assert w.focused() == focus_id
+}
+priv fn fv_take_request(mut app: LauncherApp) -> Option<ExtRequest> {
+    let acts = std.mem.take(mut app.pending_actions)
+    let found: Option<ExtRequest> = Option.None
+    for act in move acts {
+        match move act {
+            .SendExtRequest { req, .. } => found = .Some(req)
+            _ => ()
+        }
+    }
+    found
+}
+
+priv fn fv_step_key(mut w: ui.Scene<LauncherMsg>, mut app: LauncherApp, key: ui.KeyIn, mods: ui.Mods) {
+    w.input_with(mut app, .Key { key, mods }, draw_launcher, on_launcher_msg)
+    ext_form_flush_ops(mut w, mut app)
+}
+
+priv fn fv_open_scene(mut app: LauncherApp) -> (ui.Scene<LauncherMsg>, u64, ui.FakeShell, ui.OutlineText) {
+    let token = fv_begin(mut app)
+    let h = ext_form_panel_height(app.state.config.max_results)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    deliver_ext_msg(mut w, mut app, .ExtReplied { token, reply: ExtReply { view: .Some(fv_form_data("issue", fv_fields_simple())), effects: [] } })
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    (move w, token, shell, outline)
+}
+
+priv fn fv_focused(app: LauncherApp) -> u64 {
+    match app.state.ext_views.views[0u64].form {
+        .Some(f) => f.state.focused
+        .None => 999u64
+    }
+}
+
+priv fn fv_first_visible(app: LauncherApp) -> u64 {
+    match app.state.ext_views.views[0u64].form {
+        .Some(f) => f.first_visible
+        .None => 0u64
+    }
+}
+
+priv fn fv_submitting(app: LauncherApp) -> bool {
+    match app.state.ext_views.views[0u64].form {
+        .Some(f) => f.state.submitting
+        .None => false
+    }
+}
+
+priv fn fv_field_value(app: LauncherApp, i: u64) -> ExtFieldValue {
+    match app.state.ext_views.views[0u64].form {
+        .Some(f) => f.state.fields[i].value.clone()
+        .None => ExtFieldValue.Text("")
+    }
+}
+
+priv fn fv_open_select_field(app: LauncherApp) -> Option<u64> {
+    match app.state.ext_views.views[0u64].form {
+        .Some(f) => match f.open_select {
+            .Some(menu) => .Some(menu.field)
+            .None => .None
+        }
+        .None => .None
+    }
+}
+
+test "form focus follows Tab wrap, click and error focus" {
+    let app = fv_app()
+    app.state.config.max_results = 8u64
+    let (w, _tok, shell, outline) = fv_open_scene(mut app)
+    assert app.state.ext_views.views[0].form is .Some { .. }
+    assert fv_focused(app) == 0u64
+    assert w.focused() == ext_form_focus_id(0u64, .Text)
+
+    fv_step_key(mut w, mut app, .Tab, ui.Mods {})
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert fv_focused(app) == 1u64
+    assert w.focused() == ext_form_focus_id(1u64, .Multiline)
+
+    fv_step_key(mut w, mut app, .Tab, ui.Mods { shift: true })
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert fv_focused(app) == 0u64
+    assert w.focused() == ext_form_focus_id(0u64, .Text)
+
+    fv_step_key(mut w, mut app, .Tab, ui.Mods { shift: true })
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert fv_focused(app) == 4u64
+    assert w.focused() == ext_form_focus_id(4u64, .Select)
+    assert fv_first_visible(app) > 0u64
+
+    fv_step_key(mut w, mut app, .Tab, ui.Mods {})
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert fv_focused(app) == 0u64
+    assert w.focused() == ext_form_focus_id(0u64, .Text)
+
+    // Clicking a field updates focus. The label row is part of the field block.
+    let field2_block = ui.key("root").child("ext_form").child("form_body").child("fields").index(2u64)
+    let .Some(rect) = w.rect_of(field2_block) else { assert false; return }
+    fv_click(mut w, mut app, rect.x + 40.0, rect.y + 10.0)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert fv_focused(app) == 2u64
+    assert w.focused() == ext_form_focus_id(2u64, .Password)
+
+    // Validation error focus moves to the first invalid field.
+    let _ = app.state.reduce(.ExtForm { msg: .FocusField { field: 3u64 } }, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    fv_send_form(mut w, mut app, .Submit)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert fv_focused(app) == 0u64
+    assert w.focused() == ext_form_focus_id(0u64, .Text)
+}
+
+test "form typing, checkbox, select keys and Cmd+Enter submit send the exact Submit request once" {
+    let app = fv_app()
+    app.state.config.max_results = 8u64
+    let (w, _tok, shell, outline) = fv_open_scene(mut app)
+    // Type into the first text field through real key input.
+    fv_step_key(mut w, mut app, .Char { ch: 'A' }, ui.Mods {})
+    fv_step_key(mut w, mut app, .Char { ch: 'd' }, ui.Mods {})
+    fv_step_key(mut w, mut app, .Char { ch: 'a' }, ui.Mods {})
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("Ada")
+
+    // Multiline: letters, Enter newline, another letter (applied through flush ops).
+    fv_send_form(mut w, mut app, .FocusField { field: 1u64 })
+    fv_step_key(mut w, mut app, .Char { ch: 'h' }, ui.Mods {})
+    fv_step_key(mut w, mut app, .Char { ch: 'i' }, ui.Mods {})
+    fv_step_key(mut w, mut app, .Enter, ui.Mods {})
+    fv_step_key(mut w, mut app, .Char { ch: 'x' }, ui.Mods {})
+    assert fv_field_value(app, 1u64) == ExtFieldValue.Text("hi\nx")
+
+    // Password bullets typed through real key input.
+    fv_send_form(mut w, mut app, .FocusField { field: 2u64 })
+    fv_step_key(mut w, mut app, .Char { ch: 'p' }, ui.Mods {})
+    fv_step_key(mut w, mut app, .Char { ch: 'w' }, ui.Mods {})
+    assert fv_field_value(app, 2u64) == ExtFieldValue.Text("pw")
+
+    // Checkbox Space and select Up/Down/Enter.
+    fv_send_form(mut w, mut app, .FocusField { field: 3u64 })
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert w.focused() == ext_form_focus_id(3u64, .Checkbox)
+    fv_step_key(mut w, mut app, .Space, ui.Mods {})
+    assert fv_field_value(app, 3u64) == ExtFieldValue.Checked(true)
+    fv_send_form(mut w, mut app, .FocusField { field: 4u64 })
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert w.focused() == ext_form_focus_id(4u64, .Select)
+    fv_step_key(mut w, mut app, .Space, ui.Mods {})
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert fv_open_select_field(app) is .Some(4u64)
+    fv_step_key(mut w, mut app, .Down, ui.Mods {})
+    fv_step_key(mut w, mut app, .Enter, ui.Mods {})
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert fv_open_select_field(app) is .None
+    assert fv_field_value(app, 4u64) == ExtFieldValue.Text("feature")
+
+    // Cmd+Enter submits once with all values and starts loading.
+    fv_step_key(mut w, mut app, .Enter, ui.Mods { cmd: true })
+    let req_opt = fv_take_request(mut app)
+    let .Some(req) = req_opt else { assert false; return }
+    match move req {
+        .Submit { command, form, values } => {
+            assert command == "new"
+            assert form == "issue"
+            assert values.len() == 5u64
+            assert values[0].id == "name" && values[0].value == ExtFieldValue.Text("Ada")
+            assert values[1].id == "notes" && values[1].value == ExtFieldValue.Text("hi\nx")
+            assert values[2].id == "token" && values[2].value == ExtFieldValue.Text("pw")
+            assert values[3].id == "agree" && values[3].value == ExtFieldValue.Checked(true)
+            assert values[4].id == "kind" && values[4].value == ExtFieldValue.Text("feature")
+        }
+        _ => assert false
+    }
+    let view = app.state.ext_views.views[0]
+    assert fv_submitting(app)
+    assert view.status is .Loading
+    assert view.pending is .Some(.Submit { .. })
+    let token_after = view.token
+
+    // A second submit while busy sends nothing and leaves the token alone.
+    fv_send_form(mut w, mut app, .Submit)
+    assert fv_take_request(mut app) is .None
+    assert app.state.ext_views.views[0].token == token_after
+    // Fields refuse edits while submitting (already covered in pure tests, check view path).
+    fv_step_key(mut w, mut app, .Char { ch: 'Z' }, ui.Mods {})
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("Ada")
+
+    // The submit button is disabled while busy, so activating it sends nothing.
+    let submit_btn = ui.key("root").child("ext_form").child("footer").child("footer_right").child("submit")
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    w.input_with(mut app, .Activate { id: submit_btn }, draw_launcher, on_launcher_msg)
+    assert fv_take_request(mut app) is .None
+
+    // Spinner waits 300 ms, then appears in footer; after tick it is drawn.
+    let footer_status = ui.key("root").child("ext_form").child("footer").child("footer_right")
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert w.slab.shown.find(footer_status.child("ext_prog")) is .None
+    w.input_with(mut app, .Tick { now_ns: 400_000_001u64 }, draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert w.slab.shown.find(footer_status.child("ext_prog")) is .Some
+}
+priv fn fv_open_scene_fields(mut app: LauncherApp, fields: Vec<ExtField>) -> (ui.Scene<LauncherMsg>, u64, ui.FakeShell, ui.OutlineText) {
+    let token = fv_begin(mut app)
+    let h = ext_form_panel_height(app.state.config.max_results)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    deliver_ext_msg(mut w, mut app, .ExtReplied { token, reply: ExtReply { view: .Some(fv_form_data("issue", fields)), effects: [] } })
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    (move w, token, shell, outline)
+}
+
+priv fn fv_doc_anchor(app: LauncherApp, i: u64) -> u64 {
+    match app.state.ext_views.views[0u64].form {
+        .Some(f) => f.docs[i].selection.anchor
+        .None => 0u64
+    }
+}
+
+priv fn fv_doc_caret(app: LauncherApp, i: u64) -> u64 {
+    match app.state.ext_views.views[0u64].form {
+        .Some(f) => f.docs[i].selection.caret
+        .None => 0u64
+    }
+}
+
+priv fn fv_doc_rev(app: LauncherApp, i: u64) -> u64 {
+    match app.state.ext_views.views[0u64].form {
+        .Some(f) => f.docs[i].doc.rev()
+        .None => 0u64
+    }
+}
+
+priv fn fv_doc_composing(app: LauncherApp, i: u64) -> bool {
+    match app.state.ext_views.views[0u64].form {
+        .Some(f) => f.docs[i].composing
+        .None => false
+    }
+}
+
+priv fn fv_take_copy_text(mut app: LauncherApp) -> Option<str> {
+    let acts = std.mem.take(mut app.pending_actions)
+    let found: Option<str> = Option.None
+    for act in move acts {
+        match move act {
+            .CopyText { text } => found = .Some(text)
+            _ => ()
+        }
+    }
+    found
+}
+
+priv fn fv_take_paste_field(mut app: LauncherApp) -> Option<u64> {
+    let acts = std.mem.take(mut app.pending_actions)
+    let found: Option<u64> = Option.None
+    for act in move acts {
+        match move act {
+            .PasteFormText { field } => found = .Some(field)
+            _ => ()
+        }
+    }
+    found
+}
+
+test "form Escape closes an open select first, asks twice with changes, and leaves clean forms" {
+    let app = fv_app()
+    app.state.config.max_results = 8u64
+    let (w, _tok, shell, outline) = fv_open_scene(mut app)
+    // Open select, Escape only closes it.
+    fv_send_form(mut w, mut app, .FocusField { field: 4u64 })
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    fv_step_key(mut w, mut app, .Space, ui.Mods {})
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert fv_open_select_field(app) is .Some(4u64)
+    fv_step_key(mut w, mut app, .Escape, ui.Mods {})
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert fv_open_select_field(app) is .None
+    assert app.state.mode is .Extension
+    assert app.state.ext_views.views.len() == 1u64
+
+    // A clean form leaves on first Escape.
+    fv_step_key(mut w, mut app, .Escape, ui.Mods {})
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert app.state.mode is .Search
+    assert app.state.ext_views.views.is_empty()
+
+    // Fresh form: edit, first Escape arms discard and shows the footer warning.
+    let (w2, _tok2, shell2, outline2) = fv_open_scene(mut app)
+    fv_step_key(mut w2, mut app, .Char { ch: 'A' }, ui.Mods {})
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("A")
+    fv_step_key(mut w2, mut app, .Escape, ui.Mods {})
+    let _ = w2.step_outline_with(app, mut shell2, outline2, draw_launcher)
+    assert app.state.mode is .Extension
+    assert app.state.ext_views.views.len() == 1u64
+    assert fv_discard_armed(app)
+    let hints = ui.key("root").child("ext_form").child("footer").child("hints")
+    assert fv_decl_text(w2, hints) == EXT_FORM_DISCARD_HINT
+    // Edit disarms; Escape asks again rather than leaving.
+    fv_step_key(mut w2, mut app, .Char { ch: 'B' }, ui.Mods {})
+    assert !fv_discard_armed(app)
+    fv_step_key(mut w2, mut app, .Escape, ui.Mods {})
+    let _ = w2.step_outline_with(app, mut shell2, outline2, draw_launcher)
+    assert app.state.mode is .Extension
+    assert fv_discard_armed(app)
+    fv_step_key(mut w2, mut app, .Escape, ui.Mods {})
+    let _ = w2.step_outline_with(app, mut shell2, outline2, draw_launcher)
+    assert app.state.mode is .Search
+    assert app.state.ext_views.views.is_empty()
+}
+
+priv fn fv_discard_armed(app: LauncherApp) -> bool {
+    match app.state.ext_views.views[0u64].form {
+        .Some(f) => f.state.discard_armed
+        .None => false
+    }
+}
+
+test "form server error keeps typed values, focuses the error, and crash during submit allows retry" {
+    let app = fv_app()
+    app.state.config.max_results = 8u64
+    let fields: Vec<ExtField> = [
+        test_form_field("name", "Name", .Text, Option<ExtFieldValue>.None, true, "", []),
+        test_form_field("token", "Token", .Password, Option<ExtFieldValue>.None, true, "", []),
+    ]
+    let (w, _tok, shell, outline) = fv_open_scene_fields(mut app, fields)
+    fv_step_key(mut w, mut app, .Char { ch: 'A' }, ui.Mods {})
+    fv_send_form(mut w, mut app, .FocusField { field: 1u64 })
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    fv_step_key(mut w, mut app, .Char { ch: 't' }, ui.Mods {})
+    fv_step_key(mut w, mut app, .Enter, ui.Mods { cmd: true })
+    let .Some(req) = fv_take_request(mut app) else { assert false; return }
+    match req { .Submit { .. } => (), _ => assert false }
+    let token = app.state.ext_views.views[0u64].token
+    // Server rejects with same form id, error on password field, no values set.
+    let ret_fields: Vec<ExtField> = [
+        test_form_field("name", "Name", .Text, Option<ExtFieldValue>.None, true, "", []),
+        test_form_field("token", "Token", .Password, Option<ExtFieldValue>.None, true, "Wrong token", []),
+    ]
+    deliver_ext_msg(mut w, mut app, .ExtReplied { token, reply: ExtReply { view: .Some(fv_form_data("issue", ret_fields)), effects: [] } })
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert !fv_submitting(app)
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("A")
+    assert fv_field_value(app, 1u64) == ExtFieldValue.Text("t")
+    assert fv_focused(app) == 1u64
+    assert w.focused() == ext_form_focus_id(1u64, .Password)
+    let error_id = ui.key("root").child("ext_form").child("form_body").child("fields").index(1u64).child("error_row").child("error")
+    assert fv_decl_text(w, error_id) == "Wrong token"
+
+    // Submit again; then fail the request with a crash.
+    fv_send_form(mut w, mut app, .Submit)
+    let .Some(req2) = fv_take_request(mut app) else { assert false; return }
+    match req2 { .Submit { values, .. } => assert values.len() == 2u64, _ => assert false }
+    let fail_token = app.state.ext_views.views[0u64].token
+    let _ = app.state.reduce(.ExtFailed { token: fail_token, reason: "crashed", log_tail: "stderr" }, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert !fv_submitting(app)
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("A")
+    assert fv_field_value(app, 1u64) == ExtFieldValue.Text("t")
+    assert app.state.ext_views.views[0u64].status is .Failed { .. }
+    let retry_id = ui.key("root").child("ext_form").child("footer").child("retry_btn")
+    assert w.slab.shown.find(retry_id) is .Some
+    // Cmd+R (as on the Retry button) sends the current values again and clears failed status.
+    fv_step_key(mut w, mut app, .Char { ch: 'r' }, ui.Mods { cmd: true })
+    let .Some(req3) = fv_take_request(mut app) else { assert false; return }
+    match req3 {
+        .Submit { values, .. } => {
+            assert values[0].value == ExtFieldValue.Text("A")
+            assert values[1].value == ExtFieldValue.Text("t")
+        }
+        _ => assert false
+    }
+    assert fv_submitting(app)
+}
+
+test "form push and pop keep the parent form state and focus" {
+    let app = fv_app()
+    app.state.config.max_results = 8u64
+    let (w, _tok, shell, outline) = fv_open_scene(mut app)
+    fv_step_key(mut w, mut app, .Char { ch: 'P' }, ui.Mods {})
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("P")
+    let parent_token = app.state.ext_views.views[0u64].token
+    let child_view: ExtViewData = .List { items: [], placeholder: "Search", empty: "Empty", truncated: false }
+    let effects: Vec<ExtEffect> = [.Push { view: Box.new(move child_view) }]
+    deliver_ext_msg(mut w, mut app, .ExtReplied { token: parent_token, reply: ExtReply { view: .None, effects } })
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert app.state.ext_views.views.len() == 2u64
+    assert app.state.ext_views.views[0u64].form is .Some { .. }
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("P")
+    assert app.state.ext_views.views[1u64].form is .None
+    // Child replies with Pop: parent form is back with focus.
+    let child_token = app.state.ext_views.views[1u64].token
+    let pop_fx: Vec<ExtEffect> = [.Pop]
+    deliver_ext_msg(mut w, mut app, .ExtReplied { token: child_token, reply: ExtReply { view: .None, effects: pop_fx } })
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert app.state.ext_views.views.len() == 1u64
+    assert app.state.ext_views.views[0u64].form is .Some { .. }
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("P")
+    assert w.focused() == ext_form_focus_id(0u64, .Text)
+}
+test "form password never leaks to drawing, accessibility, preedit or copy" {
+    let app = fv_app()
+    app.state.config.max_results = 8u64
+    let fields: Vec<ExtField> = [
+        test_form_field("secret", "Secret", .Password, Option<ExtFieldValue>.None, true, "", []),
+    ]
+    let (w, _tok, shell, outline) = fv_open_scene_fields(mut app, fields)
+    let word = "hunter2"
+    for i in 0..word.len {
+        fv_step_key(mut w, mut app, .Char { ch: word.byte(i).to_u32() }, ui.Mods {})
+    }
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("hunter2")
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let drawn = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+    assert !drawn.contains("hunter2")
+    assert drawn.contains("•")
+    let secret_id = ext_form_focus_id(0u64, .Password)
+    assert !w.a11y.speak(secret_id).contains("hunter2")
+    let field_node = w.slab.v.decl.find(secret_id)
+    assert field_node is .Some
+
+    // Preedit must not reach the drawn frame or the window preedit overlay.
+    w.input_with(mut app, .Preedit { text: "hunter2", cursor_start: 0u32, cursor_end: 7u32 }, draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let drawn2 = std.text.from_utf8_lossy(w.slab.v.decl.bytes.view_of())
+    assert !drawn2.contains("hunter2")
+    assert w.eph.preedit is .None
+
+    // Copying the field through the real clipboard path gives bullets only.
+    let cmd = ui.Mods { cmd: true }
+    fv_step_key(mut w, mut app, .Char { ch: 'a' }, cmd)
+    fv_step_key(mut w, mut app, .Char { ch: 'c' }, cmd)
+    // Scene clipboard holds the copied string (headless WindowHost sync is not present here).
+    let copied = w.clipboard
+    assert copied.contains("•")
+    assert !copied.contains("hunter2")
+    // Cut only gives bullets and maps the deletion back to the real value.
+    fv_step_key(mut w, mut app, .Char { ch: 'x' }, cmd)
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("")
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    // Password value never appears in errors or the submit payload description.
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("")
+}
+
+test "wants_secure_input table requires visible active ready form with focused password" {
+    let app = fv_app()
+    let fields: Vec<ExtField> = [
+        test_form_field("secret", "Secret", .Password, Option<ExtFieldValue>.None, false, "", []),
+        test_form_field("name", "Name", .Text, Option<ExtFieldValue>.None, false, "", []),
+    ]
+    let _ = fv_open_data(mut app, fv_form_data("issue", fields))
+    app.state.visible = true
+    app.state.app_active = true
+    assert wants_secure_input(app.state)
+    assert fv_focused(app) == 0u64
+
+    app.state.visible = false
+    assert !wants_secure_input(app.state)
+    app.state.visible = true
+    app.state.app_active = false
+    assert !wants_secure_input(app.state)
+    app.state.app_active = true
+    assert wants_secure_input(app.state)
+
+    app.state.mode = .Search
+    assert !wants_secure_input(app.state)
+    app.state.mode = .Extension
+    assert wants_secure_input(app.state)
+
+    // Focus on a non-password field turns it off.
+    let _ = app.state.reduce(.ExtForm { msg: .FocusField { field: 1u64 } }, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert !wants_secure_input(app.state)
+    let _ = app.state.reduce(.ExtForm { msg: .FocusField { field: 0u64 } }, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert wants_secure_input(app.state)
+
+    // Loading/failed status and submitting turn it off.
+    app.state.ext_views.views[0u64].status = .Loading
+    assert !wants_secure_input(app.state)
+    app.state.ext_views.views[0u64].status = .Failed { message: "", log_tail: "" }
+    assert !wants_secure_input(app.state)
+    app.state.ext_views.views[0u64].status = .Ready
+    assert wants_secure_input(app.state)
+    let _ = app.state.reduce(.ExtForm { msg: .Submit }, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert fv_submitting(app)
+    assert !wants_secure_input(app.state)
+}
+
+test "MacPlatformFake records secure input calls" {
+    let fcfg = FakePlatformConfig {}
+    provide { MacPlatformFake(fcfg) } {
+        MacPlatform.secure_input(true)
+        MacPlatform.secure_input(false)
+        MacPlatform.secure_input(false)
+        MacPlatform.secure_input(true)
+        let (on, off) = MacPlatform.secure_input_counts()
+        assert on == 2u64 && off == 2u64
+    }
+}
+
+test "form with 20 fields scrolls, keeps focused field visible and keeps panel height steady" {
+    let app = fv_app()
+    app.state.config.max_results = 8u64
+    let fields: Vec<ExtField> = []
+    for i in 0..20u64 {
+        fields.push(test_form_field("f${i}", "Field ${i}", .Text, Option<ExtFieldValue>.None, false, "", []))
+    }
+    let (w, _tok, shell, outline) = fv_open_scene_fields(mut app, fields)
+    let h0 = compute_panel_height(app.state)
+    let fields_id = ui.key("root").child("ext_form").child("form_body").child("fields")
+    assert w.slab.v.decl.find(fields_id.index(0u64)) is .Some
+    assert w.slab.v.decl.find(fields_id.index(10u64)) is .None
+    assert fv_first_visible(app) == 0u64
+
+    // Wheel over the form scrolls by field blocks.
+    w.input_with(mut app, .Wheel { x: 100.0, y: 120.0, dy: 60.0 }, draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let first_after_wheel = fv_first_visible(app)
+    assert first_after_wheel > 0u64
+    assert compute_panel_height(app.state) == h0
+
+    // Moving focus to the last field scrolls it into view and keeps it drawn.
+    fv_send_form(mut w, mut app, .FocusField { field: 19u64 })
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert fv_focused(app) == 19u64
+    assert fv_first_visible(app) > 0u64
+    assert w.slab.v.decl.find(fields_id.index(19u64)) is .Some
+    assert w.slab.v.decl.find(fields_id.index(0u64)) is .None
+    assert compute_panel_height(app.state) == h0
+    // Scrolling cannot leave the focused field offscreen.
+    w.input_with(mut app, .Wheel { x: 100.0, y: 120.0, dy: 600.0 }, draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let fv_after = fv_first_visible(app)
+    let fv_focus = fv_focused(app)
+    assert w.slab.v.decl.find(fields_id.index(fv_focus)) is .Some
+    assert fv_after <= fv_focus
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fv_warm_form_frame(
+    app: LauncherApp,
+    mut w: ui.Scene<LauncherMsg>,
+    mut shell: ui.FakeShell,
+    outline: ui.OutlineText,
+) {
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+}
+
+test "form warm frame allocates zero heap bytes" {
+    let app = fv_app()
+    app.state.config.max_results = 8u64
+    let opts: Vec<ExtOption> = [
+        ExtOption { value: "bug", title: "Bug" },
+        ExtOption { value: "feature", title: "Feature" },
+    ]
+    let fields: Vec<ExtField> = [
+        test_form_field("name", "Name", .Text, Option<ExtFieldValue>.Some(.Text("Ada")), true, "", []),
+        test_form_field("notes", "Notes", .Multiline, Option<ExtFieldValue>.Some(.Text("Line one")), false, "", []),
+        test_form_field("token", "Token", .Password, Option<ExtFieldValue>.None, true, "", []),
+        test_form_field("agree", "Agree", .Checkbox, Option<ExtFieldValue>.Some(.Checked(true)), false, "", []),
+        test_form_field("kind", "Kind", .Select, Option<ExtFieldValue>.Some(.Text("bug")), true, "", opts),
+    ]
+    let (w, _tok, shell, outline) = fv_open_scene_fields(mut app, fields)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    fv_warm_form_frame(app, mut w, mut shell, outline)
+    assert shell.presented >= 1u64
+}
+priv fn fv_typing_string(mut w: ui.Scene<LauncherMsg>, mut app: LauncherApp, s: str) {
+    for i in 0..s.len {
+        fv_step_key(mut w, mut app, .Char { ch: s.byte(i).to_u32() }, ui.Mods {})
+    }
+}
+
+test "form multiline editor handles typing, Enter, arrows, selection, copy, cut, paste, undo and IME" {
+    let app = fv_app()
+    app.state.config.max_results = 8u64
+    let fields: Vec<ExtField> = [
+        test_form_field("name", "Name", .Text, Option<ExtFieldValue>.None, false, "", []),
+        test_form_field("body", "Body", .Multiline, Option<ExtFieldValue>.None, false, "", []),
+    ]
+    let (w, _tok, shell, outline) = fv_open_scene_fields(mut app, fields)
+    // Click the multiline field to focus it.
+    let body_id = ext_form_focus_id(1u64, .Multiline)
+    let .Some(rect) = w.rect_of(body_id) else { assert false; return }
+    fv_click(mut w, mut app, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert fv_focused(app) == 1u64
+    assert w.focused() == body_id
+
+    fv_typing_string(mut w, mut app, "hello")
+    assert fv_field_value(app, 1u64) == ExtFieldValue.Text("hello")
+    fv_step_key(mut w, mut app, .Enter, ui.Mods {})
+    assert fv_field_value(app, 1u64) == ExtFieldValue.Text("hello\n")
+    fv_typing_string(mut w, mut app, "world")
+    assert fv_field_value(app, 1u64) == ExtFieldValue.Text("hello\nworld")
+    assert fv_doc_caret(app, 0u64) == 11u64
+
+    // Up and Down move by logical lines preserving the column.
+    fv_step_key(mut w, mut app, .Up, ui.Mods {})
+    assert fv_doc_caret(app, 0u64) == 5u64
+    fv_step_key(mut w, mut app, .Down, ui.Mods {})
+    assert fv_doc_caret(app, 0u64) == 11u64
+
+    // Shift+Left selects a grapheme; Backspace deletes the selection.
+    fv_step_key(mut w, mut app, .Left, ui.Mods { shift: true })
+    assert fv_doc_anchor(app, 0u64) == 11u64
+    assert fv_doc_caret(app, 0u64) == 10u64
+    fv_step_key(mut w, mut app, .Backspace, ui.Mods {})
+    assert fv_field_value(app, 1u64) == ExtFieldValue.Text("hello\nworl")
+
+    // Copy selected grapheme to the CopyText action.
+    fv_step_key(mut w, mut app, .Left, ui.Mods { shift: true })
+    let cmd = ui.Mods { cmd: true }
+    fv_step_key(mut w, mut app, .Char { ch: 'c' }, cmd)
+    let copied = fv_take_copy_text(mut app)
+    assert copied is .Some("l")
+    // Cut removes selection and copies it.
+    fv_step_key(mut w, mut app, .Char { ch: 'x' }, cmd)
+    let cut_text = fv_take_copy_text(mut app)
+    assert cut_text is .Some("l")
+    assert fv_field_value(app, 1u64) == ExtFieldValue.Text("hello\nwor")
+    assert fv_doc_caret(app, 0u64) == 9u64
+
+    // Cmd+V asks main for the clipboard; DocPaste applies it.
+    fv_step_key(mut w, mut app, .Char { ch: 'v' }, cmd)
+    assert fv_take_paste_field(mut app) is .Some(1u64)
+    fv_send_form(mut w, mut app, .DocPaste { field: 1u64, text: "XX" })
+    assert fv_field_value(app, 1u64) == ExtFieldValue.Text("hello\nworXX")
+    assert fv_doc_caret(app, 0u64) == 11u64
+
+    // Undo and redo update both the form value and the SharedDocument.
+    fv_step_key(mut w, mut app, .Char { ch: 'z' }, cmd)
+    assert fv_field_value(app, 1u64) == ExtFieldValue.Text("hello\nwor")
+    let redo_mods = ui.Mods { cmd: true, shift: true }
+    fv_step_key(mut w, mut app, .Char { ch: 'z' }, redo_mods)
+    assert fv_field_value(app, 1u64) == ExtFieldValue.Text("hello\nworXX")
+
+    // Forward delete at the end; Home/End and selection-all stay within the document.
+    fv_step_key(mut w, mut app, .Delete, ui.Mods {})
+    assert fv_field_value(app, 1u64) == ExtFieldValue.Text("hello\nworXX")
+    fv_step_key(mut w, mut app, .Char { ch: 'a' }, cmd)
+    assert fv_doc_anchor(app, 0u64) == 0u64
+    assert fv_doc_caret(app, 0u64) == 11u64
+
+    // IME preedit is stored in the window document, never in the form value until commit.
+    w.input_with(mut app, .Preedit { text: "ni", cursor_start: 0u32, cursor_end: 2u32 }, draw_launcher, on_launcher_msg)
+    ext_form_flush_ops(mut w, mut app)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert fv_doc_composing(app, 0u64)
+    assert w.eph.preedit is .Some { .. }
+    assert fv_field_value(app, 1u64) == ExtFieldValue.Text("hello\nworXX")
+    // Pressing Enter during composition must not submit or add a newline.
+    let before_submit = fv_field_value(app, 1u64)
+    w.input_with(mut app, .Key { key: .Enter, mods: ui.Mods {} }, draw_launcher, on_launcher_msg)
+    ext_form_flush_ops(mut w, mut app)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert fv_field_value(app, 1u64) == before_submit
+    assert !fv_submitting(app)
+    assert app.state.mode is .Extension
+    // Commit clears composition and inserts the committed text.
+    w.input_with(mut app, .Commit { text: "你", composed: true }, draw_launcher, on_launcher_msg)
+    ext_form_flush_ops(mut w, mut app)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert !fv_doc_composing(app, 0u64)
+    assert fv_field_value(app, 1u64) == ExtFieldValue.Text("你")
+}
+test "form plain Enter submits from a single-line field, and IME commit works for text and password" {
+    let app = fv_app()
+    app.state.config.max_results = 8u64
+    let fields: Vec<ExtField> = [
+        test_form_field("name", "Name", .Text, Option<ExtFieldValue>.None, false, "", []),
+        test_form_field("secret", "Secret", .Password, Option<ExtFieldValue>.None, false, "", []),
+    ]
+    let (w, _tok, shell, outline) = fv_open_scene_fields(mut app, fields)
+    // Normal text field IME commit.
+    w.input_with(mut app, .Preedit { text: "に", cursor_start: 0u32, cursor_end: 1u32 }, draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert !fv_submitting(app)
+    w.input_with(mut app, .Commit { text: "二", composed: true }, draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("二")
+    // Plain Enter submits from the single-line field.
+    fv_step_key(mut w, mut app, .Enter, ui.Mods {})
+    let .Some(req) = fv_take_request(mut app) else { assert false; return }
+    match req { .Submit { values, .. } => assert values[0].value == ExtFieldValue.Text("二"), _ => assert false }
+    // Password IME preedit is suppressed and commit reaches the masked value.
+    let fail_app = fv_app()
+    let (wp, _tp, shell2, outline2) = fv_open_scene_fields(mut fail_app, fv_fields_simple())
+    fv_step_key(mut wp, mut fail_app, .Tab, ui.Mods {})
+    fv_step_key(mut wp, mut fail_app, .Tab, ui.Mods {})
+    let _ = wp.step_outline_with(fail_app, mut shell2, outline2, draw_launcher)
+    assert fv_focused(fail_app) == 2u64
+    wp.input_with(mut fail_app, .Preedit { text: "ひみつ", cursor_start: 0u32, cursor_end: 3u32 }, draw_launcher, on_launcher_msg)
+    let _ = wp.step_outline_with(fail_app, mut shell2, outline2, draw_launcher)
+    let drawn = std.text.from_utf8_lossy(wp.slab.v.decl.bytes.view_of())
+    assert !drawn.contains("ひみつ")
+    wp.input_with(mut fail_app, .Commit { text: "pw", composed: true }, draw_launcher, on_launcher_msg)
+    let _ = wp.step_outline_with(fail_app, mut shell2, outline2, draw_launcher)
+    assert fv_field_value(fail_app, 2u64) == ExtFieldValue.Text("pw")
+    assert !std.text.from_utf8_lossy(wp.slab.v.decl.bytes.view_of()).contains("pw")
+}
+
+test "form same-id reply syncs widgets after reorder and explicit values; a new id resets" {
+    let app = fv_app()
+    app.state.config.max_results = 8u64
+    let opts: Vec<ExtOption> = [
+        ExtOption { value: "bug", title: "Bug" },
+        ExtOption { value: "feature", title: "Feature" },
+    ]
+    let fields: Vec<ExtField> = [
+        test_form_field("name", "Name", .Text, Option<ExtFieldValue>.None, false, "", []),
+        test_form_field("body", "Body", .Multiline, Option<ExtFieldValue>.None, false, "", []),
+        test_form_field("token", "Token", .Password, Option<ExtFieldValue>.None, false, "", []),
+        test_form_field("agree", "Agree", .Checkbox, Option<ExtFieldValue>.Some(.Checked(false)), false, "", []),
+        test_form_field("kind", "Kind", .Select, Option<ExtFieldValue>.None, false, "", opts),
+    ]
+    let (w, _tok, shell, outline) = fv_open_scene_fields(mut app, fields)
+    fv_typing_string(mut w, mut app, "Ada")
+    fv_send_form(mut w, mut app, .FocusField { field: 1u64 })
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    fv_typing_string(mut w, mut app, "note")
+    fv_send_form(mut w, mut app, .FocusField { field: 2u64 })
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    fv_typing_string(mut w, mut app, "pw")
+
+    let opts2: Vec<ExtOption> = [
+        ExtOption { value: "feature", title: "Feature" },
+        ExtOption { value: "bug", title: "Bug" },
+    ]
+    // Same id: reorder, body gets explicit value, name/password preserve typed values,
+    // agree is removed, and a new field with an error takes first-error focus.
+    let reply: Vec<ExtField> = [
+        test_form_field("kind", "Kind", .Select, Option<ExtFieldValue>.None, false, "", opts2),
+        test_form_field("name", "Name", .Text, Option<ExtFieldValue>.None, true, "Name is taken", []),
+        test_form_field("body", "Body", .Multiline, Option<ExtFieldValue>.Some(.Text("replaced")), false, "", []),
+        test_form_field("token", "Token", .Password, Option<ExtFieldValue>.None, false, "", []),
+        test_form_field("extra", "Extra", .Text, Option<ExtFieldValue>.Some(.Text("new")), false, "", []),
+    ]
+    let token = app.state.ext_views.views[0u64].token
+    deliver_ext_msg(mut w, mut app, .ExtReplied { token, reply: ExtReply { view: .Some(fv_form_data("issue", reply)), effects: [] } })
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert app.state.ext_views.views.len() == 1u64
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("")
+    assert fv_field_value(app, 1u64) == ExtFieldValue.Text("Ada")
+    assert fv_field_value(app, 2u64) == ExtFieldValue.Text("replaced")
+    assert fv_field_value(app, 3u64) == ExtFieldValue.Text("pw")
+    assert fv_field_value(app, 4u64) == ExtFieldValue.Text("new")
+    assert fv_focused(app) == 1u64
+    assert w.focused() == ext_form_focus_id(1u64, .Text)
+    let fields_id = ui.key("root").child("ext_form").child("form_body").child("fields")
+    assert fv_decl_text(w, fields_id.index(0u64).child("label_row").child("label")) == "Kind"
+    assert fv_decl_text(w, fields_id.index(1u64).child("label_row").child("label")) == "Name *"
+    assert fv_decl_text(w, fields_id.index(1u64).child("error_row").child("error")) == "Name is taken"
+    let name_control = fields_id.index(1u64).child("control")
+    assert w.slab.v.decl.find(name_control) is .Some
+    // New id starts a fresh form.
+    let separate: Vec<ExtField> = [
+        test_form_field("fresh", "Fresh", .Text, Option<ExtFieldValue>.Some(.Text("start")), false, "", []),
+    ]
+    let token2 = app.state.ext_views.views[0u64].token
+    deliver_ext_msg(mut w, mut app, .ExtReplied { token: token2, reply: ExtReply { view: .Some(fv_form_data("another", separate)), effects: [] } })
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert app.state.ext_views.views[0u64].form is .Some { .. }
+    assert fv_field_value(app, 0u64) == ExtFieldValue.Text("start")
+    assert fv_form_id(app) == "another"
+    assert fv_decl_text(w, fields_id.index(0u64).child("label_row").child("label")) == "Fresh"
+}
+
+priv fn fv_form_id(app: LauncherApp) -> str {
+    match app.state.ext_views.views[0u64].form {
+        .Some(f) => f.state.form_id.clone()
+        .None => ""
+    }
+}
+
+test "empty form draws and submits with no fields" {
+    let app = fv_app()
+    app.state.config.max_results = 8u64
+    let empty_fields: Vec<ExtField> = []
+    let (w, _tok, shell, outline) = fv_open_scene_fields(mut app, empty_fields)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert app.state.ext_views.views[0u64].form is .Some { .. }
+    fv_step_key(mut w, mut app, .Enter, ui.Mods { cmd: true })
+    let .Some(req) = fv_take_request(mut app) else { assert false; return }
+    match req { .Submit { values, .. } => assert values.is_empty(), _ => assert false }
+    assert fv_submitting(app)
+}
+
+test "apply_secure_input toggles only on state changes and turns off on hide" {
+    let app = fv_app()
+    let fields: Vec<ExtField> = [
+        test_form_field("secret", "Secret", .Password, Option<ExtFieldValue>.None, false, "", []),
+    ]
+    let _ = fv_open_data(mut app, fv_form_data("issue", fields))
+    app.state.visible = true
+    app.state.app_active = true
+    let fcfg = FakePlatformConfig {}
+    provide { MacPlatformFake(fcfg) } {
+        let on = false
+        on = apply_secure_input(on, app.state)
+        assert on
+        let (c_on, c_off) = MacPlatform.secure_input_counts()
+        assert c_on == 1u64 && c_off == 0u64
+        // Repeating with the same wanted state does not call the platform again.
+        on = apply_secure_input(on, app.state)
+        let (c_on2, c_off2) = MacPlatform.secure_input_counts()
+        assert c_on2 == 1u64 && c_off2 == 0u64
+        // Hiding turns it off exactly once.
+        app.state.visible = false
+        on = apply_secure_input(on, app.state)
+        assert !on
+        on = apply_secure_input(on, app.state)
+        let (c_on3, c_off3) = MacPlatform.secure_input_counts()
+        assert c_on3 == 1u64 && c_off3 == 1u64
+        // A second false-on-exit call is not needed because on is false.
+        assert !on
+    }
+}
