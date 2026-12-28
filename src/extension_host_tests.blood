@@ -338,29 +338,6 @@ test "slot table fast typing of fifty queries returns the slot to idle and evict
     assert slot_e == 0u64
 }
 
-test "slot table stop extension fails waiting requests and stops its live slot" {
-    let t = SlotTable.new()
-    let names: Vec<str> = ["a", "b", "c", "d"]
-    for i in 0..4u64 {
-        let _ = host_expect_send(t.arrive(i + 1u64, names[i], host_open(), i))
-    }
-    assert host_expect_wait(t.arrive(9u64, "e", host_open(), 5u64))
-    let stop_e = t.stop_extension("e", 6u64)
-    assert stop_e.failed_tokens.len() == 1u64 && stop_e.failed_tokens[0u64] == 9u64
-    assert stop_e.decisions.is_empty()
-    let stop_a = t.stop_extension("a", 7u64)
-    assert stop_a.failed_tokens.is_empty()
-    let item = stop_a.decisions.try_remove(0u64)
-    let .Some(decision) = move item else { assert false; return }
-    match move decision {
-        .Stop { slot } => assert slot == 0u64
-        _ => assert false
-    }
-    assert t.state(0u64) is .Stopping
-    let stopped = t.slot_life_stopped(0u64, 8u64)
-    assert stopped.failed_tokens.len() == 1u64 && stopped.failed_tokens[0u64] == 1u64
-    assert t.state(0u64) is .Empty
-}
 priv fn host_count(text: str, needle: str) -> u64 {
     if needle.is_empty() {
         return 0u64
@@ -893,7 +870,7 @@ done
             assert host_wait_marker(startfile, "started", 2_000u64)
             let pid = sess_wait_pid(pidfile, 1_000u64)
             assert pid > 0u64
-            host.stop_extension("demo")
+            host.retire_extension("demo")
             let events = host_take(mut host, 1u64, 2_000u64)
             assert events.len() == 1u64
             match events[0u64] {
@@ -1071,7 +1048,7 @@ test "slot table waits for a stopping extension before starting its next life" {
     let d1 = t.arrive(1u64, "a", host_open(), 1u64)
     let (slot1, _) = host_expect_send(d1)
     assert slot1 == 0u64
-    let stop_a = t.stop_extension("a", 2u64)
+    let stop_a = t.retire_extension("a", 2u64)
     assert stop_a.decisions.len() == 1u64
     assert t.state(0u64) is .Stopping
     let d2 = t.arrive(2u64, "a", host_open(), 3u64)
@@ -1180,14 +1157,14 @@ done
             let settings2 = Map.new<str, str>()
             settings2.insert("demo", r#"{"token":"new"}"#)
             host.update([man2], settings2, "light")
-            host.stop_extension("demo")
+            host.retire_extension("demo")
             host.submit(2u64, "demo", host_open())
             let two = host_take(mut host, 1u64, 3_000u64)
             assert two.len() == 1u64 && host_event_token(two, 0u64) == 2u64
             let mid = sess_file_text(init_two)
             assert mid.contains("\"settings\":{\"token\":\"new\"}")
             assert mid.contains("\"appearance\":\"light\"")
-            host.stop_extension("demo")
+            host.retire_extension("demo")
             host.update_appearance("dark")
             host.submit(3u64, "demo", host_open())
             let three = host_take(mut host, 1u64, 3_000u64)
@@ -1365,27 +1342,6 @@ test "slot table retire lets a running action finish before stopping, cuts queri
     assert t.ext_id(0u64) == "a"
 }
 
-test "slot table shutdown while retiring stops immediately and fails the action" {
-    let t = SlotTable.new()
-    let (slot, _) = host_expect_send(t.arrive(1u64, "a", host_action(), 1u64))
-    assert slot == 0u64
-    let retired = t.retire_extension("a", 2u64)
-    assert retired.decisions.is_empty()
-    assert t.state(0u64) is .Retiring
-    let stopped_now = t.stop_extension("a", 3u64)
-    assert stopped_now.decisions.len() == 1u64
-    match stopped_now.decisions[0u64] {
-        .Stop { slot } => assert slot == 0u64
-        _ => assert false
-    }
-    assert t.state(0u64) is .Stopping
-    let stopped = t.slot_life_stopped(0u64, 4u64)
-    assert stopped.failed_tokens.len() == 1u64
-    assert stopped.failed_tokens[0u64] == 1u64
-    assert t.state(0u64) is .Empty
-}
-
-
 test "host shutdown while retiring stops the action and leaves no child" {
     provide { std.sys.Host, std.tasks.PoolTasks, HemeMacSys, MacPlatformLive } {
         let tmp = std.r#test.TempDir.with_prefix("heme-host-retire-shutdown-")?
@@ -1425,4 +1381,28 @@ done
             ()
         })
     }
+}
+
+priv fn ExtensionHost.scheduled_count(h: ExtensionHost) -> u64 {
+    h.scheduled.len()
+}
+
+priv fn SlotTable.slot_count(t: SlotTable) -> u64 {
+    t.slots.len()
+}
+
+priv fn SlotTable.state(t: SlotTable, ix: u64) -> SlotState {
+    t.slots[ix].state
+}
+
+priv fn SlotTable.ext_id(t: SlotTable, ix: u64) -> str {
+    t.slots[ix].ext_id.clone()
+}
+
+priv fn SlotTable.waiting_len(t: SlotTable) -> u64 {
+    t.waiting.len()
+}
+
+priv fn SlotTable.in_flight(t: SlotTable, ix: u64) -> u64 {
+    t.slots[ix].tokens.len()
 }

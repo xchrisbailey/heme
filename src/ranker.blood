@@ -195,10 +195,6 @@ priv fn Ranker.candidate_count(r: Ranker) -> u64 {
     r.candidates.len()
 }
 
-pub fn Ranker.candidate_at(r: Ranker, ix: u64) -> ScoreSlot {
-    r.candidates[ix]
-}
-
 /// Ranks `index` for `query`, writing the top `limit` results into `out` and computing
 /// `match_positions` only for those winners.
 pub fn Ranker.rank_into(

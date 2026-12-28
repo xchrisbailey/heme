@@ -1,5 +1,7 @@
 namespace heme
 
+priv const EXT_DETAIL_CONTENT_W_PT: f32 = PANEL_WIDTH_PT - 2.0 * EXT_DETAIL_PAD_X_PT
+
 priv fn ed_cmd_entry() -> AppEntry {
     AppEntry.make_command(CommandEntrySpec {
         ext_id: "alpha"
@@ -721,4 +723,26 @@ test "detail links past the menu cap stay clickable and form bodies drop the cac
     app2.state.ext_views.views[0u64].set_body(.Form { id: "f", fields: [], submit_title: "Save" })
     assert app2.state.ext_views.views[0u64].detail_cache == 0u64
     assert app2.state.ext_views.views[0u64].detail_doc is .None
+}
+
+priv fn ext_detail_scroll_of(view: ExtensionView) -> f32 {
+    if view.detail_cache == 0u64 { return 0.0 }
+    std.hot.with_box<ExtDetailCache, f32>(view.detail_cache, |cache| ext_detail_clamp_scroll(cache))
+}
+
+priv fn ext_detail_layout_builds(view: ExtensionView) -> u64 {
+    if view.detail_cache == 0u64 { return 0u64 }
+    std.hot.with_box<ExtDetailCache, u64>(view.detail_cache, |cache| cache.layout_builds)
+}
+
+priv fn ext_detail_ensure_layout(
+    view: ExtensionView,
+    width: f32,
+    scale: f32,
+    mut v: ui.View<LauncherMsg>,
+) {
+    if view.detail_cache == 0u64 { return }
+    std.hot.with_box_mut<ExtDetailCache, ()>(view.detail_cache, |mut cache| {
+        ext_detail_build_layout(mut cache, view, width, scale, mut v)
+    })
 }

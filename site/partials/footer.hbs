@@ -1,0 +1,37 @@
+<footer class="site-footer">
+  <div class="site-footer-inner">
+    <div class="footer-brand">
+      <a class="brand" href="{{ $site.base_path }}/">
+        <span class="brand-mark"><rubric:inline src="icons/erythro-mark.svg" /></span>
+        <span class="brand-word">Heme</span>
+      </a>
+      <p class="footer-copy">A dead-fast, native Liquid Glass macOS launcher written in <a href="{{ $site.blood_url }}" rel="noopener">Blood</a>. Fueled by coffee and Erythro-Dash.</p>
+    </div>
+
+    <div class="footer-links">
+      <div class="footer-col">
+        <div class="footer-col-label">Using Heme</div>
+        <a href="{{ $site.base_path }}/docs/getting-started/">Getting Started</a>
+        <a href="{{ $site.base_path }}/docs/shortcuts-and-search/">Shortcuts &amp; Search</a>
+        <a href="{{ $site.base_path }}/docs/configuration/">Configuration</a>
+      </div>
+      <div class="footer-col">
+        <div class="footer-col-label">Building Extensions</div>
+        <a href="{{ $site.base_path }}/docs/extensions/">Extensions</a>
+        <a href="{{ $site.base_path }}/docs/lua-extensions/">Lua Guide</a>
+        <a href="{{ $site.base_path }}/docs/typescript-and-executables/">TypeScript &amp; Exec</a>
+        <a href="{{ $site.base_path }}/docs/protocol/">Protocol v1</a>
+      </div>
+      <div class="footer-col">
+        <div class="footer-col-label">Project</div>
+        <a href="{{ $site.repo }}" rel="noopener">GitHub</a>
+        <a href="{{ $site.releases_url }}" rel="noopener">Releases</a>
+        <a href="{{ $site.blood_url }}" rel="noopener">Blood Lang</a>
+      </div>
+    </div>
+  </div>
+  <div class="site-footer-bar">
+    <span>Heme v{{ $site.version }} · Built with Rubric in Blood</span>
+    <span>macOS 15+ · Apple Silicon</span>
+  </div>
+</footer>

@@ -1,0 +1,82 @@
+{{#partial src="nav" is_docs="true"}}
+<div class="docs-shell">
+  <aside class="docs-sidebar" data-docs-sidebar aria-label="Handbook chapters">
+    <rubric:search placeholder="Search handbook..." />
+
+    <div class="docs-sidebar-label">Using Heme</div>
+    <ul class="docs-nav">
+      {{#each $sections.docs | sort_by("params.order", "asc") as d}}
+      {{#if d.params.group == 'guide'}}
+      <li>
+        <a href="{{ $site.base_path }}{{ d.path }}" class="{{#if d.path === $page.path}}is-active{{/if}}">
+          {{#if d.params.chapter}}<span class="chap-num">{{ d.params.chapter }}</span>{{/if}}
+          <span>{{ d.title }}</span>
+        </a>
+      </li>
+      {{/if}}
+      {{/each}}
+    </ul>
+
+    <div class="docs-sidebar-label">Building Extensions</div>
+    <ul class="docs-nav">
+      {{#each $sections.docs | sort_by("params.order", "asc") as d}}
+      {{#if d.params.group == 'extensions'}}
+      <li>
+        <a href="{{ $site.base_path }}{{ d.path }}" class="{{#if d.path === $page.path}}is-active{{/if}}">
+          {{#if d.params.chapter}}<span class="chap-num">{{ d.params.chapter }}</span>{{/if}}
+          <span>{{ d.title }}</span>
+        </a>
+      </li>
+      {{/if}}
+      {{/each}}
+    </ul>
+  </aside>
+
+  <main class="docs-main">
+    <header class="docs-header docs-index-header">
+      <div class="docs-index-copy">
+        <div class="eyebrow"><span class="spark-icon"><rubric:inline src="icons/erythro-spark.svg" /></span>Heme v{{ $site.version }} · Handbook</div>
+        <h1>{{ $page.title }}</h1>
+        {{#if $page.summary}}<p class="docs-summary">{{ $page.summary }}</p>{{/if}}
+      </div>
+      <div class="docs-mascot-badge" aria-hidden="true">
+        <rubric:inline src="icons/erythro-dash-sticker.svg" />
+      </div>
+    </header>
+
+    <div class="prose">{{{ $page.content }}}</div>
+
+    <section class="chapter-section" aria-labelledby="group-guide">
+      <h2 id="group-guide" class="chapter-group-title">Using Heme</h2>
+      <div class="chapter-grid">
+        {{#each $sections.docs | sort_by("params.order", "asc") as d}}
+        {{#if d.params.group == 'guide'}}
+        <a class="chapter-card" href="{{ $site.base_path }}{{ d.path }}">
+          <span class="chap-label">Chapter {{ d.params.chapter }}</span>
+          <h3>{{ d.title }}</h3>
+          {{#if d.summary}}<p>{{ d.summary }}</p>{{/if}}
+        </a>
+        {{/if}}
+        {{/each}}
+      </div>
+    </section>
+
+    <section class="chapter-section" aria-labelledby="group-extensions">
+      <h2 id="group-extensions" class="chapter-group-title">Building Extensions</h2>
+      <div class="chapter-grid">
+        {{#each $sections.docs | sort_by("params.order", "asc") as d}}
+        {{#if d.params.group == 'extensions'}}
+        <a class="chapter-card" href="{{ $site.base_path }}{{ d.path }}">
+          <span class="chap-label">Chapter {{ d.params.chapter }}</span>
+          <h3>{{ d.title }}</h3>
+          {{#if d.summary}}<p>{{ d.summary }}</p>{{/if}}
+        </a>
+        {{/if}}
+        {{/each}}
+      </div>
+    </section>
+  </main>
+
+  <aside class="docs-toc" aria-label="Overview"></aside>
+</div>
+{{#partial src="footer"}}

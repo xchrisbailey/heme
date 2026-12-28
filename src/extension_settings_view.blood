@@ -35,10 +35,6 @@ pub fn ext_settings_tab_id(stop: u64, selected_row: u64) -> ui.Id {
     }
 }
 
-pub fn ext_settings_row_select_id(row: u64) -> ui.Id {
-    ui.key("root").child("xs_body").child("xs_list").child("xs_row").index(row).child("xs_main")
-}
-
 fn ext_settings_styles(mut v: ui.View<LauncherMsg>, pal: HemePalette, theme: ui.tokens.Theme) -> ExtSettingsStyles {
     let divider = v.style(ui.Style { bg: .Some(pal.divider) })
     let title = v.style(ui.Style {

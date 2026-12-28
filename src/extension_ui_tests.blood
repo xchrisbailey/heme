@@ -1062,3 +1062,31 @@ test "long footer toast truncates inside the footer" {
     let .Some(rect) = w.rect_of(toast_id) else { assert false; return }
     assert rect.x >= 0.0 && rect.x + rect.w <= PANEL_WIDTH_PT
 }
+
+priv fn ExtImageCache.is_failed(cache: ExtImageCache, path: str) -> bool {
+    match cache.find(path) {
+        .Some(ix) => cache.entries[ix].state is .Failed
+        .None => false
+    }
+}
+
+pub fn ExtImageCache.mark_ready(
+    mut cache: ExtImageCache,
+    path: str,
+    id: ui.ImageId,
+) {
+    cache.tick = cache.tick + 1u64
+    match cache.find(path) {
+        .Some(ix) => {
+            cache.entries[ix].state = .Ready { id, width: 64u32, height: 64u32 }
+            cache.entries[ix].last_used = cache.tick
+        }
+        .None => {
+            cache.entries.push(ExtImageEntry {
+                path: path.clone()
+                state: .Ready { id, width: 64u32, height: 64u32 }
+                last_used: cache.tick
+            })
+        }
+    }
+}

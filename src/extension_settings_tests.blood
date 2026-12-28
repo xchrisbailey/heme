@@ -2184,3 +2184,22 @@ test "kept changed form survives blur, restores on summon, and clears when Setti
     assert app2.state.mode is .ExtensionSettings
     assert app2.state.ext_views.views.is_empty()
 }
+
+priv fn LauncherState.set_extension_settings(
+    mut state: LauncherState,
+    scan: ExtensionScan,
+    store: ExtensionStore,
+    move root: str,
+) {
+    state.ext_settings = ExtSettingsState.from_scan(scan, store, move root)
+}
+
+priv fn snapshot_extensions(scan: ExtensionScan) -> ExtScanSnapshot needs { std.sys.Fs } {
+    snapshot_extensions_with_settings(scan, Map.new<str, str>())
+}
+
+pub fn ExtSettingsState.from_scan(scan: ExtensionScan, store: ExtensionStore, move root: str) -> ExtSettingsState {
+    let state = ExtSettingsState.empty(move root)
+    state.rebuild(scan, store)
+    move state
+}
