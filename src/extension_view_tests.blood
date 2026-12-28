@@ -432,7 +432,9 @@ test "escape steps, back, and nested push and pop navigate extension views" {
         ]))
     }])
     let push_acts = reduce_ext(mut app2, .ExtReplied { token: root_token, reply: push_reply })
-    assert push_acts.is_empty()
+    assert push_acts.len() == 1u64
+    assert push_acts[0] is .ResizePanel { .. }
+    assert compute_panel_height(app2.state) == SETTINGS_H_PT
     assert app2.state.ext_views.views.len() == 2u64
     assert app2.state.ext_views.views[0].token == root_token
     let child_token = app2.state.ext_views.views[1].token
@@ -440,7 +442,8 @@ test "escape steps, back, and nested push and pop navigate extension views" {
     assert app2.state.ext_views.views[1].body is .Some { .. }
     assert app2.state.mode is .Extension
     let back_child = reduce_ext(mut app2, .Back)
-    assert back_child.is_empty()
+    assert back_child.len() == 1u64
+    assert back_child[0] is .ResizePanel { .. }
     assert app2.state.ext_views.views.len() == 1u64
     assert app2.state.ext_views.views[0].token == root_token
     let back_root = reduce_ext(mut app2, .Back)
@@ -460,6 +463,16 @@ test "escape steps, back, and nested push and pop navigate extension views" {
     assert app3.state.ext_views.views.len() == 1u64
     assert app3.state.mode is .Extension
     assert app3.state.ext_views.views[0].token == t3
+
+    // Pushing a list on a list keeps the panel height unchanged.
+    let app4 = ext_test_app()
+    let t4 = open_ready_pr(mut app4)
+    let list_push = reduce_ext(mut app4, .ExtReplied {
+        token: t4
+        reply: reply_effects([.Push { view: std.Box.new(ext_list_data(ext_items_abc())) }])
+    })
+    assert list_push.is_empty()
+    assert app4.state.ext_views.views.len() == 2u64
 }
 
 test "extension actions run locally, open the menu and send action requests" {
@@ -923,7 +936,8 @@ test "push and toast apply in order and pop on the root returns to search" {
             .Push { view: std.Box.new(ext_detail_data([ext_act("back", "Back", .Some([.Pop]))])) }
         ])
     })
-    assert push_acts.is_empty()
+    assert push_acts.len() == 1u64
+    assert push_acts[0] is .ResizePanel { .. }
     assert app.state.ext_views.views.len() == 2u64
     let .Some(root_toast) = app.state.ext_views.views[0].toast else { assert false; return }
     assert root_toast.message == "root"
@@ -936,7 +950,8 @@ test "push and toast apply in order and pop on the root returns to search" {
             .Pop
         ])
     })
-    assert child_acts.is_empty()
+    assert child_acts.len() == 1u64
+    assert child_acts[0] is .ResizePanel { .. }
     assert app.state.ext_views.views.len() == 1u64
     assert app.state.ext_views.views[0].token == root_token
     assert app.state.mode is .Extension

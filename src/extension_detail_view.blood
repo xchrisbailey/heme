@@ -52,7 +52,7 @@ pub fn ext_detail_reply_action_count(view: ExtensionView) -> u64 {
 
 pub fn ext_detail_link_action_at(view: ExtensionView, link_ix: u64) -> Option<ExtAction> {
     if view.detail_doc is .Some(doc) {
-        if link_ix < doc.links.len() && link_ix < EXT_DETAIL_LINK_MENU_MAX {
+        if link_ix < doc.links.len() {
             let link = doc.links[link_ix]
             let shown = if link.title.is_empty() { link.url.clone() } else { link.title.clone() }
             let effects: Vec<ExtEffect> = [.Open { target: link.url.clone() }]
@@ -90,29 +90,6 @@ priv fn ext_detail_hint_for(links: [MarkdownLink], actions: [ExtAction]) -> str 
         return "↵ Open ${shown}   ⌘K Actions"
     }
     if n > 1u64 { return "↵ Links   ⌘K Actions" }
-    ""
-}
-
-pub fn ext_detail_compute_hint(view: ExtensionView) -> str {
-    let actions = match view.body {
-        .Some(.Detail { actions, .. }) => actions.len()
-        _ => 0u64
-    }
-    if actions > 0u64 {
-        if view.body is .Some(.Detail { actions: list, .. }) {
-            return "↵ ${list[0u64].title}   ⌘K Actions"
-        }
-        return ""
-    }
-    let links = ext_detail_link_count(view)
-    if links == 1u64 {
-        if view.detail_doc is .Some(doc) {
-            let link = doc.links[0u64]
-            let shown = if link.title.is_empty() { link.url.clone() } else { link.title.clone() }
-            return "↵ Open ${shown}   ⌘K Actions"
-        }
-    }
-    if links > 1u64 { return "↵ Links   ⌘K Actions" }
     ""
 }
 
@@ -196,14 +173,6 @@ pub fn ext_detail_scroll_by(view: ExtensionView, dy: f32) {
         let max_s = ext_detail_max_scroll(cache.layout)
         let next = cache.scroll + dy
         cache.scroll = if next < 0.0 { 0.0 } else if next > max_s { max_s } else { next }
-    })
-}
-
-pub fn ext_detail_scroll_to(view: ExtensionView, y: f32) {
-    if view.detail_cache == 0u64 || !std.f32.is_finite(y) { return }
-    std.hot.with_box_mut<ExtDetailCache, ()>(view.detail_cache, |mut cache| {
-        let max_s = ext_detail_max_scroll(cache.layout)
-        cache.scroll = if y < 0.0 { 0.0 } else if y > max_s { max_s } else { y }
     })
 }
 
@@ -296,25 +265,23 @@ priv fn ext_detail_draw_cache(
                 for k in 0..line.run_len {
                     let run = layout.runs[line.run_start + k]
                     if run.link is .Some(link_ix) {
-                        if link_ix < EXT_DETAIL_LINK_MENU_MAX {
-                            let ry = run.y - scroll
-                            if ry + run.h > 0.0 && ry < EXT_DETAIL_VIEWPORT_H_PT {
-                                let msg_index = actions_off + link_ix
-                                v.col_ix(hit_ix, ui.Box {
-                                    w: .Fill
-                                    h: .Fill
-                                    pad: ui.Insets { left: run.x, top: ry, right: 0.0, bottom: 0.0, specified: true }
-                                }) { mut v =>
-                                    v.rect("lnk", ui.Box {
-                                        w: .Fixed { pt: run.w }
-                                        h: .Fixed { pt: run.h }
-                                        style: hit_style
-                                    })
-                                    v.on_click(.RunAction(msg_index))
-                                    v.describe_click_label("Open link")
-                                }
-                                hit_ix += 1u64
+                        let ry = run.y - scroll
+                        if ry + run.h > 0.0 && ry < EXT_DETAIL_VIEWPORT_H_PT {
+                            let msg_index = actions_off + link_ix
+                            v.col_ix(hit_ix, ui.Box {
+                                w: .Fill
+                                h: .Fill
+                                pad: ui.Insets { left: run.x, top: ry, right: 0.0, bottom: 0.0, specified: true }
+                            }) { mut v =>
+                                v.rect("lnk", ui.Box {
+                                    w: .Fixed { pt: run.w }
+                                    h: .Fixed { pt: run.h }
+                                    style: hit_style
+                                })
+                                v.on_click(.RunAction(msg_index))
+                                v.describe_click_label("Open link")
                             }
+                            hit_ix += 1u64
                         }
                     }
                 }

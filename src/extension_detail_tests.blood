@@ -432,6 +432,10 @@ test "detail Enter runs actions, opens one link directly, or opens the action/li
     ed_step(app6, mut w, mut shell)
     assert ext_detail_link_count(app6.state.ext_views.views[0u64]) == 20u64
     assert target_action_count(app6.state.ext_views.views[0u64]) == 20u64
+    // The cap is for the menu only: links past the 20th are still clickable.
+    assert ext_detail_link_action_at(app6.state.ext_views.views[0u64], 20u64) is .Some { .. }
+    assert target_action_at(app6.state.ext_views.views[0u64], 20u64) is .Some { .. }
+    assert target_action_at(app6.state.ext_views.views[0u64], 24u64) is .Some { .. }
 }
 
 
@@ -675,4 +679,47 @@ test "detail links are clickable over the painted text" {
     w.input_with(mut app, .Up { x: hit_x, y: hit_y }, draw_launcher, on_launcher_msg)
     assert ed_has_pending_open(app, "https://click.example/page")
     assert app.state.mode is .Search
+}
+
+test "detail links past the menu cap stay clickable and form bodies drop the cache" {
+    let md = "# Links\n\n"
+    for i in 0..21u64 {
+        md.push("[L${i}](https://e.example/${i}) ")
+    }
+    let app = ed_app()
+    let _ = ed_open_detail(mut app, md, [], [])
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, SETTINGS_H_PT)
+    let shell = ui.FakeShell {}
+    ed_step(app, mut w, mut shell)
+    let fb = ed_encode(w)
+    let bytes = w.slab.v.decl.bytes.view_of()
+    let hit_x: f32 = -1.0
+    let hit_y: f32 = -1.0
+    for i in 0..fb.runs.len() {
+        let r = fb.runs[i]
+        if r.rgba[3] == 0u8 { continue }
+        let off = r.byte_off.to_u64()
+        let len = r.byte_len.to_u64()
+        let txt = std.text.from_utf8_lossy(bytes[off..off + len])
+        if txt == "L20" {
+            let rect = std.simd.f32x4.to_array(r.rect)
+            hit_x = rect[0u64] + rect[2u64] * 0.5
+            hit_y = rect[1u64] + rect[3u64] * 0.5
+        }
+    }
+    assert hit_x > 0.0 && hit_y > 0.0
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, ui.OutlineText {}, draw_launcher)
+    w.input_with(mut app, .Move { x: hit_x, y: hit_y }, draw_launcher, on_launcher_msg)
+    w.input_with(mut app, .Down { x: hit_x, y: hit_y }, draw_launcher, on_launcher_msg)
+    w.input_with(mut app, .Up { x: hit_x, y: hit_y }, draw_launcher, on_launcher_msg)
+    assert ed_has_pending_open(app, "https://e.example/20")
+
+    let app2 = ed_app()
+    let _ = ed_open_detail(mut app2, "# Body\n\nText.", [], [])
+    ed_step(app2, mut w, mut shell)
+    assert app2.state.ext_views.views[0u64].detail_cache != 0u64
+    app2.state.ext_views.views[0u64].set_body(.Form { id: "f", fields: [], submit_title: "Save" })
+    assert app2.state.ext_views.views[0u64].detail_cache == 0u64
+    assert app2.state.ext_views.views[0u64].detail_doc is .None
 }
