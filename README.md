@@ -13,6 +13,15 @@ A dead-fast, native-feeling macOS application launcher written in [Blood](https:
 - **Auto-updates (`bsparkle`):** Pure-Blood HTTPS/TLS updater with inline Liquid Glass progress and install controls in Settings and the menu bar, verified with Ed25519 signatures (`update.json`), streaming SHA-256, and `SecStaticCode` Team ID checks, with atomic APFS swaps and automatic Touch ID/admin elevation when needed.
 - **Accessory process:** Runs with `LSUIElement = true` (no Dock icon), an optional macOS menu bar icon (`Open Heme`, `Settings…`, `Check for Updates…`, `Quit Heme`), direct `NSWorkspace` / `NSRunningApplication` launching (no `/usr/bin/open` fork/exec), and `SMAppService` launch-at-login.
 
+## Extensions
+
+An extension is a folder in `~/.config/heme/extensions/` with an `extension.toml` manifest and some code. It adds commands to search, and each command can show a list, a detail page or a form that Heme draws itself. Write one in Lua (built in, nothing to install), TypeScript (Bun, Node or Deno) or as any executable.
+
+- **Get started:** [docs/extensions.md](docs/extensions.md) goes from an empty folder to a working command. The [protocol](docs/extensions/protocol.md) and the [Lua API](docs/extensions/lua.md) have their own pages.
+- **Examples:** [bookmarks in Lua](examples/lua-bookmarks), [GitHub search in TypeScript](examples/typescript-github) and [unit conversion in Blood](examples/blood-units).
+- **Trust:** an extension runs with your full access to files and apps. There is no sandbox, so a new one stays off until you turn it on in **Settings → Extensions**.
+- **Cost:** each extension is a separate process that starts when you open one of its commands and stops after 5 idle minutes. A crash or hang shows an error and leaves Heme running.
+
 ## Requirements
 
 - macOS 15+ on Apple Silicon (`arm64`)
@@ -26,8 +35,11 @@ blood pkg lock     # verify & lock dependencies
 blood check        # typecheck & ownership check
 blood test         # unit, macOS bridge, and headless UI tests (incl. 0-alloc warm frame)
 blood lint         # soundness, style, and dead-code lints
-blood bench        # 250-app fuzzy+frecency latency benchmarks
+blood bench        # search, list filter and Markdown latency benchmarks
+scripts/test-extensions.sh  # end-to-end extension tests against a release build
 ```
+
+The end-to-end tests also run the TypeScript example on Bun, Node 22.18+ and Deno, so all three must be on `PATH`.
 
 ## Build & Run `.app` Bundle
 
@@ -103,10 +115,12 @@ Required GitHub Actions secrets:
 | `⌥ Space` | Summon / dismiss Heme (configurable) |
 | `↓` / `Ctrl+N` / `Tab` | Next result |
 | `↑` / `Ctrl+P` / `Shift+Tab` | Previous result |
-| `↵` | Launch or focus selected app |
-| `⌘↵` | Reveal selected app in Finder |
+| `↵` | Launch or focus selected app, open a command, or run an item's first action |
+| `⌘↵` | Reveal selected app in Finder; run an item's second action; submit a form |
+| `⌘K` | Show the actions of the selected extension item or page |
+| `⌘R` | Retry a failed extension request, or reload an extension that changed |
 | `⌘1`–`⌘9` | Launch visible result #1–#9 immediately |
-| `Esc` | Cancel recording → exit Settings → clear query → dismiss & restore focus |
+| `Esc` | Cancel recording → exit Settings → clear query → back one extension view → dismiss & restore focus |
 | `⌘,` | Toggle inline Settings view |
 | `⌘Q` | Quit Heme |
 
@@ -137,3 +151,10 @@ Frecency data is persisted at `~/Library/Application Support/heme/frecency.json`
 5. Click outside the overlay — confirm it dismisses without stealing focus from the clicked window.
 6. Press `⌘,` — test hotkey recording, `System`/`Dark`/`Light` theme switching, and Launch at Login (`SMAppService`), then restart `Heme.app` to confirm persistence.
 7. Copy a dummy `.app` into `~/Applications` and delete it — confirm the index refreshes live within ~1 second.
+8. Copy the three [examples](examples) into `~/.config/heme/extensions/` (build `blood-units` first) and turn them on in **Settings → Extensions**. Open each by name and by keyword, on a normal Space and over a fullscreen app.
+9. Type quickly in **Search GitHub Repositories** — confirm no flicker and no stale rows.
+10. Press `Esc` through nested extension views — confirm each step goes back one view and focus returns to the previous app.
+11. With VoiceOver on, read an extension list, a detail page and a form.
+12. Run an extension that calls `osascript` against another app — confirm macOS asks for permission on Heme's behalf. If it is refused without asking, add `NSAppleEventsUsageDescription` to `packaging/Info.plist.in`.
+13. Focus a password field in an extension form, then click another app — confirm secure keyboard entry turns on and off again (`ioreg -l -w 0 | grep SecureInput`).
+14. Update Heme through the built-in updater — confirm extensions still start.
