@@ -41,8 +41,25 @@ priv fn form_error_text(state: ExtFormState) -> str {
     out
 }
 
+priv fn test_state(data: ExtViewData) -> Option<ExtFormState> {
+    match data {
+        .Form { id, fields, submit_title } => .Some(ExtFormState.from_form(id, fields, submit_title))
+        _ => .None
+    }
+}
+
+priv fn test_apply(data: ExtViewData, mut state: ExtFormState) -> bool {
+    match data {
+        .Form { id, fields, submit_title } => {
+            state.apply_form(id, fields, submit_title)
+            true
+        }
+        _ => false
+    }
+}
+
 test "form state starts on first field and focus wraps, including empty forms" {
-    let state = ExtFormState.from_view(sample_form()) ?? assert false
+    let state = test_state(sample_form()) ?? assert false
     assert state.form_id == "issue"
     assert state.submit_title == "Save"
     assert state.fields.len() == 5u64
@@ -68,10 +85,7 @@ test "form state starts on first field and focus wraps, including empty forms" {
     assert !state.focus_index(5u64)
     assert state.focused == 3u64
 
-    let other: ExtViewData = .List { items: [], placeholder: "", empty: "", truncated: false }
-    assert ExtFormState.from_view(other) is .None
-
-    let empty = ExtFormState.from_view(test_form_data("empty", [])) ?? assert false
+    let empty = test_state(test_form_data("empty", [])) ?? assert false
     assert empty.focused == 0u64
     assert empty.fields.is_empty()
     empty.focus_next()
@@ -85,7 +99,7 @@ test "form state starts on first field and focus wraps, including empty forms" {
 }
 
 test "form edits apply by kind, clear errors, disarm discard and refuse while submitting" {
-    let state = ExtFormState.from_view(sample_form()) ?? assert false
+    let state = test_state(sample_form()) ?? assert false
     let bad = state.try_submit()
     assert bad is .Invalid { first: 0u64 }
     assert state.focused == 0u64
@@ -108,19 +122,14 @@ test "form edits apply by kind, clear errors, disarm discard and refuse while su
     assert state.set_text(0u64, "Ada")
     assert state.fields[0].value == ExtFieldValue.Text("Ada")
     assert state.fields[0].error.is_empty()
-    assert state.fields[0].touched && state.fields[0].changed
     assert state.set_text(1u64, "More")
-    assert state.fields[1].changed
     assert state.set_text(2u64, "   ")
     assert state.fields[2].value == ExtFieldValue.Text("   ")
-    assert state.fields[2].changed
     assert state.toggle(3u64)
     assert state.fields[3].value == ExtFieldValue.Checked(true)
-    assert state.fields[3].touched && state.fields[3].changed
     assert state.choose_option(4u64, 1u64)
     assert state.fields[4].value == ExtFieldValue.Text("feature")
     assert state.fields[4].selected == .Some(1u64)
-    assert state.fields[4].touched && state.fields[4].changed
 
     assert state.escape() is .Confirm
     assert state.discard_armed
@@ -132,7 +141,7 @@ test "form edits apply by kind, clear errors, disarm discard and refuse while su
     assert !state.discard_armed
     assert state.escape() is .Confirm
     assert state.escape() is .Leave
-    let clean = ExtFormState.from_view(sample_form()) ?? assert false
+    let clean = test_state(sample_form()) ?? assert false
     assert clean.set_text(1u64, "Changed")
     assert clean.has_changes()
     assert clean.escape() is .Confirm
@@ -182,7 +191,7 @@ test "required validation trims text, keeps password exact, checks checkbox and 
         test_form_field("pick", "Pick", .Select, Option<ExtFieldValue>.None, true, "", options),
         test_form_field("optional_pick", "Optional pick", .Select, Option<ExtFieldValue>.None, false, "", [ExtOption { value: "a", title: "A" }]),
     ]
-    let state = ExtFormState.from_view(test_form_data("validate", fields)) ?? assert false
+    let state = test_state(test_form_data("validate", fields)) ?? assert false
     state.set_text(0u64, "  \t ")
     state.set_text(1u64, "\n  ")
     state.set_text(2u64, "hunter2")
@@ -223,7 +232,7 @@ test "required validation trims text, keeps password exact, checks checkbox and 
     let optional_only: Vec<ExtField> = [
         test_form_field("maybe", "Maybe", .Select, Option<ExtFieldValue>.None, false, "", [ExtOption { value: "a", title: "A" }]),
     ]
-    let fresh = ExtFormState.from_view(test_form_data("optional", optional_only)) ?? assert false
+    let fresh = test_state(test_form_data("optional", optional_only)) ?? assert false
     match fresh.try_submit() {
         .Send { values } => {
             assert values.len() == 1u64
@@ -237,7 +246,7 @@ test "required validation trims text, keeps password exact, checks checkbox and 
     let bad_select: Vec<ExtField> = [
         test_form_field("pick", "Pick", .Select, Option<ExtFieldValue>.None, true, "", [ExtOption { value: "x", title: "X" }]),
     ]
-    let guard = ExtFormState.from_view(test_form_data("guard", bad_select)) ?? assert false
+    let guard = test_state(test_form_data("guard", bad_select)) ?? assert false
     guard.fields[0].selected = .Some(4u64)
     assert guard.try_submit() is .Invalid { first: 0u64 }
     assert guard.fields[0].error == "Pick is required"
@@ -251,7 +260,7 @@ priv fn form_two_errors() -> ExtFormState {
         test_form_field("c", "C", .Text, Option<ExtFieldValue>.Some(.Text("ok")), false, "taken", []),
         test_form_field("s", "S", .Select, Option<ExtFieldValue>.None, true, "", options),
     ]
-    ExtFormState.from_view(test_form_data("two", fields)) ?? assert false
+    test_state(test_form_data("two", fields)) ?? assert false
 }
 
 test "required submit reports every missing required field and focuses only the first" {
@@ -285,7 +294,7 @@ test "apply_reply keeps typed values by id, overrides explicit values, handles r
         test_form_field("c", "C", .Select, Option<ExtFieldValue>.None, false, "", options),
         test_form_field("d", "D", .Text, Option<ExtFieldValue>.Some(.Text("init d")), false, "", []),
     ]
-    let state = ExtFormState.from_view(test_form_data("same", original_fields)) ?? assert false
+    let state = test_state(test_form_data("same", original_fields)) ?? assert false
     assert state.set_text(0u64, "typed a")
     assert state.toggle(1u64)
     assert state.choose_option(2u64, 1u64)
@@ -305,23 +314,19 @@ test "apply_reply keeps typed values by id, overrides explicit values, handles r
         test_form_field("b", "B", .Checkbox, Option<ExtFieldValue>.Some(.Checked(false)), false, "", []),
         test_form_field("d", "D", .Multiline, Option<ExtFieldValue>.None, false, "", []),
     ]
-    assert state.apply_reply(test_form_data("same", reply_fields))
+    assert test_apply(test_form_data("same", reply_fields), mut state)
     assert !state.submitting
     assert !state.discard_armed
     assert state.fields.len() == 4u64
     assert state.fields[0].id == "c"
     assert state.fields[0].value == ExtFieldValue.Text("y")
     assert state.fields[0].selected == .Some(0u64)
-    assert state.fields[0].touched && state.fields[0].changed
     assert state.fields[1].id == "new"
     assert state.fields[1].value == ExtFieldValue.Text("added")
     assert state.fields[1].error == "New is broken"
-    assert !state.fields[1].touched && !state.fields[1].changed
     assert state.fields[2].value == ExtFieldValue.Checked(false)
-    assert !state.fields[2].touched && !state.fields[2].changed
     assert state.fields[3].kind is .Multiline
     assert state.fields[3].value == ExtFieldValue.Text("")
-    assert !state.fields[3].touched && !state.fields[3].changed
     assert state.focused == 1u64
 
     // Removing field a and editing new clears its error; reply fields with no value keep typed text.
@@ -338,7 +343,7 @@ test "apply_reply keeps typed values by id, overrides explicit values, handles r
         test_form_field("d", "D", .Multiline, Option<ExtFieldValue>.None, false, "", []),
     ]
     assert state.focus_index(0u64)
-    assert state.apply_reply(test_form_data("same", clear_fields))
+    assert test_apply(test_form_data("same", clear_fields), mut state)
     assert !state.submitting
     assert state.fields[0].value == ExtFieldValue.Text("y")
     assert state.fields[1].value == ExtFieldValue.Text("fixed")
@@ -351,14 +356,14 @@ test "apply_reply with a new id starts a new form and focuses the first error or
     let old_fields: Vec<ExtField> = [
         test_form_field("old", "Old", .Text, Option<ExtFieldValue>.None, false, "", []),
     ]
-    let state = ExtFormState.from_view(test_form_data("first", old_fields)) ?? assert false
+    let state = test_state(test_form_data("first", old_fields)) ?? assert false
     state.set_text(0u64, "typed")
     assert state.try_submit() is .Send { .. }
     let new_fields: Vec<ExtField> = [
         test_form_field("a", "A", .Text, Option<ExtFieldValue>.Some(.Text("fresh")), false, "", []),
         test_form_field("b", "B", .Text, Option<ExtFieldValue>.None, false, "Bad B", []),
     ]
-    assert state.apply_reply(test_form_data("second", new_fields))
+    assert test_apply(test_form_data("second", new_fields), mut state)
     assert state.form_id == "second"
     assert !state.submitting
     assert state.fields.len() == 2u64
@@ -371,11 +376,9 @@ test "apply_reply with a new id starts a new form and focuses the first error or
     let clean_fields: Vec<ExtField> = [
         test_form_field("z", "Z", .Text, Option<ExtFieldValue>.Some(.Text("z")), false, "", []),
     ]
-    assert state.apply_reply(test_form_data("third", clean_fields))
+    assert test_apply(test_form_data("third", clean_fields), mut state)
     assert state.form_id == "third"
     assert state.focused == 0u64
-    assert state.apply_reply(.Detail { markdown: "", metadata: [], actions: [] }) == false
-    assert state.form_id == "third"
 }
 
 test "apply_reply select removes unavailable chosen and initial options cleanly" {
@@ -386,30 +389,27 @@ test "apply_reply select removes unavailable chosen and initial options cleanly"
     let fields: Vec<ExtField> = [
         test_form_field("sel", "Sel", .Select, Option<ExtFieldValue>.Some(.Text("a")), false, "", old_opts),
     ]
-    let state = ExtFormState.from_view(test_form_data("sel", fields)) ?? assert false
+    let state = test_state(test_form_data("sel", fields)) ?? assert false
     assert state.choose_option(0u64, 1u64)
     assert state.fields[0].value == ExtFieldValue.Text("b")
     let only_a: Vec<ExtOption> = [ExtOption { value: "a", title: "A" }]
     let reply1: Vec<ExtField> = [test_form_field("sel", "Sel", .Select, Option<ExtFieldValue>.None, false, "", only_a)]
-    assert state.apply_reply(test_form_data("sel", reply1))
+    assert test_apply(test_form_data("sel", reply1), mut state)
     assert state.fields[0].value == ExtFieldValue.Text("")
     assert state.fields[0].selected is .None
     assert state.fields[0].initial == ExtFieldValue.Text("a")
-    assert state.fields[0].changed
     let no_opts: Vec<ExtOption> = [ExtOption { value: "c", title: "C" }]
     let reply2: Vec<ExtField> = [test_form_field("sel", "Sel", .Select, Option<ExtFieldValue>.None, false, "", no_opts)]
-    assert state.apply_reply(test_form_data("sel", reply2))
+    assert test_apply(test_form_data("sel", reply2), mut state)
     assert state.fields[0].value == ExtFieldValue.Text("")
     assert state.fields[0].initial == ExtFieldValue.Text("")
-    assert !state.fields[0].changed
     // Explicit reply value selects the matching option index.
     let reply3: Vec<ExtField> = [
         test_form_field("sel", "Sel", .Select, Option<ExtFieldValue>.Some(.Text("c")), false, "", [ExtOption { value: "c", title: "C" }]),
     ]
-    assert state.apply_reply(test_form_data("sel", reply3))
+    assert test_apply(test_form_data("sel", reply3), mut state)
     assert state.fields[0].value == ExtFieldValue.Text("c")
     assert state.fields[0].selected == .Some(0u64)
-    assert !state.fields[0].changed
 }
 
 test "form key rule: Cmd+Enter submits everywhere, Enter is newline only in multiline, Space toggles only checkbox" {
@@ -432,7 +432,13 @@ test "form key rule: Cmd+Enter submits everywhere, Enter is newline only in mult
     }
 }
 
-priv fn field_change_op(op: ui.FieldOperation, anchor: u64, caret: u64, text: str) -> ui.FieldChange {
+priv fn masked_new(real: str) -> ui.TextField {
+    let f = ui.TextField {}
+    f.set(masked_bullets(real))
+    f
+}
+
+priv fn masked_change(op: ui.FieldOperation, anchor: u64, caret: u64, text: str) -> ui.FieldChange {
     ui.FieldChange {
         operation: op
         selection: ui.FieldSelection { anchor, caret }
@@ -440,116 +446,125 @@ priv fn field_change_op(op: ui.FieldOperation, anchor: u64, caret: u64, text: st
     }
 }
 
-priv fn masked_event(m: MaskedText, op: MaskedEditOp, anchor: u64, caret: u64, text: str) -> MaskedText {
-    let result = m.apply_edit(op, MaskedSelection { anchor, caret }, text)
-    result.text
+test "masked change maps typing, deletion, word delete, selection replacement, paste, emoji, combining accents and IME through a real TextField" {
+    // typing at start, middle and end
+    let f = masked_new("bc")
+    f.select(0u64, 0u64)
+    let real = apply_masked_change(mut f, "bc", masked_change(.Type, 0u64, 0u64, "a"))
+    assert real == "abc" && f.value == "•••" && f.selection.caret == 3u64
+    let f = masked_new("ac")
+    f.select(3u64, 3u64)
+    let real = apply_masked_change(mut f, "ac", masked_change(.Type, 3u64, 3u64, "b"))
+    assert real == "abc" && f.value == "•••" && f.selection.caret == 6u64
+    let f = masked_new("ab")
+    f.select(6u64, 6u64)
+    let real = apply_masked_change(mut f, "ab", masked_change(.Type, 6u64, 6u64, "c"))
+    assert real == "abc" && f.value == "•••" && f.selection.caret == 9u64
+
+    // delete backwards and forwards
+    let f = masked_new("abc")
+    f.select(9u64, 9u64)
+    let real = apply_masked_change(mut f, "abc", masked_change(.Backspace, 9u64, 9u64, ""))
+    assert real == "ab" && f.value == "••" && f.selection.caret == 6u64
+    let f = masked_new("abc")
+    f.select(3u64, 3u64)
+    let real = apply_masked_change(mut f, "abc", masked_change(.ForwardDelete, 3u64, 3u64, ""))
+    assert real == "ac" && f.value == "••" && f.selection.caret == 3u64
+
+    // word delete arrives as a selection range from TextField
+    let f = masked_new("hello world")
+    f.select(18u64, 33u64)
+    let real = apply_masked_change(mut f, "hello world", masked_change(.Backspace, 18u64, 33u64, ""))
+    assert real == "hello " && f.value == "••••••" && f.selection.caret == 18u64
+    let f = masked_new("hello world")
+    f.select(33u64, 18u64)
+    let real = apply_masked_change(mut f, "hello world", masked_change(.ForwardDelete, 33u64, 18u64, ""))
+    assert real == "hello " && f.value == "••••••" && f.selection.caret == 18u64
+
+    // replace selection and select-all + type
+    let f = masked_new("hello")
+    f.select(3u64, 12u64)
+    let real = apply_masked_change(mut f, "hello", masked_change(.Type, 3u64, 12u64, "X"))
+    assert real == "hXo" && f.value == "•••" && f.selection.caret == 6u64
+    let f = masked_new("secret")
+    f.select(0u64, 18u64)
+    let real = apply_masked_change(mut f, "secret", masked_change(.Type, 0u64, 18u64, "n"))
+    assert real == "n" && f.value == "•" && f.selection.caret == 3u64
+
+    // paste multiple characters and pasted literal bullets
+    let f = masked_new("ab")
+    f.select(3u64, 3u64)
+    let real = apply_masked_change(mut f, "ab", masked_change(.Paste, 3u64, 3u64, "XYZ"))
+    assert real == "aXYZb" && f.value == "•••••" && f.selection.caret == 12u64
+    let f = masked_new("ab")
+    f.select(3u64, 3u64)
+    let real = apply_masked_change(mut f, "ab", masked_change(.Paste, 3u64, 3u64, "••"))
+    assert real == "a••b" && f.value == "••••" && f.selection.caret == 9u64
+
+    // emoji, ZWJ family and combining accent preserve clusters
+    let f = masked_new("a")
+    f.select(3u64, 3u64)
+    let real = apply_masked_change(mut f, "a", masked_change(.Type, 3u64, 3u64, "😀"))
+    assert real == "a😀" && f.value == "••" && f.selection.caret == 6u64
+    let f = masked_new("")
+    f.select(0u64, 0u64)
+    let real = apply_masked_change(mut f, "", masked_change(.Type, 0u64, 0u64, "👨‍👩‍👧"))
+    assert real == "👨‍👩‍👧" && f.value == "•" && f.selection.caret == 3u64
+    let f = masked_new("e")
+    f.select(3u64, 3u64)
+    let real = apply_masked_change(mut f, "e", masked_change(.Type, 3u64, 3u64, "\u{0301}"))
+    assert real == "e\u{0301}" && f.value == "•" && f.selection.caret == 3u64
+
+    // IME commit goes through the same cleaned insert path
+    let f = masked_new("ab")
+    f.select(3u64, 3u64)
+    let real = apply_masked_change(mut f, "ab", masked_change(.Commit, 3u64, 3u64, "é"))
+    assert real == "aéb" && f.value == "•••" && f.selection.caret == 6u64
+    let f = masked_new("x")
+    f.select(3u64, 3u64)
+    let real = apply_masked_change(mut f, "x", masked_change(.Commit, 3u64, 3u64, "日本"))
+    assert real == "x日本" && f.value == "•••" && f.selection.caret == 9u64
+
+    // cut removes the selection in real and keeps bullets on display
+    let f = masked_new("hello")
+    f.select(3u64, 12u64)
+    let real = apply_masked_change(mut f, "hello", masked_change(.Cut, 3u64, 12u64, ""))
+    assert real == "ho" && f.value == "••" && f.selection.caret == 3u64
 }
 
-test "masked text maps edits by grapheme for typing, deletion, word delete, selection replacement, paste and IME" {
-    let start = masked_event(MaskedText.new("bc"), .Insert, 0u64, 0u64, "a")
-    assert start.reveal() == "abc"
-    assert start.display() == "•••"
-    let mid_result = MaskedText.new("ac").apply_edit(.Insert, MaskedSelection { anchor: 3u64, caret: 3u64 }, "b")
-    assert mid_result.text.reveal() == "abc"
-    assert mid_result.display == "•••"
-    assert mid_result.caret == 6u64
-    let end_result = MaskedText.new("ab").apply_edit(.Insert, MaskedSelection { anchor: 6u64, caret: 6u64 }, "c")
-    assert end_result.text.reveal() == "abc"
-    assert end_result.caret == 9u64
+test "masked change treats pasted newlines and tabs like every other field, ignores undo/redo, and respects a stale basis" {
+    let f = masked_new("ab")
+    f.select(3u64, 3u64)
+    let real = apply_masked_change(mut f, "ab", masked_change(.Paste, 3u64, 3u64, "x\ny\t"))
+    assert real == "ax y b" && f.value == "••••••" && f.selection.caret == 15u64
 
-    let back = MaskedText.new("abc").apply_edit(.DeleteBackward, MaskedSelection { anchor: 9u64, caret: 9u64 }, "")
-    assert back.text.reveal() == "ab"
-    assert back.caret == 6u64
-    assert back.display == "••"
-    let fwd = MaskedText.new("abc").apply_edit(.DeleteForward, MaskedSelection { anchor: 3u64, caret: 3u64 }, "")
-    assert fwd.text.reveal() == "ac"
-    assert fwd.caret == 3u64
-    assert fwd.display == "••"
+    // A stale basis makes TextField.apply_change return .Pass; nothing changes.
+    let f = masked_new("abc")
+    f.select(3u64, 3u64)
+    let stale = ui.FieldChange {
+        operation: .Type
+        selection: ui.FieldSelection { anchor: 3u64, caret: 3u64 }
+        text: "X"
+        basis: .Some(f.rev + 7u64)
+    }
+    let real = apply_masked_change(mut f, "abc", stale)
+    assert real == "abc" && f.value == "•••" && f.selection.caret == 3u64
 
-    let word = MaskedText.new("hello world").apply_edit(.DeleteBackward, MaskedSelection { anchor: 18u64, caret: 33u64 }, "")
-    assert word.text.reveal() == "hello "
-    assert word.caret == 18u64
-    let word_fwd = MaskedText.new("hello world").apply_edit(.DeleteForward, MaskedSelection { anchor: 18u64, caret: 33u64 }, "")
-    assert word_fwd.text.reveal() == "hello "
+    // Undo and Redo are ignored; the masked field has undo off.
+    let f = masked_new("abc")
+    f.select(9u64, 9u64)
+    let edited = apply_masked_change(mut f, "abc", masked_change(.Type, 9u64, 9u64, "d"))
+    assert edited == "abcd" && f.value == "••••"
+    let after_undo = apply_masked_change(mut f, edited, masked_change(.Undo, 12u64, 12u64, ""))
+    assert after_undo == "abcd" && f.value == "••••" && f.selection.caret == 12u64
+    let after_redo = apply_masked_change(mut f, after_undo, masked_change(.Redo, 12u64, 12u64, ""))
+    assert after_redo == "abcd" && f.value == "••••"
 
-    let replaced = MaskedText.new("hello").apply_edit(.Insert, MaskedSelection { anchor: 3u64, caret: 12u64 }, "X")
-    assert replaced.text.reveal() == "hXo"
-    assert replaced.display == "•••"
-    assert replaced.caret == 6u64
-    let all = MaskedText.new("secret").apply_edit(.Insert, MaskedSelection { anchor: 0u64, caret: 18u64 }, "n")
-    assert all.text.reveal() == "n"
-    assert all.display == "•"
-    assert all.caret == 3u64
-
-    let pasted = MaskedText.new("ab").apply_edit(.Insert, MaskedSelection { anchor: 3u64, caret: 3u64 }, "pasted")
-    assert pasted.text.reveal() == "apastedb"
-    assert pasted.display == "••••••••"
-    assert pasted.caret == 21u64
-    let pasted_bullet = MaskedText.new("ab").apply_edit(.Insert, MaskedSelection { anchor: 3u64, caret: 3u64 }, "••")
-    assert pasted_bullet.text.reveal() == "a••b"
-    assert pasted_bullet.display == "••••"
-    assert pasted_bullet.caret == 9u64
-
-    let emoji = MaskedText.new("a").apply_edit(.Insert, MaskedSelection { anchor: 3u64, caret: 3u64 }, "😀")
-    assert emoji.text.reveal() == "a😀"
-    assert emoji.display == "••"
-    assert emoji.caret == 6u64
-    let family = MaskedText.new("").apply_edit(.Insert, MaskedSelection { anchor: 0u64, caret: 0u64 }, "👨‍👩‍👧")
-    assert family.text.reveal() == "👨‍👩‍👧"
-    assert family.display == "•"
-    assert family.caret == 3u64
-    let accent = MaskedText.new("e").apply_edit(.Insert, MaskedSelection { anchor: 3u64, caret: 3u64 }, "\u{0301}")
-    assert accent.text.reveal() == "e\u{0301}"
-    assert accent.display == "•"
-    assert accent.caret == 3u64
-
-    let ime = MaskedText.new("x").apply_edit(.Insert, MaskedSelection { anchor: 3u64, caret: 3u64 }, "日本")
-    assert ime.text.reveal() == "x日本"
-    assert ime.display == "•••"
-    let committed = MaskedText.new("ab").apply_change(field_change_op(.Commit, 3u64, 3u64, "é"))
-    assert committed.text.reveal() == "aéb"
-    assert committed.display == "•••"
-    let undo = MaskedText.new("abc").apply_change(field_change_op(.Undo, 9u64, 9u64, ""))
-    assert undo.text.reveal() == "abc"
-    let redo = MaskedText.new("abc").apply_change(field_change_op(.Redo, 9u64, 9u64, ""))
-    assert redo.text.reveal() == "abc"
-    // FieldChange Type/Cut/Paste adapters.
-    let typed = MaskedText.new("").apply_change(field_change_op(.Type, 0u64, 0u64, "hi"))
-    assert typed.text.reveal() == "hi"
-    let cut = MaskedText.new("hello").apply_change(field_change_op(.Cut, 3u64, 12u64, ""))
-    assert cut.text.reveal() == "ho"
-}
-
-test "masked text display-diff fallback handles typing, deletions, word delete, replacement, paste bullets, emoji and accents" {
-    assert MaskedText.new("bc").apply_display_edit("a••", 1u64, MaskedSelection { anchor: 0u64, caret: 0u64 }).reveal() == "abc"
-    assert MaskedText.new("ac").apply_display_edit("•b•", 4u64, MaskedSelection { anchor: 3u64, caret: 3u64 }).reveal() == "abc"
-    assert MaskedText.new("ab").apply_display_edit("••c", 7u64, MaskedSelection { anchor: 6u64, caret: 6u64 }).reveal() == "abc"
-    assert MaskedText.new("abc").apply_display_edit("••", 6u64, MaskedSelection { anchor: 9u64, caret: 9u64 }).reveal() == "ab"
-    assert MaskedText.new("abc").apply_display_edit("••", 3u64, MaskedSelection { anchor: 3u64, caret: 3u64 }).reveal() == "ac"
-    assert MaskedText.new("hello world").apply_display_edit("••••••", 18u64, MaskedSelection { anchor: 33u64, caret: 33u64 }).reveal() == "hello "
-    assert MaskedText.new("hello world").apply_display_edit("••••••", 18u64, MaskedSelection { anchor: 18u64, caret: 18u64 }).reveal() == "hello "
-    assert MaskedText.new("hello").apply_display_edit("•X•", 4u64, MaskedSelection { anchor: 3u64, caret: 12u64 }).reveal() == "hXo"
-    assert MaskedText.new("secret").apply_display_edit("n", 1u64, MaskedSelection { anchor: 0u64, caret: 18u64 }).reveal() == "n"
-    assert MaskedText.new("ab").apply_display_edit("•pasted•", 9u64, MaskedSelection { anchor: 3u64, caret: 3u64 }).reveal() == "apastedb"
-    assert MaskedText.new("ab").apply_display_edit("••••", 9u64, MaskedSelection { anchor: 3u64, caret: 3u64 }).reveal() == "a••b"
-    assert MaskedText.new("a").apply_display_edit("•😀", 7u64, MaskedSelection { anchor: 3u64, caret: 3u64 }).reveal() == "a😀"
-    assert MaskedText.new("e").apply_display_edit("•é", 5u64, MaskedSelection { anchor: 3u64, caret: 3u64 }).reveal() == "eé"
-}
-
-test "masked text never shows or interpolates the real value" {
-    let secret = MaskedText.new("hunter2")
-    assert secret.matches("hunter2")
-    assert !secret.is_empty()
-    assert secret.grapheme_count() == 7u64
-    assert secret.display() == "•••••••"
-    let shown = "${secret}"
-    assert shown == "<REDACTED>"
-    assert !shown.contains("hunter2")
-    assert !std.text.contains("value ${secret} rejected", "hunter2")
-    let same = MaskedText.new("hunter2")
-    let other = MaskedText.new("other")
-    assert secret == same
-    assert secret != other
+    // Selecting and copying from a masked field only ever exposes bullets.
+    let f = masked_new("hunter2")
+    f.select_all()
+    assert f.selected() == "•••••••"
+    assert !f.selected().contains("hunter2")
 }
 
 test "submit request JSON encodes every field kind including empty select choice" {
@@ -570,7 +585,7 @@ test "submit request JSON encodes every field kind including empty select choice
             test_form_field("private", "Private", .Checkbox, Option<ExtFieldValue>.Some(.Checked(true)), false, "", []),
             test_form_field("kind", "Kind", .Select, Option<ExtFieldValue>.Some(.Text("bug")), true, "", [ExtOption { value: "bug", title: "Bug" }]),
         ]
-        let state = ExtFormState.from_view(test_form_data("issue", fields)) ?? assert false
+        let state = test_state(test_form_data("issue", fields)) ?? assert false
         state.set_text(1u64, "hunter2")
         match state.try_submit() {
             .Send { values } => {

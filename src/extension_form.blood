@@ -28,7 +28,6 @@ pub enum FormKeyAction {
 /// a plain Enter adds a line only inside a multiline field. Space toggles a
 /// checkbox and is passed through everywhere else.
 pub fn form_key_action(kind: ExtFieldKind, key: FormKey) -> FormKeyAction {
-    if key is .CmdEnter { return .Submit }
     match key {
         .Escape => return .Escape
         .Tab => return .NextField
@@ -68,8 +67,6 @@ pub struct ExtFormFieldState {
     pub initial: ExtFieldValue
     pub selected: Option<u64>
     pub error: str
-    pub touched: bool
-    pub changed: bool
 }
 
 pub struct ExtFormState {
@@ -131,8 +128,6 @@ priv fn fresh_field_state(field: ExtField) -> ExtFormFieldState {
         initial
         selected
         error: field.error.clone()
-        touched: false
-        changed: false
     }
 }
 
@@ -162,13 +157,6 @@ pub fn ExtFormState.from_form(id: str, fields: Vec<ExtField>, submit_title: str)
         focused: 0u64
         submitting: false
         discard_armed: false
-    }
-}
-
-pub fn ExtFormState.from_view(data: ExtViewData) -> Option<ExtFormState> {
-    match data {
-        .Form { id, fields, submit_title } => .Some(ExtFormState.from_form(id, fields, submit_title))
-        _ => .None
     }
 }
 
@@ -224,11 +212,7 @@ pub fn ExtFormState.set_text(mut state: ExtFormState, field: u64, text: str) -> 
     if state.submitting || field >= state.fields.len() { return false }
     let kind = state.fields[field].kind
     if kind is .Checkbox || kind is .Select { return false }
-    let next = ExtFieldValue.Text(text.clone())
-    let changed = next != state.fields[field].initial
-    state.fields[field].value = next
-    state.fields[field].changed = changed
-    state.fields[field].touched = true
+    state.fields[field].value = ExtFieldValue.Text(text.clone())
     state.fields[field].error = ""
     state.discard_armed = false
     true
@@ -241,12 +225,8 @@ pub fn ExtFormState.toggle(mut state: ExtFormState, field: u64) -> bool {
         .Checked(on) => on
         _ => false
     }
-    let next = ExtFieldValue.Checked(!current)
-    let changed = next != state.fields[field].initial
-    state.fields[field].value = next
-    state.fields[field].changed = changed
+    state.fields[field].value = ExtFieldValue.Checked(!current)
     state.fields[field].selected = .None
-    state.fields[field].touched = true
     state.fields[field].error = ""
     state.discard_armed = false
     true
@@ -256,12 +236,8 @@ pub fn ExtFormState.choose_option(mut state: ExtFormState, field: u64, index: u6
     if state.submitting || field >= state.fields.len() { return false }
     if !(state.fields[field].kind is .Select) { return false }
     if index >= state.fields[field].options.len() { return false }
-    let next = ExtFieldValue.Text(state.fields[field].options[index].value.clone())
-    let changed = next != state.fields[field].initial
-    state.fields[field].value = next
+    state.fields[field].value = ExtFieldValue.Text(state.fields[field].options[index].value.clone())
     state.fields[field].selected = .Some(index)
-    state.fields[field].changed = changed
-    state.fields[field].touched = true
     state.fields[field].error = ""
     state.discard_armed = false
     true
@@ -350,16 +326,6 @@ pub fn ExtFormState.submit_failed(mut state: ExtFormState) {
     state.submitting = false
 }
 
-pub fn ExtFormState.apply_reply(mut state: ExtFormState, data: ExtViewData) -> bool {
-    match data {
-        .Form { id, fields, submit_title } => {
-            state.apply_form(id, fields, submit_title)
-            true
-        }
-        _ => false
-    }
-}
-
 pub fn ExtFormState.apply_form(mut state: ExtFormState, id: str, fields: Vec<ExtField>, submit_title: str) {
     let same = state.form_id == id
     let old_fields = std.mem.take(mut state.fields)
@@ -399,8 +365,6 @@ pub fn ExtFormState.apply_form(mut state: ExtFormState, id: str, fields: Vec<Ext
             initial: old.initial.clone()
             selected: old.selected
             error: rf.error.clone()
-            touched: old.touched
-            changed: old.changed
         }
         match rf.value {
             .Some(supplied) => {
@@ -409,8 +373,6 @@ pub fn ExtFormState.apply_form(mut state: ExtFormState, id: str, fields: Vec<Ext
                 fs.value = value.clone()
                 fs.initial = value
                 fs.selected = selected
-                fs.touched = false
-                fs.changed = false
             }
             .None => {
                 if rf.kind is .Select {
@@ -432,7 +394,6 @@ pub fn ExtFormState.apply_form(mut state: ExtFormState, id: str, fields: Vec<Ext
                         fs.initial = .Text("")
                     }
                 }
-                fs.changed = fs.value != fs.initial
             }
         }
         new_fields.push(move fs)
@@ -484,61 +445,18 @@ pub fn ExtFormState.escape(mut state: ExtFormState) -> FormEscape {
 // ---------------------------------------------------------------------------
 // Password masking
 
-pub struct MaskedText {
-    priv value: str
-}
 
-impl std.Show for MaskedText {
-    fn show(_x: MaskedText, mut s: str) {
-        std.text.push(mut s, "<REDACTED>")
-    }
-}
-
-impl std.Eq for MaskedText {
-    fn eq(a: MaskedText, b: MaskedText) -> bool {
-        a.value == b.value
-    }
-}
-
-priv fn masked_copy(m: MaskedText) -> MaskedText {
-    MaskedText { value: m.value.clone() }
-}
-
-pub fn MaskedText.new(value: str) -> MaskedText {
-    MaskedText { value: value.clone() }
-}
-
-pub fn MaskedText.empty() -> MaskedText {
-    MaskedText { value: "" }
-}
-
-pub fn MaskedText.reveal(m: MaskedText) -> str {
-    m.value.clone()
-}
-
-pub fn MaskedText.matches(m: MaskedText, candidate: str) -> bool {
-    m.value == candidate
-}
-
-pub fn MaskedText.is_empty(m: MaskedText) -> bool {
-    m.value.is_empty()
-}
-
-pub fn MaskedText.grapheme_count(m: MaskedText) -> u64 {
-    std.text.grapheme_count(m.value)
-}
-
-pub fn MaskedText.display(m: MaskedText) -> str {
-    let out = std.text.Builder.with_capacity(std.text.grapheme_count(m.value) * PASSWORD_BULLET_BYTES)
+pub fn masked_bullets(real: str) -> str {
+    let out = std.text.Builder.with_capacity(std.text.grapheme_count(real) * PASSWORD_BULLET_BYTES)
     let at: u64 = 0u64
-    while at < m.value.len {
+    while at < real.len {
         out.push_str(PASSWORD_BULLET)
-        at = std.text.next_grapheme(m.value, at)
+        at = std.text.next_grapheme(real, at)
     }
     out.finish()
 }
 
-priv fn grapheme_byte_offset(s: str, index: u64) -> u64 {
+priv fn masked_grapheme_byte(s: str, index: u64) -> u64 {
     let at: u64 = 0u64
     let i: u64 = 0u64
     while i < index && at < s.len {
@@ -548,7 +466,7 @@ priv fn grapheme_byte_offset(s: str, index: u64) -> u64 {
     at
 }
 
-priv fn grapheme_index_at(s: str, byte_at: u64) -> u64 {
+priv fn masked_grapheme_index(s: str, byte_at: u64) -> u64 {
     if s.len == 0u64 || byte_at == 0u64 { return 0u64 }
     let limit = if byte_at > s.len { s.len } else { byte_at }
     let at: u64 = 0u64
@@ -562,19 +480,7 @@ priv fn grapheme_index_at(s: str, byte_at: u64) -> u64 {
     n
 }
 
-priv fn grapheme_slice(s: str, start: u64, end: u64) -> str {
-    if end <= start || s.len == 0u64 { return "" }
-    let total = std.text.grapheme_count(s)
-    let lo_g = if start > total { total } else { start }
-    let hi_g = if end > total { total } else { end }
-    if hi_g <= lo_g { return "" }
-    let lo = grapheme_byte_offset(s, lo_g)
-    let hi = grapheme_byte_offset(s, hi_g)
-    if hi <= lo { return "" }
-    s[lo..hi].clone()
-}
-
-priv fn snap_after_grapheme(s: str, at: u64) -> u64 {
+priv fn masked_snap_after(s: str, at: u64) -> u64 {
     if s.len == 0u64 || at == 0u64 { return 0u64 }
     if at >= s.len { return s.len }
     let pos: u64 = 0u64
@@ -587,185 +493,73 @@ priv fn snap_after_grapheme(s: str, at: u64) -> u64 {
     s.len
 }
 
-priv fn masked_splice(m: MaskedText, start_g: u64, end_g: u64, insert: str) -> MaskedText {
-    let real = m.value
+priv fn masked_real_splice(real: str, start_g: u64, end_g: u64, insert: str) -> str {
     let total = std.text.grapheme_count(real)
     let lo_g = if start_g > total { total } else { start_g }
     let hi_g = if end_g > total { total } else { end_g }
-    let lo = grapheme_byte_offset(real, lo_g)
-    let hi = grapheme_byte_offset(real, if hi_g > lo_g { hi_g } else { lo_g })
+    let lo = masked_grapheme_byte(real, lo_g)
+    let hi = if hi_g > lo_g { masked_grapheme_byte(real, hi_g) } else { lo }
     let out = ""
     std.text.reserve(mut out, real.len - (hi - lo) + insert.len)
     out.push(real[0u64..lo])
     out.push(insert)
     out.push(real[hi..real.len])
-    MaskedText { value: out }
+    out
 }
 
-@derive(Copy, Eq)
-pub struct MaskedSelection {
-    pub anchor: u64 = 0
-    pub caret: u64 = 0
-}
-
-pub fn MaskedSelection.start(s: MaskedSelection) -> u64 {
-    if s.anchor < s.caret { s.anchor } else { s.caret }
-}
-
-pub fn MaskedSelection.end(s: MaskedSelection) -> u64 {
-    if s.anchor > s.caret { s.anchor } else { s.caret }
-}
-
-@derive(Copy, Eq)
-pub enum MaskedEditOp {
-    Insert
-    DeleteBackward
-    DeleteForward
-    RemoveSelection
-    None
-}
-
-pub struct MaskedEditResult {
-    pub text: MaskedText
-    pub display: str
-    pub anchor: u64
-    pub caret: u64
-}
-
-priv fn display_byte_at_grapheme(display: str, g: u64) -> u64 {
-    grapheme_byte_offset(display, g)
-}
-
-pub fn MaskedText.apply_edit(m: MaskedText, op: MaskedEditOp, selection: MaskedSelection, text: str) -> MaskedEditResult {
-    let display = m.display()
-    let total = std.text.grapheme_count(m.value)
-    let g0 = grapheme_index_at(display, selection.start())
-    let g1 = grapheme_index_at(display, selection.end())
-    let lo_g = if g0 > total { total } else { g0 }
-    let hi_g = if g1 > total { total } else if g1 < g0 { g0 } else { g1 }
-    match op {
-        .Insert => {
-            if text.is_empty() {
-                let a = display_byte_at_grapheme(display, lo_g)
-                let b = display_byte_at_grapheme(display, hi_g)
-                return MaskedEditResult { text: masked_copy(m), display, anchor: a, caret: b }
-            }
-            let old_lo = grapheme_byte_offset(m.value, lo_g)
-            let next = masked_splice(m, lo_g, hi_g, text)
-            let raw_caret = old_lo + text.len
-            let snapped = snap_after_grapheme(next.value, raw_caret)
-            let caret_g = grapheme_index_at(next.value, snapped)
-            let next_display = next.display()
-            let caret = display_byte_at_grapheme(next_display, caret_g)
-            MaskedEditResult { text: next, display: next_display, anchor: caret, caret }
-        }
-        .DeleteBackward | .DeleteForward | .RemoveSelection => {
-            let lo: u64 = 0u64
-            let hi: u64 = 0u64
-            let remove = false
-            if lo_g != hi_g {
-                lo = lo_g
-                hi = hi_g
-                remove = true
-            } else if op is .DeleteBackward {
-                if lo_g > 0u64 {
-                    lo = lo_g - 1u64
-                    hi = lo_g
-                    remove = true
-                }
-            } else if op is .DeleteForward {
-                if lo_g < total {
-                    lo = lo_g
-                    hi = lo_g + 1u64
-                    remove = true
-                }
-            }
-            if !remove {
-                let at = display_byte_at_grapheme(display, lo_g)
-                return MaskedEditResult { text: masked_copy(m), display, anchor: at, caret: at }
-            }
-            let old_lo = grapheme_byte_offset(m.value, lo)
-            let next = masked_splice(m, lo, hi, "")
-            let snapped = snap_after_grapheme(next.value, old_lo)
-            let caret_g = grapheme_index_at(next.value, snapped)
-            let next_display = next.display()
-            let caret = display_byte_at_grapheme(next_display, caret_g)
-            MaskedEditResult { text: next, display: next_display, anchor: caret, caret }
-        }
-        .None => {
-            let a = display_byte_at_grapheme(display, lo_g)
-            let b = display_byte_at_grapheme(display, hi_g)
-            MaskedEditResult { text: masked_copy(m), display, anchor: a, caret: b }
-        }
+/// Applies one edit to a password field whose ui.TextField f holds one bullet per
+/// real grapheme. Returns the new real value and leaves f displaying bullets with the
+/// matching caret. Undo/Redo are ignored and a stale basis changes nothing.
+pub fn apply_masked_change(mut f: ui.TextField, real: str, change: ui.FieldChange) -> str {
+    if change.operation is .Undo || change.operation is .Redo {
+        return real.clone()
     }
-}
-
-pub fn MaskedText.apply_change(m: MaskedText, change: ui.FieldChange) -> MaskedEditResult {
-    let selection = MaskedSelection { anchor: change.selection.anchor, caret: change.selection.caret }
-    match change.operation {
-        ui.FieldOperation.Type => m.apply_edit(.Insert, selection, change.text)
-        ui.FieldOperation.Commit => m.apply_edit(.Insert, selection, change.text)
-        ui.FieldOperation.Paste => m.apply_edit(.Insert, selection, change.text)
-        ui.FieldOperation.Backspace => m.apply_edit(.DeleteBackward, selection, "")
-        ui.FieldOperation.ForwardDelete => m.apply_edit(.DeleteForward, selection, "")
-        ui.FieldOperation.Cut => m.apply_edit(.RemoveSelection, selection, "")
-        ui.FieldOperation.Select => {
-            let display = m.display()
-            let a = display_byte_at_grapheme(display, grapheme_index_at(display, change.selection.anchor))
-            let b = display_byte_at_grapheme(display, grapheme_index_at(display, change.selection.caret))
-            MaskedEditResult { text: masked_copy(m), display, anchor: a, caret: b }
-        }
-        ui.FieldOperation.Undo => {
-            let display = m.display()
-            let end = display.len
-            MaskedEditResult { text: masked_copy(m), display, anchor: 0u64, caret: end }
-        }
-        ui.FieldOperation.Redo => {
-            let display = m.display()
-            let end = display.len
-            MaskedEditResult { text: masked_copy(m), display, anchor: 0u64, caret: end }
-        }
+    if change.operation is .Select {
+        let _ = f.apply_change(change)
+        return real.clone()
     }
-}
-
-/// Pure fallback for callers that only have the displayed text after an edit.
-/// Byte offsets are UTF-8 offsets in the displayed bullet text; the preferred
-/// path is [[MaskedText.apply_change]] because it has the exact edit event.
-pub fn MaskedText.apply_display_edit(m: MaskedText, displayed_after: str, caret_after: u64, selection_before: MaskedSelection) -> MaskedText {
-    let old_display = m.display()
-    let old_n = std.text.grapheme_count(m.value)
-    let new_n = std.text.grapheme_count(displayed_after)
-    let g0 = grapheme_index_at(old_display, selection_before.start())
-    let g1 = grapheme_index_at(old_display, selection_before.end())
-    let lo_g = if g0 > old_n { old_n } else { g0 }
-    let hi_g = if g1 > old_n { old_n } else if g1 < g0 { g0 } else { g1 }
-    if lo_g != hi_g {
-        let tail = old_n - hi_g
-        if new_n < lo_g + tail { return masked_copy(m) }
-        let inserted_count = new_n - lo_g - tail
-        let inserted = grapheme_slice(displayed_after, lo_g, lo_g + inserted_count)
-        return masked_splice(m, lo_g, hi_g, inserted)
+    let old_len = f.value.len
+    let sel_a = change.selection.anchor
+    let sel_b = change.selection.caret
+    let start = if sel_a < sel_b { sel_a } else { sel_b }
+    let end = if sel_a > sel_b { sel_a } else { sel_b }
+    let action = f.apply_change(change)
+    if action is .Pass || !(action is .Changed) {
+        return real.clone()
     }
-    let gc = lo_g
-    if new_n > old_n {
-        let count = new_n - old_n
-        if gc + count > new_n { return masked_copy(m) }
-        let inserted = grapheme_slice(displayed_after, gc, gc + count)
-        return masked_splice(m, gc, gc, inserted)
+    let new_caret = f.selection.caret
+    let inserted = if new_caret > start && start <= f.value.len && new_caret <= f.value.len {
+        f.value[start..new_caret].clone()
+    } else {
+        ""
     }
-    if new_n == old_n { return masked_copy(m) }
-    let count = old_n - new_n
-    let ca = grapheme_index_at(displayed_after, caret_after)
-    if ca == gc {
-        if gc + count <= old_n { return masked_splice(m, gc, gc + count, "") }
-    } else if gc >= count && ca == gc - count {
-        return masked_splice(m, gc - count, gc, "")
+    let removed_bytes = old_len + inserted.len - f.value.len
+    if removed_bytes == 0u64 && inserted.is_empty() { return real.clone() }
+    let removed_start = 0u64
+    let removed_end = 0u64
+    if start < end {
+        removed_start = start
+        removed_end = start + removed_bytes
+    } else if !inserted.is_empty() {
+        removed_start = start
+        removed_end = start + removed_bytes
+    } else if new_caret < start {
+        removed_end = start
+        removed_start = start - removed_bytes
+    } else {
+        removed_start = start
+        removed_end = start + removed_bytes
     }
-    if ca < gc && gc >= count {
-        return masked_splice(m, gc - count, gc, "")
-    }
-    if gc + count <= old_n {
-        return masked_splice(m, gc, gc + count, "")
-    }
-    masked_copy(m)
+    let start_g = removed_start / PASSWORD_BULLET_BYTES
+    let end_g = removed_end / PASSWORD_BULLET_BYTES
+    let old_lo = masked_grapheme_byte(real, start_g)
+    let new_real = masked_real_splice(real, start_g, end_g, inserted)
+    let raw_caret = if inserted.is_empty() { old_lo } else { old_lo + inserted.len }
+    let snapped = masked_snap_after(new_real, raw_caret)
+    let caret_g = masked_grapheme_index(new_real, snapped)
+    let bullets = masked_bullets(new_real)
+    let display_caret = masked_grapheme_byte(bullets, caret_g)
+    f.set(bullets)
+    f.select(display_caret, display_caret)
+    new_real
 }
