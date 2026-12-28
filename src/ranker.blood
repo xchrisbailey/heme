@@ -63,12 +63,21 @@ priv fn fold_ascii_byte(b: u8, folding: bool) -> u8 {
 }
 
 priv fn slice_eq_fold(hay: [u8], at: u64, needle: [u8], folding: bool) -> bool {
-    if at > hay.len() || needle.len() > hay.len() - at {
+    let nlen = needle.len()
+    if at > hay.len() || nlen > hay.len() - at {
         return false
     }
-    for i in 0..needle.len() {
-        if fold_ascii_byte(hay[at + i], folding) != fold_ascii_byte(needle[i], folding) {
-            return false
+    if folding {
+        for i in 0..nlen {
+            if fold_ascii_byte(hay[at + i], true) != fold_ascii_byte(needle[i], true) {
+                return false
+            }
+        }
+    } else {
+        for i in 0..nlen {
+            if hay[at + i] != needle[i] {
+                return false
+            }
         }
     }
     true
@@ -80,16 +89,15 @@ priv fn is_word_sep(b: u8) -> bool {
 
 /// Zero-alloc launcher tier bonus: exact match (+500), start prefix (+200), word prefix (+100).
 priv fn tier_bonus(hay: [u8], needle: [u8], folding: bool) -> i64 {
-    if needle.is_empty() || hay.len() < needle.len() {
+    let nlen = needle.len()
+    let hlen = hay.len()
+    if nlen == 0u64 || hlen < nlen {
         return 0i64
     }
-    if hay.len() == needle.len() && slice_eq_fold(hay, 0u64, needle, folding) {
-        return 500i64
-    }
     if slice_eq_fold(hay, 0u64, needle, folding) {
-        return 200i64
+        return if hlen == nlen { 500i64 } else { 200i64 }
     }
-    let lim = hay.len() - needle.len() + 1u64
+    let lim = hlen - nlen + 1u64
     let i: u64 = 1u64
     while i < lim {
         if is_word_sep(hay[i - 1u64]) && slice_eq_fold(hay, i, needle, folding) {
@@ -100,26 +108,65 @@ priv fn tier_bonus(hay: [u8], needle: [u8], folding: bool) -> i64 {
     0i64
 }
 
-/// Populates `r.candidates` sorted descending by score (tie-break ascending by `app_idx`).
-/// Once `r` is warm, performs zero heap allocations per candidate.
-pub fn Ranker.score_candidates(
+priv fn slot_better(a: ScoreSlot, b: ScoreSlot) -> bool {
+    a.score > b.score || (a.score == b.score && a.app_idx < b.app_idx)
+}
+
+/// Maintains `top` in descending-score, ascending-`app_idx` order, bounded to `limit` slots.
+priv fn push_top_k(mut top: Vec<ScoreSlot>, slot: ScoreSlot, limit: u64) {
+    let n = top.len()
+    if n >= limit {
+        if !slot_better(slot, top[limit - 1u64]) {
+            return
+        }
+        let pos = limit - 1u64
+        while pos > 0u64 && slot_better(slot, top[pos - 1u64]) {
+            top[pos] = top[pos - 1u64]
+            pos -= 1u64
+        }
+        top[pos] = slot
+    } else {
+        top.push(slot)
+        let pos = n
+        while pos > 0u64 && slot_better(slot, top[pos - 1u64]) {
+            top[pos] = top[pos - 1u64]
+            pos -= 1u64
+        }
+        top[pos] = slot
+    }
+}
+
+priv fn Ranker.score_impl(
     mut r: Ranker,
     query: str,
     index: AppIndex,
     frecency: FrecencyStore,
     running: Set<str>,
     now_s: u64,
+    top_k: u64,
 ) {
     r.candidates.clear()
     r.needle_buf.clear()
 
+    let use_top_k = top_k > 0u64 && top_k <= 32u64
+    let has_frec = !frecency.is_empty()
+    let has_run = running.len() > 0u64
     let (start, end) = trim_query_bounds(query)
     if start == end {
+        if use_top_k && !has_frec && !has_run {
+            let take = std.num.min(top_k, index.apps.len())
+            for i in 0..take {
+                r.candidates.push(ScoreSlot { app_idx: i, score: 0i64, matched_alt: false })
+            }
+            return
+        }
         for i in 0..index.apps.len() {
             let app = index.apps[i]
-            let frec = frecency.score(app.id, now_s)
-            let run_bonus = if app.kind is .App { bundle_id, .. } {
-                if !bundle_id.is_empty() && running.contains(bundle_id) {
+            let frec = if has_frec { frecency.score(app.id, now_s) } else { 0u64 }
+            let base_sc = frec.to_i64() * 10i64
+            let run_bonus: i64 = if has_run {
+                let need_run = !use_top_k || r.candidates.len() < top_k || base_sc + 1i64 >= r.candidates[top_k - 1u64].score
+                if need_run && app.kind is .App { bundle_id, .. } && !bundle_id.is_empty() && running.contains(bundle_id) {
                     1i64
                 } else {
                     0i64
@@ -127,8 +174,12 @@ pub fn Ranker.score_candidates(
             } else {
                 0i64
             }
-            let sc = frec.to_i64() * 10i64 + run_bonus
-            r.candidates.push(ScoreSlot { app_idx: i, score: sc, matched_alt: false })
+            let slot = ScoreSlot { app_idx: i, score: base_sc + run_bonus, matched_alt: false }
+            if use_top_k {
+                push_top_k(mut r.candidates, slot, top_k)
+            } else {
+                r.candidates.push(slot)
+            }
         }
     } else {
         for j in start..end {
@@ -141,54 +192,76 @@ pub fn Ranker.score_candidates(
         for i in 0..index.apps.len() {
             let app = index.apps[i]
             let name_bytes = app.name_bytes.view_of()
-            let best_score: Option<i64> = .None
+            let has_best = false
+            let best_score: i64 = 0i64
             let matched_alt = false
 
             if r.matcher.score_only_folded(needle, name_bytes, fold) is .Some(n_sc) {
-                let total = n_sc + tier_bonus(name_bytes, needle, folding)
-                best_score = .Some(total)
+                has_best = true
+                best_score = n_sc + tier_bonus(name_bytes, needle, folding)
             }
 
             if !app.alt_name_bytes.is_empty() {
                 let alt_bytes = app.alt_name_bytes.view_of()
                 if r.matcher.score_only_folded(needle, alt_bytes, fold) is .Some(a_sc) {
                     let alt_total = a_sc + tier_bonus(alt_bytes, needle, folding)
-                    let replace = if best_score is .Some(cur) { alt_total > cur } else { true }
-                    if replace {
-                        best_score = .Some(alt_total)
+                    if !has_best || alt_total > best_score {
+                        has_best = true
+                        best_score = alt_total
                         matched_alt = true
                     }
                 }
             }
 
             if app.kind is .Command { .. } && app.alt_name_bytes.len() > 0u64 && bytes_eq_fold_ci(app.alt_name_bytes.view_of(), needle) {
-                let cur = best_score ?? 500i64
+                let cur = if has_best { best_score } else { 500i64 }
                 let exact_base = if cur < 500i64 { 500i64 } else { cur }
-                best_score = .Some(exact_base + EXACT_KEYWORD_BONUS)
+                has_best = true
+                best_score = exact_base + EXACT_KEYWORD_BONUS
                 matched_alt = true
             }
 
-            if best_score is .Some(base) {
-                let frec = frecency.score(app.id, now_s)
+            if has_best {
+                let frec = if has_frec { frecency.score(app.id, now_s) } else { 0u64 }
                 let boost = if frec > 180u64 { 180i64 } else { frec.to_i64() }
-                r.candidates.push(ScoreSlot { app_idx: i, score: base + boost, matched_alt })
+                let slot = ScoreSlot { app_idx: i, score: best_score + boost, matched_alt }
+                if use_top_k {
+                    push_top_k(mut r.candidates, slot, top_k)
+                } else {
+                    r.candidates.push(slot)
+                }
             }
         }
     }
 
-    r.candidates.sort_by { a, b =>
-        if a.score > b.score {
-            .Less
-        } else if a.score < b.score {
-            .Greater
-        } else if a.app_idx < b.app_idx {
-            .Less
-        } else if a.app_idx > b.app_idx {
-            .Greater
-        } else {
-            .Equal
+    if !use_top_k {
+        r.candidates.sort_by { a, b =>
+            if a.score > b.score {
+                .Less
+            } else if a.score < b.score {
+                .Greater
+            } else if a.app_idx < b.app_idx {
+                .Less
+            } else if a.app_idx > b.app_idx {
+                .Greater
+            } else {
+                .Equal
+            }
         }
     }
+}
+
+/// Populates `r.candidates` sorted descending by score (tie-break ascending by `app_idx`).
+/// Once `r` is warm, performs zero heap allocations per candidate.
+pub fn Ranker.score_candidates(
+    mut r: Ranker,
+    query: str,
+    index: AppIndex,
+    frecency: FrecencyStore,
+    running: Set<str>,
+    now_s: u64,
+) {
+    r.score_impl(query, index, frecency, running, now_s, 0u64)
 }
 
 priv fn Ranker.candidate_count(r: Ranker) -> u64 {
@@ -207,8 +280,16 @@ pub fn Ranker.rank_into(
     limit: u64,
     mut out: Vec<RankedResult>,
 ) {
-    r.score_candidates(query, index, frecency, running, now_s)
     out.clear()
+    if limit == 0u64 {
+        r.candidates.clear()
+        return
+    }
+    if limit <= 32u64 {
+        r.score_impl(query, index, frecency, running, now_s, limit)
+    } else {
+        r.score_candidates(query, index, frecency, running, now_s)
+    }
     let top_n = std.num.min(limit, r.candidates.len())
     let has_query = !r.needle_buf.is_empty()
     let needle = r.needle_buf.view_of()

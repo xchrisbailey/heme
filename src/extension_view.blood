@@ -247,56 +247,44 @@ pub fn ExtensionView.rebuild_visible(mut view: ExtensionView) {
                 let fold = fuzzy.fold_of(.Smart, needle)
                 let folding = fold is .Fold
                 view.filter_scratch.matches.clear()
-                for i in 0..items.len() {
-                    if i >= view.filter_index.rows.len() {
-                        break
-                    }
+                let n_rows = std.num.min(items.len(), view.filter_index.rows.len())
+                let n_kw = view.filter_index.kw_ranges.len()
+                for i in 0..n_rows {
                     let row = view.filter_index.rows[i]
                     let title_bytes = ext_filter_range_bytes(view.filter_index, row.title)
-                    let best: Option<i64> = .None
+                    let has_best = false
+                    let best_score: i64 = 0i64
                     if view.filter_scratch.matcher.score_only_folded(needle, title_bytes, fold) is .Some(sc) {
-                        best = .Some(sc + ext_filter_tier_bonus(title_bytes, needle, folding))
+                        has_best = true
+                        best_score = sc + ext_filter_tier_bonus(title_bytes, needle, folding)
                     }
-                    for k in row.kw_first..row.kw_last {
-                        if k >= view.filter_index.kw_ranges.len() {
-                            break
-                        }
+                    let kw_end = std.num.min(row.kw_last.to_u64(), n_kw)
+                    for k in row.kw_first.to_u64()..kw_end {
                         let kb = ext_filter_range_bytes(view.filter_index, view.filter_index.kw_ranges[k])
                         if kb.len() > EXT_FILTER_LONG_KEYWORD {
-                            if ext_filter_score_long(kb, needle, folding) is .Some(ls) && ls > (best ?? 0i64) {
-                                best = .Some(ls)
+                            if ext_filter_score_long(kb, needle, folding) is .Some(ls) {
+                                if !has_best || ls > best_score {
+                                    has_best = true
+                                    best_score = ls
+                                }
                             }
                             continue
                         }
                         if view.filter_scratch.matcher.score_only_folded(needle, kb, fold) is .Some(ks) {
-                            let exact = if ext_filter_eq_fold(kb, needle, folding) { EXACT_KEYWORD_BONUS } else { 0i64 }
-                            let total = ks + ext_filter_tier_bonus(kb, needle, folding) + exact
-                            let replace = match best {
-                                .Some(cur) => total > cur
-                                .None => true
-                            }
-                            if replace {
-                                best = .Some(total)
+                            let tier = ext_filter_tier_bonus(kb, needle, folding)
+                            let exact = if tier == 500i64 { EXACT_KEYWORD_BONUS } else { 0i64 }
+                            let total = ks + tier + exact
+                            if !has_best || total > best_score {
+                                has_best = true
+                                best_score = total
                             }
                         }
                     }
-                    if best is .Some(score) {
-                        view.filter_scratch.matches.push(ExtFilterMatch { item_ix: i, score })
+                    if has_best {
+                        view.filter_scratch.matches.push(ExtFilterMatch { neg_score: 0i64 - best_score, item_ix: i })
                     }
                 }
-                view.filter_scratch.matches.sort_by { a, b =>
-                    if a.score > b.score {
-                        .Less
-                    } else if a.score < b.score {
-                        .Greater
-                    } else if a.item_ix < b.item_ix {
-                        .Less
-                    } else if a.item_ix > b.item_ix {
-                        .Greater
-                    } else {
-                        .Equal
-                    }
-                }
+                view.filter_scratch.matches.sort()
                 for i in 0..view.filter_scratch.matches.len() {
                     view.visible.push(view.filter_scratch.matches[i].item_ix)
                 }

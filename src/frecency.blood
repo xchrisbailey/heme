@@ -32,6 +32,10 @@ pub fn FrecencyStore.new() -> FrecencyStore {
     FrecencyStore { entries: Map.new() }
 }
 
+pub fn FrecencyStore.is_empty(store: FrecencyStore) -> bool {
+    store.entries.len() == 0u64
+}
+
 priv fn FrecencyStore.len(store: FrecencyStore) -> u64 {
     store.entries.len()
 }
