@@ -79,6 +79,17 @@ priv fn timeout_error(timeout_ns: u64) -> str {
     "timed out after ${timeout_ns / 1_000_000_000u64}s"
 }
 
+priv fn child_failure(message: str, timed_out: bool) -> ChildRun {
+    ChildRun {
+        ok: false
+        timed_out
+        status: -1i64
+        stdout: std.bytes.Bytes.new()
+        stderr: std.bytes.Bytes.new()
+        error: message.clone()
+    }
+}
+
 priv fn run_child_process(
     program: str,
     args: Vec<str>,
@@ -95,14 +106,7 @@ priv fn run_child_process(
     let child = try {
         std.sys.spawn_io(cmd, opts)?
     } catch {
-        std.sys.IoError { .. } => return ChildRun {
-            ok: false
-            timed_out: false
-            status: -1i64
-            stdout: std.bytes.Bytes.new()
-            stderr: std.bytes.Bytes.new()
-            error: "could not start ${program}"
-        }
+        std.sys.IoError { .. } => return child_failure("could not start ${program}", false)
     }
     let c = child
     let timed_out = false
@@ -120,14 +124,7 @@ priv fn run_child_process(
     }
     if timed_out {
         std.sys.IoChild.abort(move c)
-        return ChildRun {
-            ok: false
-            timed_out: true
-            status: -1i64
-            stdout: std.bytes.Bytes.new()
-            stderr: std.bytes.Bytes.new()
-            error: timeout_error(timeout_ns)
-        }
+        return child_failure(timeout_error(timeout_ns), true)
     }
     std.sys.IoChild.close_stdin(mut c)
     let stdout = std.bytes.Bytes.with_capacity(1024u64)
@@ -200,25 +197,11 @@ priv fn run_child_process(
     }
     if timed_out_reading {
         std.sys.IoChild.abort(move c)
-        return ChildRun {
-            ok: false
-            timed_out: true
-            status: -1i64
-            stdout: std.bytes.Bytes.new()
-            stderr: std.bytes.Bytes.new()
-            error: timeout_error(timeout_ns)
-        }
+        return child_failure(timeout_error(timeout_ns), true)
     }
     if read_failed {
         std.sys.IoChild.abort(move c)
-        return ChildRun {
-            ok: false
-            timed_out: false
-            status: -1i64
-            stdout: std.bytes.Bytes.new()
-            stderr: std.bytes.Bytes.new()
-            error: "could not read ${program} output"
-        }
+        return child_failure("could not read ${program} output", false)
     }
     let exit_res: Result<std.sys.Exit, std.sys.IoError> = try {
         std.sys.IoChild.close_exit(move c)?
@@ -233,23 +216,9 @@ priv fn run_child_process(
             error: ""
         }
         .Err(err) => if err.kind is .TimedOut {
-            ChildRun {
-                ok: false
-                timed_out: true
-                status: -1i64
-                stdout: std.bytes.Bytes.new()
-                stderr: std.bytes.Bytes.new()
-                error: timeout_error(timeout_ns)
-            }
+            child_failure(timeout_error(timeout_ns), true)
         } else {
-            ChildRun {
-                ok: false
-                timed_out: false
-                status: -1i64
-                stdout: std.bytes.Bytes.new()
-                stderr: std.bytes.Bytes.new()
-                error: "could not wait for ${program}"
-            }
+            child_failure("could not wait for ${program}", false)
         }
     }
 }

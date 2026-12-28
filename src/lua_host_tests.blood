@@ -755,3 +755,228 @@ end
         assert lines[0].len() < MAX_MESSAGE_BYTES + 2u64
     }
 }
+priv struct LuaE2EChannels {
+    cmds: std.sync.Channel<SessionCmd>
+    cmds_tx: std.sync.Sink<SessionCmd>
+    events: std.sync.Channel<SessionEvent>
+    ev_tx: std.sync.Sink<SessionEvent>
+}
+
+priv fn lua_e2e_channels() -> LuaE2EChannels {
+    let cmds = std.sync.Channel.unbounded<SessionCmd>()
+    let cmds_tx = cmds.sink()
+    let events = std.sync.Channel.unbounded<SessionEvent>()
+    let ev_tx = events.sink()
+    LuaE2EChannels { cmds, cmds_tx, events, ev_tx }
+}
+
+priv fn lua_e2e_close_channels(
+    move cmds: std.sync.Channel<SessionCmd>,
+    move cmds_tx: std.sync.Sink<SessionCmd>,
+    move events: std.sync.Channel<SessionEvent>,
+    move ev_tx: std.sync.Sink<SessionEvent>,
+) {
+    std.sync.Sink.release(move ev_tx)
+    std.sync.Channel.release(move events)
+    std.sync.Sink.release(move cmds_tx)
+    std.sync.Channel.release(move cmds)
+}
+
+priv fn lua_e2e_recv(events: std.sync.Channel<SessionEvent>, timeout_ms: u64) -> SessionEvent fails { ProtocolError } {
+    let res = events.recv_timeout(timeout_ms * 1_000_000u64)
+    let .Ok(ev) = move res else {
+        fail ProtocolError { message: "timed out waiting for a session event" }
+    }
+    ev
+}
+
+priv fn lua_e2e_expect_ready(events: std.sync.Channel<SessionEvent>) fails { ProtocolError } {
+    let ev = lua_e2e_recv(events, 5_000u64)?
+    if !(ev is .Ready) {
+        fail ProtocolError { message: "expected Ready" }
+    }
+}
+
+priv fn lua_e2e_expect_stopped(events: std.sync.Channel<SessionEvent>) fails { ProtocolError } {
+    let ev = lua_e2e_recv(events, 5_000u64)?
+    if !(ev is .Stopped) {
+        fail ProtocolError { message: "expected Stopped" }
+    }
+}
+
+priv fn lua_e2e_expect_replied(events: std.sync.Channel<SessionEvent>, want_token: u64) -> ExtReply fails { ProtocolError } {
+    let ev = lua_e2e_recv(events, 5_000u64)?
+    match move ev {
+        .Replied { token, reply } => {
+            if token != want_token {
+                fail ProtocolError { message: "reply for unexpected token ${token}" }
+            }
+            reply
+        }
+        _ => fail ProtocolError { message: "expected Replied" }
+    }
+}
+
+priv fn lua_e2e_expect_failed_reason(events: std.sync.Channel<SessionEvent>, want_token: u64) -> str fails { ProtocolError } {
+    let ev = lua_e2e_recv(events, 5_000u64)?
+    match move ev {
+        .Failed { token, reason, .. } => {
+            if token != want_token {
+                fail ProtocolError { message: "failure for unexpected token ${token}" }
+            }
+            reason
+        }
+        _ => fail ProtocolError { message: "expected Failed" }
+    }
+}
+
+priv fn lua_e2e_process_contains(needle: str) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("/bin/ps")
+    c.args.push("-ww")
+    c.args.push("-axo")
+    c.args.push("pid=,command=")
+    let out: std.sys.Output = try {
+        std.sys.Process.run(c)?
+    } catch {
+        std.sys.IoError { .. } => return true
+        std.sys.Nonzero { .. } => return true
+    }
+    out.stdout.contains(needle)
+}
+
+priv fn lua_e2e_wait_no_process(needle: str, timeout_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if !lua_e2e_process_contains(needle) {
+            return true
+        }
+        std.time.sleep(std.time.millis(10i64))
+    }
+    !lua_e2e_process_contains(needle)
+}
+
+priv fn lua_e2e_heme_bin() -> str needs { std.sys.Env, std.test.Asserts } {
+    let .Some(heme_bin) = std.sys.Env.var("HEME_BIN") else {
+        std.test.skip("HEME_BIN is not set; run scripts/test-extensions.sh")
+        return ""
+    }
+    heme_bin
+}
+
+test "lua host end to end through ExtensionSession" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
+        let heme_bin = lua_e2e_heme_bin()
+        let bin_ok = try {
+            std.sys.Fs.exists(heme_bin)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert bin_ok
+
+        let tmp = std.r#test.TempDir.with_prefix("heme-lua-e2e-")?
+        defer { tmp.close_quiet() }
+        let dir = test_extension(tmp.path())
+        write_extension(dir, """
+function open(command, query)
+  return { view = { type = "list", placeholder = command .. ":" .. query, empty = "none", items = {} } }
+end
+function query(command, text)
+  if text == "boom" then
+    error("kaboom")
+  end
+  return { view = { type = "detail", markdown = "query:" .. command .. ":" .. text } }
+end
+function action(command, action, item)
+  return { view = { type = "detail", markdown = "action:" .. command .. ":" .. action .. ":" .. tostring(item) } }
+end
+function submit(command, form, values)
+  return { view = { type = "detail", markdown = "submit:" .. command .. ":" .. form .. ":" .. tostring(values.title) .. ":" .. tostring(values.private) } }
+end
+""")?
+        let manifest_text = std.sys.Fs.read_text("${dir}/extension.toml")?
+        let manifest = parse_manifest(manifest_text, "demo", dir)?
+        let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let launch = resolve_launch(manifest, path)?
+        assert launch.args.len() == 3u64
+        assert launch.args[0] == "--extension-host"
+        assert launch.args[1] == "lua"
+        assert launch.args[2] == dir
+        let settings = std.json.Value.parse("{}") catch {
+            std.json.Bad { .. } => .Null
+        }
+        let cfg = SessionConfig {
+            ext_id: "demo"
+            program: heme_bin.clone()
+            args: launch.args.clone()
+            cwd: launch.cwd.clone()
+            env: .Some(child_env(launch.path))
+            log_path: "${tmp.path()}/logs/demo.log"
+            init: ExtRequest.Initialize {
+                api: PROTOCOL_API
+                heme_version: "0.2.1"
+                extension_id: "demo"
+                settings
+                data_dir: "${tmp.path()}/data"
+                cache_dir: "${tmp.path()}/cache"
+                appearance: "dark"
+            }
+            limits: SessionLimits.standard()
+        }
+        let ch = lua_e2e_channels()
+        let LuaE2EChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer lua_e2e_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        scope {
+            let task = fork {
+                let waiting: Vec<PendingRequest> = []
+                run_session(cfg, mut waiting, cmds, ev_tx)
+            }
+            defer std.tasks.Task.join_ok(move task)
+            lua_e2e_expect_ready(events)?
+            let _ = cmds_tx.send(.Request { token: 1u64, req: .Open { command: "search", query: "hello" } })
+            let open_reply = lua_e2e_expect_replied(events, 1u64)?
+            match open_reply.view {
+                .Some(.List { placeholder, empty, items, .. }) => {
+                    assert placeholder == "search:hello"
+                    assert empty == "none"
+                    assert items.is_empty()
+                }
+                _ => assert false
+            }
+            let _ = cmds_tx.send(.Request { token: 2u64, req: .Action { command: "search", action: "run", item: .Some("item-7") } })
+            let action_reply = lua_e2e_expect_replied(events, 2u64)?
+            match action_reply.view {
+                .Some(.Detail { markdown, .. }) => assert markdown == "action:search:run:item-7"
+                _ => assert false
+            }
+            let _ = cmds_tx.send(.Request {
+                token: 3u64
+                req: .Submit {
+                    command: "form"
+                    form: "issue"
+                    values: [
+                        ExtFormValue { id: "title", value: .Text("Fix login") },
+                        ExtFormValue { id: "private", value: .Checked(false) },
+                    ]
+                }
+            })
+            let submit_reply = lua_e2e_expect_replied(events, 3u64)?
+            match submit_reply.view {
+                .Some(.Detail { markdown, .. }) => assert markdown == "submit:form:issue:Fix login:false"
+                _ => assert false
+            }
+            let _ = cmds_tx.send(.Request { token: 4u64, req: .Query { command: "search", text: "boom" } })
+            let reason = lua_e2e_expect_failed_reason(events, 4u64)?
+            assert reason.contains("main.lua")
+            assert reason.contains("kaboom")
+            let _ = cmds_tx.send(.Request { token: 5u64, req: .Query { command: "search", text: "after" } })
+            let after_reply = lua_e2e_expect_replied(events, 5u64)?
+            match after_reply.view {
+                .Some(.Detail { markdown, .. }) => assert markdown == "query:search:after"
+                _ => assert false
+            }
+            let _ = cmds_tx.send(.Stop)
+            lua_e2e_expect_stopped(events)?
+        }
+        assert lua_e2e_wait_no_process(dir, 2_000u64)
+    }
+}

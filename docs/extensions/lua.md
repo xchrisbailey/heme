@@ -9,7 +9,7 @@ An extension defines global functions that return a `Reply` table shaped like th
 - `submit` receives the form's `values` as a Lua table keyed by field id, for example `values.title` and `values.private`.
 - A missing callback is an error naming the function, for example `main.lua does not define action(command, action, item)`.
 
-The interpreter is sandboxed: `require`, `io`, `os`, `coroutine`, `debug`, `package`, `load`, `loadstring`, `dofile` and `loadfile` are not available. `error("message")` and runtime errors do not include line numbers; errors report the message plus the entry file name (for example `main.lua: message`). `print` and `heme.log` write to stderr, never stdout.
+These parts of standard Lua are not available: `require`, `io`, `os`, `coroutine`, `debug`, `package`, `load`, `loadstring`, `dofile` and `loadfile`. `error("message")` and runtime errors do not include line numbers; errors report the message plus the entry file name (for example `main.lua: message`). `print` and `heme.log` write to stderr, never stdout.
 
 ## The `heme` table
 
