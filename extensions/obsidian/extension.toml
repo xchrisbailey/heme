@@ -1,0 +1,31 @@
+api = 1
+id = "obsidian"
+name = "Obsidian"
+description = "Find, open and create notes"
+icon = "note.text"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "notes"
+title = "Search Obsidian Notes"
+keyword = "notes"
+filter = "extension"
+
+[[commands]]
+id = "contents"
+title = "Search Inside Obsidian Notes"
+icon = "text.magnifyingglass"
+filter = "extension"
+
+[[commands]]
+id = "new"
+title = "New Obsidian Note"
+icon = "square.and.pencil"
+view = "form"
+
+[[commands]]
+id = "daily"
+title = "Open Daily Note"
+icon = "calendar"
+view = "none"

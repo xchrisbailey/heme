@@ -1,0 +1,43 @@
+api = 1
+id = "system"
+name = "System"
+description = "Lock, sleep, dark mode, trash and disks"
+icon = "gearshape"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "lock"
+title = "Lock Screen"
+icon = "lock"
+view = "none"
+
+[[commands]]
+id = "sleep"
+title = "Sleep"
+icon = "moon.zzz"
+view = "none"
+
+[[commands]]
+id = "displays"
+title = "Turn Off Displays"
+icon = "display"
+view = "none"
+
+[[commands]]
+id = "dark"
+title = "Toggle Dark Mode"
+icon = "circle.lefthalf.filled"
+view = "none"
+
+[[commands]]
+id = "trash"
+title = "Empty Trash"
+icon = "trash"
+view = "detail"
+
+[[commands]]
+id = "eject"
+title = "Eject Disks"
+keyword = "eject"
+icon = "eject"

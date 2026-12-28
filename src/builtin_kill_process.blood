@@ -222,18 +222,111 @@ priv fn stop_process(key: str, force: bool) -> ExtEffect needs { std.sys.Process
     builtin_toast("${title} is still closing. Use Force Quit if it stays", .Info)
 }
 
+// ---- Ports
+
+@derive(Eq)
+pub struct ListeningPort {
+    pub pid: str
+    pub port: str
+    /// Reachable from other computers, not only from this Mac.
+    pub open_to_network: bool
+}
+
+/// Parses `lsof -F pn`: a "p" line names the process that the "n" lines after it belong to. A program
+/// listening on both IPv4 and IPv6 counts once.
+pub fn parse_lsof(text: str) -> Vec<ListeningPort> {
+    let out: Vec<ListeningPort> = []
+    let pid = ""
+    for line in std.text.split(text, "\n") {
+        if line.starts_with("p") {
+            pid = line[1u64..line.len()].clone()
+        } else if line.starts_with("n") {
+            let at = std.text.rfind(line, ":") catch { std.NotFound { .. } => continue }
+            let host = line[1u64..at].clone()
+            let port = line[(at + 1u64)..line.len()].clone()
+            if builtin_u64(port).is_none() || pid.is_empty() { continue }
+            let open_to_network = !(host.starts_with("127.") || host == "[::1]")
+            let known = out.find_index(|p: ListeningPort| -> bool { p.pid == pid && p.port == port })
+            match known {
+                .Some(ix) => if open_to_network { out[ix].open_to_network = true },
+                .None => out.push(ListeningPort { pid: pid.clone(), port, open_to_network })
+            }
+        }
+    }
+    move out
+}
+
+priv fn port_item(entry: ListeningPort, row: ProcessRow) -> ExtItem {
+    let app = enclosing_app(row.path)
+    let title = process_title(row, app)
+    let url = "http://localhost:${entry.port}"
+    ExtItem {
+        // One process can hold several ports, so the port is part of the id.
+        id: "${process_key(row)}|${entry.port}"
+        title: "Port ${entry.port}"
+        subtitle: "${title} · ${row.pid} · ${row.path}"
+        accessory: if entry.open_to_network { "Open to network" } else { "This Mac only" }
+        icon: if app.is_empty() { "network" } else { app }
+        keywords: [entry.port.clone(), title, "${row.pid}"]
+        actions: [
+            builtin_action("quit", "Quit Process")
+            builtin_effect_action("browser", "Open in Browser", .Open { target: url.clone() })
+            builtin_action("force", "Force Quit Process")
+            builtin_effect_action("copy_url", "Copy Address", .Copy { text: url })
+            builtin_effect_action("copy_pid", "Copy Process ID", .Copy { text: "${row.pid}" })
+            builtin_action("refresh", "Refresh")
+        ]
+    }
+}
+
+priv fn list_ports() -> ExtViewData needs { std.sys.Process } fails { RpcErrorOut } {
+    let run = run_tool("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"], PS_TIMEOUT_MS)
+    let ports = parse_lsof(run.stdout)
+    // lsof also reports failure when it simply found nothing.
+    if !run.ok && ports.is_empty() && !run.stderr.trim().is_empty() { fail builtin_fail("Could not list ports: ${run.stderr.trim()}") }
+    let items: Vec<ExtItem> = []
+    if !ports.is_empty() {
+        let pids: Vec<str> = []
+        for entry in ports { if !pids.contains(entry.pid) { pids.push(entry.pid.clone()) } }
+        let rows = parse_ps(run_ps(["-p", std.text.join(pids, ",")]).stdout)
+        ports.sort_by { a, b =>
+            let (x, y) = (builtin_u64(a.port) ?? 0u64, builtin_u64(b.port) ?? 0u64)
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        }
+        for entry in ports {
+            let row = rows.find_index(|r: ProcessRow| -> bool { "${r.pid}" == entry.pid })
+            // A process that quit in between has nothing left to stop.
+            if row is .Some(ix) { items.push(port_item(entry, rows[ix])) }
+        }
+    }
+    .List { items: move items, placeholder: "Search ports", empty: "None of your apps is listening on a port", truncated: false }
+}
+
+/// Drops the port from a port item's id, which leaves the key of its process.
+pub fn port_process_key(id: str) -> str {
+    let at = std.text.rfind(id, "|") catch { std.NotFound { .. } => return id.clone() }
+    id[0u64..at].clone()
+}
+
 pub fn kill_process_reply(mut state: KillProcessState, req: ExtRequest) -> ExtReply needs {
     std.sys.Stdio,
     std.sys.Process,
     std.sys.Clock,
 } fails { RpcErrorOut } {
     let effects: Vec<ExtEffect> = []
+    let ports = match req {
+        .Open { command, .. } => command == "ports"
+        .Action { command, .. } => command == "ports"
+        _ => false
+    }
     if req is .Action { action, item, .. } {
         if action == "sort" {
             state.by_memory = !state.by_memory
         } else if action == "quit" || action == "force" {
-            effects.push(stop_process(item ?? "", action == "force"))
+            let target = item ?? ""
+            effects.push(stop_process(if ports { port_process_key(target) } else { target }, action == "force"))
         }
     }
-    ExtReply { view: .Some(list_processes(state.by_memory)?), effects: move effects }
+    let view = if ports { list_ports()? } else { list_processes(state.by_memory)? }
+    ExtReply { view: .Some(move view), effects: move effects }
 }

@@ -20,7 +20,7 @@ A dead-fast, native-feeling macOS application launcher written in [Blood](https:
 
 An extension is a folder in `~/.config/heme/extensions/` with an `extension.toml` manifest and some code. It adds commands to search, and each command can show a list, a detail page or a form that Heme draws itself. Write one in Lua (built in, nothing to install), TypeScript (Bun, Node or Deno) or as any executable.
 
-- **Built in:** Kill Process, Google Chrome, Homebrew, Visual Studio Code (and Cursor) and GitHub [ship with Heme](docs/extensions.md#built-in-extensions). Turn on the ones you want in **Settings → Extensions**.
+- **Built in:** Kill Process, Open Ports, Google Chrome, Homebrew, Visual Studio Code (and Cursor), GitHub, Apple Music, Atuin, Obsidian and System [ship with Heme](docs/extensions.md#built-in-extensions). Turn on the ones you want in **Settings → Extensions**.
 - **Get started:** [docs/extensions.md](docs/extensions.md) goes from an empty folder to a working command. The [protocol](docs/extensions/protocol.md) and the [Lua API](docs/extensions/lua.md) have their own pages.
 - **Examples:** [bookmarks in Lua](examples/lua-bookmarks), [GitHub search in TypeScript](examples/typescript-github) and [unit conversion in Blood](examples/blood-units).
 - **Trust:** an extension runs with your full access to files and apps. There is no sandbox, so a new one stays off until you turn it on in **Settings → Extensions**.
@@ -171,3 +171,6 @@ Frecency data is persisted at `~/Library/Application Support/heme/frecency.json`
 15. Open **Search Chrome History** without Full Disk Access, follow the page's steps, and confirm history and bookmarks then load.
 16. Install and uninstall a small package from **Search Homebrew** — confirm Terminal opens and runs `brew`.
 17. Quit an app from **Kill Process**, and open a recent project from **Open Recent in VS Code**.
+18. Open **Apple Music**, allow the permission, then pause, change volume, play a found song and play a playlist.
+19. Run **Lock Screen**, **Turn Off Displays** and **Toggle Dark Mode**. Put a test file in the Trash and run **Empty Trash**. Eject a disk.
+20. Open a note from **Search Obsidian Notes** and create one with **New Obsidian Note**.
