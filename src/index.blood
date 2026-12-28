@@ -2,6 +2,7 @@ namespace heme
 
 pub const FINDER_APP_PATH: str = "/System/Library/CoreServices/Finder.app"
 pub const FINDER_BUNDLE_ID: str = "com.apple.finder"
+pub const SELF_BUNDLE_ID: str = "com.xchrisbailey.heme"
 
 pub struct AppEntry {
     pub id: str
@@ -170,7 +171,10 @@ priv fn maybe_add_bundle(
 ) needs { MacPlatform } {
     let .Some(meta) = MacPlatform.bundle_meta(path) else { return }
     let is_finder = meta.bundle_id == FINDER_BUNDLE_ID
-    if (meta.is_background_only || meta.is_ui_element) && !is_finder {
+    if meta.is_background_only && !is_finder {
+        return
+    }
+    if ascii_lower_str(meta.bundle_id) == SELF_BUNDLE_ID {
         return
     }
     if is_excluded(meta, excluded) {
