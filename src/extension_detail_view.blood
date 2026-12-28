@@ -118,7 +118,6 @@ pub fn attach_detail_shortcuts(mut v: ui.View<LauncherMsg>) {
 pub fn draw_ext_detail_header(
     view: ExtensionView,
     pal: HemePalette,
-    styles: HemeListStyles,
     mut v: ui.View<LauncherMsg>,
 ) {
     let title_st = v.style(ui.Style {
@@ -133,8 +132,7 @@ pub fn draw_ext_detail_header(
         gap: 12.0
         pad: ui.Insets.xy(16.0, 0.0)
     }) { mut v =>
-        v.text("ext_title", view.chip_title, styles.chip)
-        v.text_box("ext_page_title", view.title, .Fill, .Hug, title_st)
+        v.text_box("ext_title", view.title, .Fill, .Hug, title_st)
     }
 }
 
@@ -242,7 +240,8 @@ priv fn ext_detail_draw_cache(
             let track = EXT_DETAIL_VIEWPORT_H_PT - thumb_h
             let thumb_y = if max_s > 0.0 { cache.scroll / max_s * track } else { 0.0 }
             let _ = v.paint_rect(ui.PaintRect {
-                at: ui.Rect.new(width - 3.0, thumb_y, 3.0, thumb_h),
+                // Painted relative to the unpadded page, so the thumb sits in the right margin, beside the text.
+                at: ui.Rect.new(width + 2.0 * EXT_DETAIL_PAD_X_PT - 7.0, EXT_DETAIL_PAD_Y_PT + thumb_y, 3.0, thumb_h),
                 fill: pal.panel_border,
                 radius: 1.5,
             })

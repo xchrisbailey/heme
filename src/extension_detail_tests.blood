@@ -158,9 +158,8 @@ test "detail draws header without query field, page, metadata and footer at sett
     let root = ui.key("root")
     let header = root.child("search_bar")
     assert ed_realized(w, header.child("ext_title"))
-    assert ed_realized(w, header.child("ext_page_title"))
     assert !ed_realized(w, header.child("query"))
-    assert ed_decl_text(w, header.child("ext_page_title")) == "Issue Detail"
+    assert ed_decl_text(w, header.child("ext_title")) == "Issue Detail"
     assert ed_realized(w, root.child("footer").child("hints"))
     assert ed_has_text(w, "Issue Body")
     assert ed_has_text(w, "First paragraph")

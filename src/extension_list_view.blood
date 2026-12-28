@@ -623,7 +623,7 @@ pub fn draw_extension_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<La
     }
     let styles = heme_list_styles(mut v, pal)
     if is_detail {
-        draw_ext_detail_header(view, pal, styles, mut v)
+        draw_ext_detail_header(view, pal, mut v)
     } else {
         let field_font = heme_field_font()
         let field_style = heme_field_style(mut v, pal)
