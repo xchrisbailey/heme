@@ -182,14 +182,17 @@ priv fn run_ps(move extra: Vec<str>) -> ToolRun needs { std.sys.Process } {
     run_tool("/usr/bin/env", move args, PS_TIMEOUT_MS)
 }
 
-priv fn list_processes(by_memory: bool) -> ExtViewData needs { std.sys.Process } fails { RpcErrorOut } {
+priv fn list_processes(by_memory: bool) -> ExtViewData needs { std.sys.Process, std.sys.Stdio } fails { RpcErrorOut } {
     let run = run_ps(["-ax"])
     if !run.ok { fail builtin_fail("Could not list processes: ${run.stderr.trim()}") }
     let rows = parse_ps(run.stdout)
     // ps lists itself, and it is gone by the time anyone reads the list. Heme and its extension hosts
     // are left out because quitting them would close the list being read.
-    let own = std.sys.Process.self_path() catch { std.sys.IoError { .. } => "" }
-    rows.retain(|row: ProcessRow| -> bool { row.path != "/bin/ps" && row.path != own })
+    let hidden: Vec<str> = ["/bin/ps"]
+    try { hidden.push(std.sys.Process.self_path()?) } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("kill-process: could not find Heme's own path: ${kind.message()}")
+    }
+    rows.retain(|row: ProcessRow| -> bool { !hidden.contains(row.path) })
     process_list_view(move rows, by_memory)
 }
 
@@ -220,6 +223,7 @@ priv fn stop_process(key: str, force: bool) -> ExtEffect needs { std.sys.Process
 }
 
 pub fn kill_process_reply(mut state: KillProcessState, req: ExtRequest) -> ExtReply needs {
+    std.sys.Stdio,
     std.sys.Process,
     std.sys.Clock,
 } fails { RpcErrorOut } {
