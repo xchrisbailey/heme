@@ -473,6 +473,32 @@ priv fn ex_start_server(
     (c, port.to_u16())
 }
 
+priv fn ex_wait_path_exists(path: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let exists = std.sys.Fs.exists(path) catch {
+            std.sys.IoError { .. } => false
+        }
+        if exists {
+            return true
+        }
+        std.time.sleep(std.time.millis(10i64))
+    }
+    false
+}
+
+priv fn ex_make_executable(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args.push("+x")
+    cmd.args.push(path.clone())
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
 priv fn ex_runtime_args(runtime: str, script: str, extras: Vec<str>) -> Vec<str> {
     let args: Vec<str> = if runtime == "bun" {
         ["run", script.clone()]
@@ -640,12 +666,14 @@ priv fn ex_ts_example_on(root: str, runtime: str, binary: str) needs {
     let fixture_args = ex_runtime_args(runtime, fixture_path, [fixture_log.clone()])
     let (server, port) = ex_start_server(binary, move fixture_args, home, ex_child_env(launch.path, home))?
     let settings = ex_parse_json("{\"api_url\":\"http://127.0.0.1:${port}\"}")
+    let example_env = ex_child_env(launch.path, home)
+    example_env.push("GITHUB_TOKEN=dummy-token")
     let cfg = SessionConfig {
         ext_id: manifest.id.clone()
         program: launch.program.clone()
         args: launch.args.clone()
         cwd: launch.cwd.clone()
-        env: .Some(ex_child_env(launch.path, home))
+        env: .Some(example_env)
         log_path: paths.log.clone()
         init: ExtRequest.Initialize {
             api: PROTOCOL_API
@@ -714,30 +742,35 @@ priv fn ex_ts_example_on(root: str, runtime: str, binary: str) needs {
                 req: .Action { command: "search", action: "readme", item: .Some("octo/hello") }
             })
             let detail_reply = ex_expect_replied(events, 2u64)?
-            match detail_reply.view {
-                .Some(.Detail { markdown, metadata, actions }) => {
-                    assert markdown.contains("# Hello fixture README")
-                    assert markdown.contains("This is the fixture README.")
-                    let found_stars = false
-                    for meta in metadata {
-                        if meta.label == "Stars" && meta.value == "42" {
-                            found_stars = true
+            assert detail_reply.view.is_none()
+            assert detail_reply.effects.len() == 1u64
+            match detail_reply.effects[0u64] {
+                .Push { view } => match std.Box.view(view) {
+                    .Detail { markdown, metadata, actions } => {
+                        assert markdown.contains("# Hello fixture README")
+                        assert markdown.contains("This is the fixture README.")
+                        let found_stars = false
+                        for meta in metadata {
+                            if meta.label == "Stars" && meta.value == "42" {
+                                found_stars = true
+                            }
+                        }
+                        assert found_stars
+                        assert actions.len() == 3u64
+                        assert actions[0u64].id == "open"
+                        assert actions[1u64].id == "copy"
+                        assert actions[2u64].id == "back"
+                        let back_effects = actions[2u64].effects
+                        let pop_list: Vec<ExtEffect> = match back_effects {
+                            .Some(list) => list
+                            .None => { assert false; Vec.new<ExtEffect>() }
+                        }
+                        match pop_list[0u64] {
+                            .Pop => ()
+                            _ => assert false
                         }
                     }
-                    assert found_stars
-                    assert actions.len() == 3u64
-                    assert actions[0u64].id == "open"
-                    assert actions[1u64].id == "copy"
-                    assert actions[2u64].id == "back"
-                    let back_effects = actions[2u64].effects
-                    let pop_list: Vec<ExtEffect> = match back_effects {
-                        .Some(list) => list
-                        .None => { assert false; Vec.new<ExtEffect>() }
-                    }
-                    match pop_list[0u64] {
-                        .Pop => ()
-                        _ => assert false
-                    }
+                    _ => assert false
                 }
                 _ => assert false
             }
@@ -765,6 +798,63 @@ priv fn ex_ts_example_on(root: str, runtime: str, binary: str) needs {
         assert ex_wait_no_process(dir, 2_000u64)
     }
     assert ex_wait_no_process(fixture_path, 2_000u64)
+
+    let fake_bin = "${home}/fakebin"
+    std.sys.Fs.make_dir_all(fake_bin)?
+    let marker = "${home}/gh-marker"
+    let gh_path = "${fake_bin}/gh"
+    let gh_template = """
+#!/bin/sh
+if [ -f "__MARKER__" ]; then
+  echo dummy-gh-token
+  exit 0
+fi
+: > "__MARKER__"
+exec /bin/sleep 8
+"""
+    std.sys.write_text(gh_path, gh_template.replace("__MARKER__", marker))?
+    assert ex_make_executable(gh_path)
+    let offline_env = ex_child_env("${fake_bin}:${launch.path}", home)
+    let offline_cfg = SessionConfig {
+        ext_id: manifest.id.clone()
+        program: launch.program.clone()
+        args: launch.args.clone()
+        cwd: launch.cwd.clone()
+        env: .Some(offline_env)
+        log_path: paths.log.clone()
+        init: ExtRequest.Initialize {
+            api: PROTOCOL_API
+            heme_version: "0.2.1"
+            extension_id: manifest.id.clone()
+            settings: ex_parse_json("{\"api_url\":\"https://127.0.0.1:1\"}")
+            data_dir: paths.data.clone()
+            cache_dir: paths.cache.clone()
+            appearance: "dark"
+        }
+        limits: SessionLimits.standard()
+    }
+    let ch2 = ex_channels()
+    let ExChannels { cmds: cmds2, cmds_tx: cmds_tx2, events: events2, ev_tx: ev_tx2 } = move ch2
+    defer ex_close_channels(move cmds2, move cmds_tx2, move events2, move ev_tx2)
+    scope {
+        let task = fork {
+            let waiting: Vec<PendingRequest> = []
+            run_session(offline_cfg, mut waiting, cmds2, ev_tx2)
+        }
+        defer std.tasks.Task.join_ok(move task)
+        ex_expect_ready(events2)?
+        let started = std.sys.Clock.now()
+        let _ = cmds_tx2.send(.Request { token: 1u64, ext_id: manifest.id.clone(), req: .Query { command: "search", text: "gh" } })
+        assert ex_wait_path_exists(marker, 3_000u64)
+        let _ = cmds_tx2.send(.Request { token: 2u64, ext_id: manifest.id.clone(), req: .Query { command: "search", text: "after" } })
+        let (offline_reason, _) = ex_expect_failed(events2, 2u64)?
+        assert offline_reason.contains("Could not reach GitHub")
+        let elapsed = std.sys.Clock.now() - started
+        assert elapsed < 1_500_000_000u64
+        let _ = cmds_tx2.send(.Stop)
+        ex_expect_stopped(events2)?
+    }
+    assert ex_wait_no_process(fake_bin, 2_000u64)
     assert !ex_process_contains(tmp.path())
 }
 

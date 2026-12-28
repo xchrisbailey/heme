@@ -1,6 +1,6 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { serve } from "./heme.ts";
-import type { Context, Item, Meta, Reply } from "./heme.ts";
+import type { Context, DetailView, Item, Meta, Reply } from "./heme.ts";
 
 interface GitHubRepo {
   id: number;
@@ -32,26 +32,41 @@ function apiUrl(ctx: Context): string {
 
 let cachedToken: string | null | undefined;
 
-function ghToken(): string | null {
-  try {
-    const out = execFileSync("gh", ["auth", "token"], {
-      encoding: "utf8",
-      timeout: 2000,
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    return out.trim() || null;
-  } catch {
-    return null;
-  }
+function ghToken(signal: AbortSignal): Promise<string | null> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value: string | null) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    try {
+      execFile(
+        "gh",
+        ["auth", "token"],
+        { encoding: "utf8", timeout: 2000, signal },
+        (err, stdout) => {
+          if (err) finish(null);
+          else finish(String(stdout).trim() || null);
+        },
+      );
+    } catch {
+      finish(null);
+    }
+  });
 }
 
-function token(): string | null {
+async function token(signal: AbortSignal): Promise<string | null> {
   if (cachedToken !== undefined) return cachedToken;
   // config.toml may be synced with dotfiles, so tokens come only from the environment or gh.
-  const fromEnv = process.env.GITHUB_TOKEN || process.env.GH_TOKEN || "";
-  const value = fromEnv.trim() || ghToken();
-  cachedToken = value && value.length > 0 ? value : null;
-  return cachedToken;
+  const fromEnv = (process.env.GITHUB_TOKEN || process.env.GH_TOKEN || "").trim();
+  if (fromEnv) {
+    cachedToken = fromEnv;
+    return cachedToken;
+  }
+  const value = await ghToken(signal);
+  if (!signal.aborted) cachedToken = value;
+  return value;
 }
 
 async function request(
@@ -63,8 +78,10 @@ async function request(
     "User-Agent": "heme-extension",
     Accept: accept,
   };
-  const auth = token();
-  if (auth) headers.Authorization = `Bearer ${auth}`;
+  if (url.toLowerCase().startsWith("https://")) {
+    const auth = await token(signal);
+    if (auth) headers.Authorization = `Bearer ${auth}`;
+  }
   let response: Response;
   try {
     response = await fetch(url, { headers, signal });
@@ -157,7 +174,7 @@ async function search(text: string, ctx: Context): Promise<Reply> {
   };
 }
 
-async function detail(fullName: string, ctx: Context): Promise<Reply> {
+async function detail(fullName: string, ctx: Context): Promise<DetailView> {
   const api = apiUrl(ctx);
   const encoded = fullName
     .split("/")
@@ -194,16 +211,14 @@ async function detail(fullName: string, ctx: Context): Promise<Reply> {
     { label: "Updated", value: repo.updated_at || "Unknown" },
   ];
   return {
-    view: {
-      type: "detail",
-      markdown,
-      metadata,
-      actions: [
-        { id: "open", title: "Open in browser", effects: [{ type: "open", target: htmlUrl }] },
-        { id: "copy", title: "Copy URL", effects: [{ type: "copy", text: htmlUrl }] },
-        { id: "back", title: "Back", effects: [{ type: "pop" }] },
-      ],
-    },
+    type: "detail",
+    markdown,
+    metadata,
+    actions: [
+      { id: "open", title: "Open in browser", effects: [{ type: "open", target: htmlUrl }] },
+      { id: "copy", title: "Copy URL", effects: [{ type: "copy", text: htmlUrl }] },
+      { id: "back", title: "Back", effects: [{ type: "pop" }] },
+    ],
   };
 }
 
@@ -220,13 +235,14 @@ await serve({
     }
     return search(params.text, ctx);
   },
-  action(params, ctx) {
+  async action(params, ctx) {
     if (params.command !== "search") {
       throw new Error(`Unknown command: ${params.command}`);
     }
     if (params.action === "readme") {
       if (!params.item) throw new Error("Show README needs a repository item");
-      return detail(params.item, ctx);
+      const view = await detail(params.item, ctx);
+      return { effects: [{ type: "push", view }] };
     }
     if (params.action === "open" || params.action === "copy") {
       if (!params.item) throw new Error(`${params.action} needs a repository item`);
