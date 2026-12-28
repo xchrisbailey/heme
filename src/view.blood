@@ -338,6 +338,8 @@ priv fn draw_theme_tile(mut v: ui.View<LauncherMsg>, mode: ThemeMode, active_id:
             border_w: if active { 2.0 } else { 1.0 }
             border: .Some(border)
             radius: panel_radius(id)
+            // The styled name below is the visible one; this label only feeds VoiceOver.
+            color: .Some(ui.Color.clear())
             focus_for: action_id
         })
         v.button_box(

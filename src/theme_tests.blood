@@ -12,6 +12,17 @@ priv fn contrast_ratio(a: ui.Color, b: ui.Color) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+// The renderer blends in linear light, so translucent chips land brighter than sRGB maths suggests.
+priv fn chip_over_panel(chip: ui.Color, panel: ui.Color) -> ui.Color {
+    let k = 1.0 - chip.a
+    ui.Color {
+        r: chip.r * chip.a + panel.r * k
+        g: chip.g * chip.a + panel.g * k
+        b: chip.b * chip.a + panel.b * k
+        a: 1.0
+    }
+}
+
 test "theme segment indexes round-trip for all seven modes" {
     let modes: Vec<ThemeMode> = [.System, .Dark, .Light, .BloodRush, .NeonRonin, .SpiritGrove, .PixelDungeon]
     for ix in 0..modes.len() {
@@ -54,5 +65,10 @@ test "custom theme palettes meet WCAG contrast thresholds" {
         assert contrast_ratio(pal.text_primary, pal.panel_bg) >= 7.0
         assert contrast_ratio(pal.text_muted, pal.panel_bg) >= 4.5
         assert contrast_ratio(pal.row_selected_text, pal.row_selected_bg) >= 4.5
+        assert contrast_ratio(pal.on_accent, pal.accent) >= 4.5
+        let chip = chip_over_panel(pal.pill_bg, pal.panel_bg)
+        assert contrast_ratio(pal.pill_text, chip) >= 4.5
+        assert contrast_ratio(pal.text_muted, chip) >= 4.5
+        assert contrast_ratio(pal.danger, chip) >= 4.5
     }
 }
