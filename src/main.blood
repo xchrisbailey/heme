@@ -81,14 +81,26 @@ priv fn report_action_error(
     mut app: LauncherApp,
     mut sh: ui.Window,
     mut w: ui.Scene<LauncherMsg>,
+    mut host: ExtensionHost,
     message: str,
     ext_id: str,
-) needs { ui.WindowHost } {
-    app.state.report_action_error(message, ext_id)
-    let h = compute_panel_height(app.state)
-    sync_scene_resize(mut app, mut sh, mut w, h)
-    sh.set_visible(true)
-    w.invalidate()
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    deliver_ext_msg(mut w, mut app, .ExtActionFailed { message: message.clone(), ext_id: ext_id.clone() })
+    let follow = std.mem.take(mut app.pending_actions)
+    for next in move follow {
+        let rest_opt = execute_extension_action(move next, mut app, mut sh, mut w, mut host)
+        match move rest_opt {
+            .Some(rest) => app.pending_actions.push(move rest)
+            .None => ()
+        }
+    }
 }
 
 pub fn execute_extension_action(
@@ -116,6 +128,7 @@ pub fn execute_extension_action(
             let kind = w.step_host_with(app, mut sh, draw_launcher)
             let _ = sh.present(mut w, kind, w.wants_frame())
             sh.set_visible(true)
+            app.state.panel_on_screen = true
             .None
         }
         .HidePanel { restore_pid } => {
@@ -126,6 +139,7 @@ pub fn execute_extension_action(
                 } else {
                     sh.set_visible(false)
                 }
+                app.state.panel_on_screen = false
             }
             .None
         }
@@ -148,23 +162,23 @@ pub fn execute_extension_action(
         }
         .CopyText { text } => {
             if !HostClipboard.write(sh, text) {
-                report_action_error(mut app, mut sh, mut w, "Could not copy to the clipboard", "")
+                report_action_error(mut app, mut sh, mut w, mut host, "Could not copy to the clipboard", "")
             }
             .None
         }
         .OpenTarget { target } => {
             if !is_valid_open_target(target) {
-                report_action_error(mut app, mut sh, mut w, "Cannot open ${target}: not a URL or absolute path", "")
+                report_action_error(mut app, mut sh, mut w, mut host, "Cannot open ${target}: not a URL or absolute path", "")
             } else if !MacPlatform.open_target(target) {
-                report_action_error(mut app, mut sh, mut w, "Could not open ${target}", "")
+                report_action_error(mut app, mut sh, mut w, mut host, "Could not open ${target}", "")
             }
             .None
         }
         .RevealPath { path } => {
             if !is_valid_local_path(path) {
-                report_action_error(mut app, mut sh, mut w, "Cannot reveal ${path}: not an absolute path", "")
+                report_action_error(mut app, mut sh, mut w, mut host, "Cannot reveal ${path}: not an absolute path", "")
             } else if !MacPlatform.reveal_in_finder(path) {
-                report_action_error(mut app, mut sh, mut w, "Could not reveal ${path}", "")
+                report_action_error(mut app, mut sh, mut w, mut host, "Could not reveal ${path}", "")
             }
             .None
         }
@@ -175,9 +189,9 @@ pub fn execute_extension_action(
                 std.sys.IoError { .. } => false
             }
             if !exists {
-                report_action_error(mut app, mut sh, mut w, "No log file for '${ext_id}' yet", ext_id)
+                report_action_error(mut app, mut sh, mut w, mut host, "No log file for '${ext_id}' yet", ext_id)
             } else if !MacPlatform.open_target(paths.log) {
-                report_action_error(mut app, mut sh, mut w, "Could not open the log file for '${ext_id}'", ext_id)
+                report_action_error(mut app, mut sh, mut w, mut host, "Could not open the log file for '${ext_id}'", ext_id)
             }
             .None
         }
