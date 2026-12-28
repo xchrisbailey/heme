@@ -7,6 +7,7 @@ pub enum Mode {
         pub status_note: Option<str>
     }
     Extension
+    ExtensionSettings
 }
 
 pub enum LauncherMsg {
@@ -42,6 +43,10 @@ pub enum LauncherMsg {
     ExtScroll { pub dy: f32 }
     ExtSpinnerDue { pub token: u64 }
     ExtToastExpired { pub token: u64, pub seq: u64 }
+    OpenExtensionSettings
+    ToggleExtension { pub id: str }
+    ReloadExtensions
+    OpenExtensionsFolder
 }
 
 pub enum LauncherAction {
@@ -68,6 +73,9 @@ pub enum LauncherAction {
     OpenTarget { pub target: str }
     RevealPath { pub path: str }
     OpenLog { pub ext_id: str }
+    SetExtensionEnabled { pub id: str, pub dir: str, pub on: bool }
+    RescanExtensions
+    OpenExtensionsFolder
 }
 
 pub struct LauncherState {
@@ -97,6 +105,7 @@ pub struct LauncherState {
     pub ext_noview_failed: Option<ExtNoViewPending>
     pub ext_note: Option<ExtNotice>
     pub home: str
+    pub ext_settings: ExtSettingsState
 }
 
 priv fn format_update_ui(
@@ -188,6 +197,7 @@ pub fn LauncherState.new(
         ext_noview_failed: .None
         ext_note: .None
         home: ""
+        ext_settings: ExtSettingsState.empty("")
     }
 }
 
@@ -202,7 +212,7 @@ pub fn has_active_query(q: str) -> bool {
 }
 
 pub fn compute_panel_height(state: LauncherState) -> f32 {
-    if state.mode is .Settings { .. } {
+    if state.mode is .Settings { .. } || state.mode is .ExtensionSettings {
         return SETTINGS_H_PT
     }
     if state.mode is .Extension {
@@ -476,6 +486,9 @@ pub fn LauncherState.reduce(
             if state.mode is .Extension {
                 return state.reduce_ext_query(move q)
             }
+            if state.mode is .ExtensionSettings {
+                return []
+            }
             if state.ext_note is .Some(_) {
                 state.ext_note = .None
             }
@@ -500,6 +513,10 @@ pub fn LauncherState.reduce(
             if state.mode is .Extension {
                 return state.reduce_ext_move(true)
             }
+            if state.mode is .ExtensionSettings {
+                state.ext_settings.move_selection(true)
+                return []
+            }
             let n = state.results.len()
             if n > 0u64 {
                 state.selected = (state.selected + 1u64) % n
@@ -509,6 +526,10 @@ pub fn LauncherState.reduce(
         .MovePrev => {
             if state.mode is .Extension {
                 return state.reduce_ext_move(false)
+            }
+            if state.mode is .ExtensionSettings {
+                state.ext_settings.move_selection(false)
+                return []
             }
             let n = state.results.len()
             if n > 0u64 {
@@ -520,11 +541,17 @@ pub fn LauncherState.reduce(
             if state.mode is .Extension {
                 return state.reduce_ext_activate_selected()
             }
+            if state.mode is .ExtensionSettings {
+                return state.reduce_ext_settings_activate_selected()
+            }
             launch_action_for(mut state, state.selected, index, mut frecency, now_s)
         }
         .ActivateIndex(ix) => {
             if state.mode is .Extension {
                 return state.reduce_ext_activate_index(ix)
+            }
+            if state.mode is .ExtensionSettings {
+                return state.reduce_ext_settings_toggle_index(ix)
             }
             launch_action_for(mut state, ix, index, mut frecency, now_s)
         }
@@ -544,6 +571,10 @@ pub fn LauncherState.reduce(
         .EscapePressed => {
             if state.mode is .Extension {
                 return state.reduce_ext_escape()
+            }
+            if state.mode is .ExtensionSettings {
+                state.mode = .Settings { recording_hotkey: false, status_note: .None }
+                return []
             }
             if state.mode is .Settings { recording_hotkey, .. } {
                 if recording_hotkey {
@@ -647,7 +678,13 @@ pub fn LauncherState.reduce(
             }
         }
         .Retry => state.reduce_ext_retry()
-        .OpenLog => state.reduce_ext_open_log()
+        .OpenLog => {
+            if state.mode is .ExtensionSettings {
+                state.reduce_ext_settings_open_log()
+            } else {
+                state.reduce_ext_open_log()
+            }
+        }
         .Back => {
             if state.mode is .Extension {
                 state.reduce_ext_back()
@@ -655,7 +692,14 @@ pub fn LauncherState.reduce(
                 []
             }
         }
-        .ExtScroll { dy } => state.reduce_ext_scroll(dy)
+        .ExtScroll { dy } => {
+            if state.mode is .ExtensionSettings {
+                state.ext_settings.scroll_by(dy)
+                []
+            } else {
+                state.reduce_ext_scroll(dy)
+            }
+        }
         .ExtSpinnerDue { token } => state.reduce_ext_spinner_due(token)
         .ExtToastExpired { token, seq } => state.reduce_ext_toast_expired(token, seq)
         .Dismiss => {
@@ -676,5 +720,18 @@ pub fn LauncherState.reduce(
             ]
         }
         .QuitRequested => [.Quit]
+        .OpenExtensionSettings => {
+            state.mode = .ExtensionSettings
+            [.RescanExtensions]
+        }
+        .ReloadExtensions => [.RescanExtensions]
+        .OpenExtensionsFolder => [.OpenExtensionsFolder]
+        .ToggleExtension { id } => {
+            if state.mode is .ExtensionSettings {
+                state.reduce_ext_settings_toggle(id)
+            } else {
+                []
+            }
+        }
     }
 }

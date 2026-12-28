@@ -628,7 +628,15 @@ pub fn draw_extension_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<La
                 .OpenLog,
             )
         } else {
-            if view.visible.is_empty() {
+            if !view.notice.is_empty() {
+                let notice_st = v.style(ui.Style {
+                    color: .Some(pal.text_match)
+                    font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                    text_trim: .Cap
+                })
+                v.text_box("view_notice", view.notice, .Fill, .Hug, notice_st)
+                v.describe_live_polite()
+            } else if view.visible.is_empty() {
                 v.text("hints", "", styles.footer_hint)
             } else {
                 match selected_item_index(view) {
@@ -696,6 +704,21 @@ pub fn next_undecoded_image(app: LauncherApp) -> Option<str> {
                         }
                         _ => ()
                     }
+                }
+            }
+        }
+    } else if app.state.mode is .ExtensionSettings {
+        let st = app.state.ext_settings
+        let end = st.visible_end()
+        for i in st.first_visible..end {
+            if i < st.rows.len() {
+                match st.rows[i].icon {
+                    .File(path) => {
+                        if ext_image_path(path) && app.ext_images.find(path).is_none() {
+                            return .Some(path.clone())
+                        }
+                    }
+                    _ => ()
                 }
             }
         }

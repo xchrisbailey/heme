@@ -194,6 +194,9 @@ priv fn execute_actions(
                     let _ = MacPlatform.open_target(paths.log)
                 }
             }
+            .SetExtensionEnabled { .. } => {}
+            .RescanExtensions => {}
+            .OpenExtensionsFolder => {}
         }
     }
     keep_running

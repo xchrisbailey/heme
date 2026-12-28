@@ -1,0 +1,390 @@
+namespace heme
+
+pub fn ext_settings_row_action_id(row: u64) -> ui.Id {
+    ui.key("root").child("xs_body").child("xs_list").child("xs_row").index(row).child("xs_sw").child("action")
+}
+
+priv fn xs_draw_track(
+    mut v: ui.View<LauncherMsg>,
+    checked: bool,
+    track_on: ui.StyleId,
+    track_off: ui.StyleId,
+    knob: ui.StyleId,
+) {
+    v.row("xs_track", ui.Box {
+        w: .Fixed { pt: 44.0 }
+        h: .Fixed { pt: 20.0 }
+        align: .Center
+        justify: if checked { .End } else { .Start }
+        pad: ui.Insets.xy(2.0, 2.0)
+        style: if checked { track_on } else { track_off }
+    }) { mut v =>
+        v.row("xs_knob", ui.Box {
+            w: .Fixed { pt: 16.0 }
+            h: .Fixed { pt: 16.0 }
+            style: knob
+        }) { mut _v => () }
+    }
+}
+
+priv fn xs_draw_row(
+    app: LauncherApp,
+    row_abs: u64,
+    mut v: ui.View<LauncherMsg>,
+    pal: HemePalette,
+    row_normal: ui.StyleId,
+    row_selected: ui.StyleId,
+    name_st: ui.StyleId,
+    name_sel_st: ui.StyleId,
+    desc_st: ui.StyleId,
+    err_st: ui.StyleId,
+    chip_st: ui.StyleId,
+    track_on: ui.StyleId,
+    track_off: ui.StyleId,
+    knob_st: ui.StyleId,
+    broken_visual_st: ui.StyleId,
+) {
+    let st = app.state.ext_settings
+    let is_sel = row_abs == st.selected
+    let broken = st.rows[row_abs].broken
+    let enabled = st.rows[row_abs].enabled
+    v.row_at("xs_row", row_abs, ui.Box {
+        w: .Fill
+        h: .Fixed { pt: EXT_SETTINGS_ROW_H_PT }
+    }) { mut v =>
+        v.stack("xs_sw", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let action_id = v.scope_id().child("action")
+            let action_st = v.style(ui.Style {
+                bg: .Some(if is_sel { pal.row_selected_bg } else { ui.Color.clear() })
+                hover_bg: .Some(if is_sel { pal.row_selected_bg } else { pal.row_hover_bg })
+                radius: 10.0
+                focus_for: action_id
+            })
+            v.button_box(
+                "action",
+                st.rows[row_abs].a11y_label,
+                .Fill,
+                .Fill,
+                action_st,
+                LauncherMsg.ActivateIndex(row_abs),
+            )
+            v.describe_switch(enabled && !broken)
+            if is_sel {
+                v.describe(ui.SELECTED, "")
+            }
+            if broken {
+                v.describe(ui.DISABLED, "")
+            }
+            v.row("xs_visual", ui.Box {
+                w: .Fill
+                h: .Fill
+                align: .Center
+                gap: 10.0
+                pad: ui.Insets.xy(12.0, 0.0)
+                style: if broken { broken_visual_st } else { ui.StyleId.none() }
+            }) { mut v =>
+                v.decorative()
+                draw_ext_icon(
+                    mut v,
+                    "ic",
+                    st.rows[row_abs].icon,
+                    ui.Size { w: 28.0, h: 28.0 },
+                    pal.text_primary,
+                    app.ext_images,
+                )
+                v.col("xs_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.text_box(
+                        "nm",
+                        st.rows[row_abs].name,
+                        .Fill,
+                        .Hug,
+                        if is_sel { name_sel_st } else { name_st },
+                    )
+                    if broken {
+                        v.text_box("err", st.rows[row_abs].error, .Fill, .Hug, err_st)
+                    } else {
+                        v.text_box("desc", st.rows[row_abs].description, .Fill, .Hug, desc_st)
+                    }
+                }
+                if !broken {
+                    v.text("xs_rt", st.rows[row_abs].runtime_label, chip_st)
+                }
+                xs_draw_track(mut v, enabled && !broken, track_on, track_off, knob_st)
+            }
+        }
+    }
+}
+
+pub fn draw_extensions_settings_row(
+    app: LauncherApp,
+    pal: HemePalette,
+    mut v: ui.View<LauncherMsg>,
+) {
+    let count_label = app.state.ext_settings.count_label
+    let label_st = v.style(ui.Style {
+        color: .Some(pal.text_primary)
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(pal.text_muted)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let pill_st = v.style(ui.Style {
+        bg: .Some(pal.pill_bg)
+        color: .Some(pal.pill_text)
+        font: ui.Font.sized(11.5, ui.FACE_MONO)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 3.0)
+    })
+    let chev_st = v.style(ui.Style {
+        color: .Some(pal.text_muted)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+    })
+    v.stack("extensions_row", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: 40.0 }
+    }) { mut v =>
+        let action_id = v.scope_id().child("action")
+        let action_st = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(pal.row_hover_bg)
+            radius: 10.0
+            focus_for: action_id
+        })
+        v.button_box("action", "Extensions", .Fill, .Fill, action_st, LauncherMsg.OpenExtensionSettings)
+        v.row("extensions_visual", ui.Box {
+            w: .Fill
+            h: .Fill
+            align: .Center
+            gap: 10.0
+            pad: ui.Insets.xy(10.0, 0.0)
+        }) { mut v =>
+            v.decorative()
+            v.col("extensions_lbls", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+                v.text("extensions_title", "Extensions", label_st)
+                v.text("extensions_sub", "Lua, TypeScript and executable extensions", sub_st)
+            }
+            v.text("extensions_count", count_label, pill_st)
+            v.text("extensions_chev", "›", chev_st)
+        }
+    }
+}
+
+pub fn draw_extension_settings_mode(
+    app: LauncherApp,
+    pal: HemePalette,
+    mut v: ui.View<LauncherMsg>,
+) {
+    let theme = app.state.effective_theme
+    let no_mods = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    v.key(.Up, no_mods, .MovePrev)
+    v.key(.Down, no_mods, .MoveNext)
+    v.key(.Escape, no_mods, .EscapePressed)
+    v.key(.Char { ch: 114u32 }, cmd, .ReloadExtensions)
+    v.key(.Char { ch: 113u32 }, cmd, .QuitRequested)
+
+    let divider_st = v.style(ui.Style { bg: .Some(pal.divider) })
+    let title_st = v.style(ui.Style {
+        color: .Some(pal.text_primary)
+        font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+    })
+    let count_st = v.style(ui.Style {
+        bg: .Some(pal.pill_bg)
+        color: .Some(pal.pill_text)
+        font: ui.Font.sized(11.5, ui.FACE_MONO)
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 3.0)
+    })
+    let trust_st = v.style(ui.Style {
+        color: .Some(pal.text_primary)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        text_trim: .Cap
+    })
+    let path_st = v.style(ui.Style {
+        color: .Some(pal.text_secondary)
+        font: ui.Font.sized(12.5, ui.FACE_MONO)
+        text_trim: .Cap
+    })
+    let row_normal = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(pal.row_hover_bg)
+        radius: 10.0
+    })
+    let row_selected = v.style(ui.Style {
+        bg: .Some(pal.row_selected_bg)
+        hover_bg: .Some(pal.row_selected_bg)
+        radius: 10.0
+    })
+    let name_st = v.style(ui.Style {
+        color: .Some(pal.text_primary)
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM)
+        text_trim: .Cap
+    })
+    let name_sel_st = v.style(ui.Style {
+        color: .Some(pal.text_primary)
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+        text_trim: .Cap
+    })
+    let desc_st = v.style(ui.Style {
+        color: .Some(pal.text_muted)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        text_trim: .Cap
+    })
+    let err_st = v.style(ui.Style {
+        color: .Some(ext_tone_color(.Error, pal))
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        text_trim: .Cap
+    })
+    let chip_st = v.style(ui.Style {
+        bg: .Some(pal.pill_bg)
+        color: .Some(pal.pill_text)
+        font: ui.Font.sized(11.0, ui.FACE_MONO)
+        radius: 6.0
+        pad: ui.Insets.xy(6.0, 2.0)
+    })
+    let track_on = v.style(ui.Style {
+        bg: .Some(pal.accent)
+        radius: 10.0
+    })
+    let track_off = v.style(ui.Style {
+        bg: .Some(pal.text_muted.with_alpha(0.45))
+        radius: 10.0
+    })
+    let knob_st = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 0.96))
+        radius: 8.0
+    })
+    let broken_visual_st = v.style(ui.Style { opacity: 0.55 })
+    let footer_hint_st = v.style(ui.Style {
+        color: .Some(pal.text_muted)
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
+
+    // Header
+    v.row("xs_hdr", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: 52.0 }
+        align: .Center
+        justify: .SpaceBetween
+        pad: ui.Insets.xy(18.0, 0.0)
+    }) { mut v =>
+        v.row("xs_hdr_left", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+            v.text("xs_title", "Extensions", title_st)
+            v.text("xs_count", app.state.ext_settings.count_label, count_st)
+        }
+        ui.kit.button(
+            mut v,
+            "xs_back",
+            "Esc Back",
+            ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+            theme,
+            .EscapePressed,
+        )
+    }
+    v.rect("xs_div1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: divider_st })
+
+    // Body
+    v.col("xs_body", ui.Box {
+        w: .Fill
+        h: .Fill
+        gap: 8.0
+        pad: ui.Insets.xy(12.0, 10.0)
+    }) { mut v =>
+        v.text_box("xs_trust", EXT_SETTINGS_TRUST, .Fill, .Hug, trust_st)
+        let n = app.state.ext_settings.rows.len()
+        if n == 0u64 {
+            v.col("xs_empty", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: EXT_SETTINGS_ROW_H_PT * EXT_SETTINGS_VISIBLE_ROWS.to_f32() }
+                align: .Center
+                justify: .Center
+                gap: 10.0
+            }) { mut v =>
+                v.text("xs_empty_title", "No extensions found", path_st)
+                let root = app.state.ext_settings.root
+                let shown_path = if root.is_empty() { "~/.config/heme/extensions" } else { root }
+                v.text_box("xs_path", shown_path, .Fill, .Hug, path_st)
+                ui.kit.button(
+                    mut v,
+                    "xs_empty_open",
+                    "Open Extensions Folder",
+                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
+                    theme,
+                    .OpenExtensionsFolder,
+                )
+            }
+        } else {
+            v.col("xs_list", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: EXT_SETTINGS_ROW_H_PT * EXT_SETTINGS_VISIBLE_ROWS.to_f32() }
+                gap: 0.0
+            }) { mut v =>
+                let st = app.state.ext_settings
+                let end = st.visible_end()
+                for abs in st.first_visible..end {
+                    xs_draw_row(
+                        app,
+                        abs,
+                        mut v,
+                        pal,
+                        row_normal,
+                        row_selected,
+                        name_st,
+                        name_sel_st,
+                        desc_st,
+                        err_st,
+                        chip_st,
+                        track_on,
+                        track_off,
+                        knob_st,
+                        broken_visual_st,
+                    )
+                }
+            }
+            v.on_input(|move ev| match ev.kind {
+                .Wheel { dy, .. } => .Send(LauncherMsg.ExtScroll { dy })
+                _ => .Pass
+            })
+        }
+    }
+
+    // Footer
+    v.rect("xs_div2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: divider_st })
+    v.row("xs_ftr", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: 46.0 }
+        align: .Center
+        justify: .SpaceBetween
+        pad: ui.Insets.xy(16.0, 0.0)
+    }) { mut v =>
+        v.text("xs_hints", "↑↓ Select · Space Toggle · ⌘R Reload", footer_hint_st)
+        v.row("xs_actions", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            ui.kit.button(
+                mut v,
+                "xs_open_folder",
+                "Open Extensions Folder",
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                theme,
+                .OpenExtensionsFolder,
+            )
+            let no_log = app.state.ext_settings.rows.is_empty()
+            ui.kit.button(
+                mut v,
+                "xs_open_log",
+                "Open Log",
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: no_log },
+                theme,
+                .OpenLog,
+            )
+            ui.kit.button(
+                mut v,
+                "xs_reload",
+                "Reload",
+                ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
+                theme,
+                .ReloadExtensions,
+            )
+        }
+    }
+}

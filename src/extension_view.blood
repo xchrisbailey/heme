@@ -53,6 +53,8 @@ pub struct ExtensionView {
     pub pending: Option<ExtRequestSpec>
     pub toast: Option<ExtToast>
     pub toast_seq: u64
+    pub notice: str
+    pub unavailable: bool
     pub show_spinner: bool
     pub spinner_armed: bool
     pub filter_index: ExtFilterIndex
@@ -154,6 +156,8 @@ pub fn ExtensionView.new(
         pending: .Some(pending)
         toast: .None
         toast_seq: 0u64
+        notice: ""
+        unavailable: false
         show_spinner: false
         spinner_armed: false
         filter_index: ExtFilterIndex.new()
@@ -636,6 +640,9 @@ pub fn LauncherState.reduce_ext_query(mut state: LauncherState, move q: str) -> 
     let page = ext_page_size(state)
     state.ext_views.views[ix].query = q.clone()
     if filter is .Extension {
+        if state.ext_views.views[ix].unavailable {
+            return state.show_unavailable_toast()
+        }
         let token = state.ext_views.alloc_token()
         let ext_id = state.ext_views.views[ix].ext_id.clone()
         let command_id = state.ext_views.views[ix].command_id.clone()
@@ -703,6 +710,9 @@ pub fn LauncherState.reduce_ext_escape(mut state: LauncherState) -> Vec<Launcher
         state.ext_views.views[ix].query = ""
         state.ext_views.views[ix].selected = 0u64
         if filter is .Extension {
+            if state.ext_views.views[ix].unavailable {
+                return state.show_unavailable_toast()
+            }
             let token = state.ext_views.alloc_token()
             let ext_id = state.ext_views.views[ix].ext_id.clone()
             let command_id = state.ext_views.views[ix].command_id.clone()
@@ -891,6 +901,8 @@ priv fn LauncherState.apply_effects(
                         pending: .None
                         toast: .None
                         toast_seq: 0u64
+                        notice: ""
+                        unavailable: false
                         show_spinner: false
                         spinner_armed: false
                         filter_index: ExtFilterIndex.new()
@@ -1053,6 +1065,19 @@ pub fn LauncherState.reduce_ext_failed(
     move out
 }
 
+priv fn LauncherState.show_unavailable_toast(mut state: LauncherState) -> Vec<LauncherAction> {
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return [] }
+    let ix = n - 1u64
+    state.ext_views.views[ix].toast = .Some(ExtToast {
+        message: EXT_SETTINGS_UNAVAILABLE_MSG.clone()
+        tone: .Error
+    })
+    state.ext_views.views[ix].toast_seq = state.ext_views.views[ix].toast_seq + 1u64
+    state.ext_views.views[ix].menu = .None
+    []
+}
+
 priv fn LauncherState.launch_view_action(
     mut state: LauncherState,
     move action: ExtAction,
@@ -1061,6 +1086,9 @@ priv fn LauncherState.launch_view_action(
     let n = state.ext_views.views.len()
     if n == 0u64 { return [] }
     let ix = n - 1u64
+    if state.ext_views.views[ix].unavailable {
+        return state.show_unavailable_toast()
+    }
     let ext_id = state.ext_views.views[ix].ext_id.clone()
     match action.effects {
         .Some(effects) => {
@@ -1158,9 +1186,14 @@ priv fn LauncherState.retry_ext_view(mut state: LauncherState) -> Vec<LauncherAc
     let n = state.ext_views.views.len()
     if n == 0u64 { return [] }
     let ix = n - 1u64
-    if !(state.ext_views.views[ix].status is .Failed { .. }) {
+    if state.ext_views.views[ix].unavailable {
+        return state.show_unavailable_toast()
+    }
+    let notice_reload = !state.ext_views.views[ix].notice.is_empty()
+    if !(state.ext_views.views[ix].status is .Failed { .. }) && !notice_reload {
         return []
     }
+    state.ext_views.views[ix].notice = ""
     let spec_opt: Option<ExtRequestSpec> = match state.ext_views.views[ix].pending {
         .Some(spec) => .Some(spec.clone())
         .None => .Some(.Open { query: state.ext_views.views[ix].query.clone() })
