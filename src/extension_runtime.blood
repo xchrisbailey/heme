@@ -189,11 +189,10 @@ priv fn engine_order(choice: EngineChoice) -> Vec<EngineKind> {
     }
 }
 
-pub fn child_env(path: str) -> Vec<str> needs { std.sys.Env } {
-    let pairs = std.sys.Env.vars()
-    let out: Vec<str> = Vec.with_capacity(pairs.len() + 1u64)
+pub fn child_env(vars: Vec<(str, str)>, path: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(vars.len() + 1u64)
     let replaced = false
-    for pair in pairs {
+    for pair in vars {
         let (key, value) = pair
         if key == "PATH" {
             out.push("PATH=${path}")
@@ -222,28 +221,57 @@ priv fn exit_success(status: std.sys.Exit) -> bool {
     }
 }
 
+const CAPTURE_SLICE_NS: u64 = 20_000_000u64
+
+priv fn cancel_requested(cancel: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    cancel.with(|a| -> u64 { a.load(.SeqCst) }) != 0u64
+}
+
 /// Runs one probe with stdin closed and a hard timeout so an interactive shell or engine cannot wait on input.
-priv fn run_capture(program: str, move args: Vec<str>, timeout_ns: u64) -> Option<std.sys.Output> needs { std.sys.Process } {
+/// Waits in short slices so quitting Heme does not have to sit out a hanging login shell.
+priv fn run_capture(
+    program: str,
+    move args: Vec<str>,
+    timeout_ns: u64,
+    cancel: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Option<std.sys.Output> needs { std.sys.Process } {
     let cmd = std.sys.Command {
         program: program.clone()
         args: move args
         cwd: ""
         stdout: .Capture
-        stderr: .Null
+        stderr: .Capture
         timeout_ns
     }
     let opts = std.sys.SpawnOptions.piped()
     opts.stdin = .Null
     opts.stderr = .Null
-    let child = std.sys.spawn_io(cmd, opts) catch {
+    let c = std.sys.spawn_io(cmd, opts) catch {
         std.sys.IoError { .. } => return .None
     }
-    let out = child.close() catch {
-        std.sys.IoError { .. } => return .None
+    let status_opt: Option<std.sys.Exit> = .None
+    while status_opt is .None && !cancel_requested(cancel) {
+        let waited: Option<std.sys.Exit> = try {
+            c.wait_within(CAPTURE_SLICE_NS)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.IoChild.abort(move c)
+                return .None
+            }
+        }
+        status_opt = waited
     }
-    .Some(out)
+    // A background process started by a shell profile can hold stdout open after the shell exits,
+    // so take what is there instead of waiting for end of file.
+    let bytes = std.bytes.Bytes.new()
+    while status_opt is .Some(_) {
+        let got = try { c.read_stdout_within(mut bytes, 0u64)? } catch { std.sys.IoError { .. } => 0u64 }
+        if got == 0u64 { break }
+    }
+    std.sys.IoChild.abort(move c)
+    let .Some(status) = status_opt else { return .None }
+    .Some(std.sys.Output { status, stdout: std.text.from_utf8_lossy(bytes.view_of()), stderr: "" })
 }
-
 priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
     let resolved_opt: Option<str> = try {
         .Some(std.sys.Fs.resolve(path)?)
@@ -263,7 +291,7 @@ priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
     (st.mode & 0o111u16) != 0u16
 }
 
-priv fn find_engine(engine: EngineKind, path: str, timeout_ns: u64) -> EngineSearch needs { std.sys.Fs, std.sys.Process } {
+priv fn find_engine(engine: EngineKind, path: str, timeout_ns: u64, cancel: std.sync.Shared<std.sync.Atomic<u64>>) -> EngineSearch needs { std.sys.Fs, std.sys.Process } {
     let exe = executable_name(engine)
     let old_version: Option<EngineVersion> = .None
     for dir in path_entries(path) {
@@ -272,7 +300,7 @@ priv fn find_engine(engine: EngineKind, path: str, timeout_ns: u64) -> EngineSea
             continue
         }
         let args: Vec<str> = ["--version"]
-        let out_opt = run_capture(candidate, move args, timeout_ns)
+        let out_opt = run_capture(candidate, move args, timeout_ns, cancel)
         let .Some(out) = out_opt else { continue }
         if !exit_success(out.status) {
             continue
@@ -322,7 +350,7 @@ priv fn launch_failure_message(choice: EngineChoice, too_old: Option<EngineVersi
     }
 }
 
-priv fn resolve_launch_within(manifest: ExtensionManifest, path: str, timeout_ns: u64) -> LaunchSpec needs { std.sys.Fs, std.sys.Process } fails { LaunchError } {
+priv fn resolve_launch_within(manifest: ExtensionManifest, path: str, timeout_ns: u64, cancel: std.sync.Shared<std.sync.Atomic<u64>>) -> LaunchSpec needs { std.sys.Fs, std.sys.Process } fails { LaunchError } {
     let entry_path = std.path.join(manifest.dir, manifest.entry)
     match manifest.runtime {
         .Lua => {
@@ -341,7 +369,7 @@ priv fn resolve_launch_within(manifest: ExtensionManifest, path: str, timeout_ns
         .TypeScript => {
             let too_old: Option<EngineVersion> = .None
             for engine in engine_order(manifest.engine) {
-                match find_engine(engine, path, timeout_ns) {
+                match find_engine(engine, path, timeout_ns, cancel) {
                     .Found { program } => return ts_launch_spec(engine, program, entry_path, manifest, path)
                     .TooOld { version } => {
                         if too_old.is_none() {
@@ -357,15 +385,33 @@ priv fn resolve_launch_within(manifest: ExtensionManifest, path: str, timeout_ns
 }
 
 pub fn resolve_launch(manifest: ExtensionManifest, path: str) -> LaunchSpec needs { std.sys.Fs, std.sys.Process } fails { LaunchError } {
-    resolve_launch_within(manifest, path, ENGINE_PROBE_TIMEOUT_NS)?
+    let cancel: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic<u64>(move cancel)
+    resolve_launch_within(manifest, path, ENGINE_PROBE_TIMEOUT_NS, cancel)?
 }
 
-pub fn discover_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    discover_path_within(ENGINE_PROBE_TIMEOUT_NS)
+pub fn resolve_launch_with_cancel(
+    manifest: ExtensionManifest,
+    path: str,
+    cancel: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> LaunchSpec needs { std.sys.Fs, std.sys.Process } fails { LaunchError } {
+    resolve_launch_within(manifest, path, ENGINE_PROBE_TIMEOUT_NS, cancel)?
 }
 
-priv fn discover_path_within(timeout_ns: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let shell = choose_shell(std.sys.Env.var("SHELL"))
+pub struct ShellEnv {
+    pub shell: Option<str>
+    pub path: Option<str>
+    pub home: str
+    pub user: str
+    pub cancel: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn ShellEnv.close(move env: ShellEnv) {
+    std.sync.Shared.release_atomic<u64>(move env.cancel)
+}
+
+pub fn discover_path(env: ShellEnv, timeout_ns: u64) -> str needs { std.sys.Fs, std.sys.Process } {
+    let shell = choose_shell(env.shell)
     let shell_exists_opt: Option<bool> = try {
         .Some(std.sys.Fs.exists(shell)?)
     } catch {
@@ -375,7 +421,7 @@ priv fn discover_path_within(timeout_ns: u64) -> str needs { std.sys.Env, std.sy
     let probe = "printf '%s' '${RUNTIME_PATH_BEGIN}'; printenv PATH; printf '%s' '${RUNTIME_PATH_END}'"
     let out_opt: Option<std.sys.Output> = if shell_exists {
         let args: Vec<str> = ["-ilc", probe]
-        run_capture(shell, move args, timeout_ns)
+        run_capture(shell, move args, timeout_ns, env.cancel)
     } else {
         .None
     }
@@ -383,15 +429,17 @@ priv fn discover_path_within(timeout_ns: u64) -> str needs { std.sys.Env, std.sy
         .Some(out) => extract_between_markers(out.stdout, RUNTIME_PATH_BEGIN, RUNTIME_PATH_END)
         .None => .None
     }
-    let raw_path: str = match discovered {
+    let fallback: str = match env.path {
+        .Some(p) => p.clone()
+        .None => ""
+    }
+    let raw_path: str = match move discovered {
         .Some(found) => if found.is_empty() {
-            std.sys.Env.var("PATH") ?? ""
+            fallback
         } else {
             found
         }
-        .None => std.sys.Env.var("PATH") ?? ""
+        .None => fallback
     }
-    let home = std.sys.Env.var("HOME") ?? ""
-    let user = std.sys.Env.var("USER") ?? ""
-    merge_path(raw_path, home, user)
+    merge_path(raw_path, env.home, env.user)
 }

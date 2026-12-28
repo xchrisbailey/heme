@@ -108,6 +108,15 @@ pub fn ViewStack.alloc_token(mut stack: ViewStack) -> u64 {
     token
 }
 
+pub fn ViewStack.has_token(stack: ViewStack, token: u64) -> bool {
+    for i in 0..stack.views.len() {
+        if stack.views[i].token == token {
+            return true
+        }
+    }
+    false
+}
+
 pub fn ExtRequestSpec.build(spec: ExtRequestSpec, command_id: str) -> ExtRequest {
     match spec {
         .Open { query } => .Open { command: command_id.clone(), query: query.clone() }

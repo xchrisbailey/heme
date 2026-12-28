@@ -758,14 +758,14 @@ end
 priv struct LuaE2EChannels {
     cmds: std.sync.Channel<SessionCmd>
     cmds_tx: std.sync.Sink<SessionCmd>
-    events: std.sync.Channel<SessionEvent>
-    ev_tx: std.sync.Sink<SessionEvent>
+    events: std.sync.Channel<SessionEnvelope>
+    ev_tx: std.sync.Sink<SessionEnvelope>
 }
 
 priv fn lua_e2e_channels() -> LuaE2EChannels {
     let cmds = std.sync.Channel.unbounded<SessionCmd>()
     let cmds_tx = cmds.sink()
-    let events = std.sync.Channel.unbounded<SessionEvent>()
+    let events = std.sync.Channel.unbounded<SessionEnvelope>()
     let ev_tx = events.sink()
     LuaE2EChannels { cmds, cmds_tx, events, ev_tx }
 }
@@ -773,8 +773,8 @@ priv fn lua_e2e_channels() -> LuaE2EChannels {
 priv fn lua_e2e_close_channels(
     move cmds: std.sync.Channel<SessionCmd>,
     move cmds_tx: std.sync.Sink<SessionCmd>,
-    move events: std.sync.Channel<SessionEvent>,
-    move ev_tx: std.sync.Sink<SessionEvent>,
+    move events: std.sync.Channel<SessionEnvelope>,
+    move ev_tx: std.sync.Sink<SessionEnvelope>,
 ) {
     std.sync.Sink.release(move ev_tx)
     std.sync.Channel.release(move events)
@@ -782,29 +782,29 @@ priv fn lua_e2e_close_channels(
     std.sync.Channel.release(move cmds)
 }
 
-priv fn lua_e2e_recv(events: std.sync.Channel<SessionEvent>, timeout_ms: u64) -> SessionEvent fails { ProtocolError } {
+priv fn lua_e2e_recv(events: std.sync.Channel<SessionEnvelope>, timeout_ms: u64) -> SessionEvent fails { ProtocolError } {
     let res = events.recv_timeout(timeout_ms * 1_000_000u64)
-    let .Ok(ev) = move res else {
+    let .Ok(env) = move res else {
         fail ProtocolError { message: "timed out waiting for a session event" }
     }
-    ev
+    env.event
 }
 
-priv fn lua_e2e_expect_ready(events: std.sync.Channel<SessionEvent>) fails { ProtocolError } {
+priv fn lua_e2e_expect_ready(events: std.sync.Channel<SessionEnvelope>) fails { ProtocolError } {
     let ev = lua_e2e_recv(events, 5_000u64)?
     if !(ev is .Ready) {
         fail ProtocolError { message: "expected Ready" }
     }
 }
 
-priv fn lua_e2e_expect_stopped(events: std.sync.Channel<SessionEvent>) fails { ProtocolError } {
+priv fn lua_e2e_expect_stopped(events: std.sync.Channel<SessionEnvelope>) fails { ProtocolError } {
     let ev = lua_e2e_recv(events, 5_000u64)?
     if !(ev is .Stopped) {
         fail ProtocolError { message: "expected Stopped" }
     }
 }
 
-priv fn lua_e2e_expect_replied(events: std.sync.Channel<SessionEvent>, want_token: u64) -> ExtReply fails { ProtocolError } {
+priv fn lua_e2e_expect_replied(events: std.sync.Channel<SessionEnvelope>, want_token: u64) -> ExtReply fails { ProtocolError } {
     let ev = lua_e2e_recv(events, 5_000u64)?
     match move ev {
         .Replied { token, reply } => {
@@ -817,7 +817,7 @@ priv fn lua_e2e_expect_replied(events: std.sync.Channel<SessionEvent>, want_toke
     }
 }
 
-priv fn lua_e2e_expect_failed_reason(events: std.sync.Channel<SessionEvent>, want_token: u64) -> str fails { ProtocolError } {
+priv fn lua_e2e_expect_failed_reason(events: std.sync.Channel<SessionEnvelope>, want_token: u64) -> str fails { ProtocolError } {
     let ev = lua_e2e_recv(events, 5_000u64)?
     match move ev {
         .Failed { token, reason, .. } => {
@@ -909,7 +909,7 @@ end
             program: heme_bin.clone()
             args: launch.args.clone()
             cwd: launch.cwd.clone()
-            env: .Some(child_env(launch.path))
+            env: .Some(child_env(std.sys.Env.vars(), launch.path))
             log_path: "${tmp.path()}/logs/demo.log"
             init: ExtRequest.Initialize {
                 api: PROTOCOL_API
