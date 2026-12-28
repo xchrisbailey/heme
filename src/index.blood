@@ -1,0 +1,314 @@
+namespace heme
+
+pub const FINDER_APP_PATH: str = "/System/Library/CoreServices/Finder.app"
+pub const FINDER_BUNDLE_ID: str = "com.apple.finder"
+
+pub struct AppEntry {
+    pub id: str
+    pub name: str
+    pub alt_name: str
+    pub name_bytes: Vec<u8>
+    pub alt_name_bytes: Vec<u8>
+    pub name_lower: str
+    pub path: str
+    pub resolved_path: str
+    pub bundle_id: str
+    pub dir_label: str
+    pub mtime_ns: i64
+}
+
+pub fn AppEntry.make(
+    name: str,
+    alt_name: str,
+    path: str,
+    resolved_path: str,
+    bundle_id: str,
+    dir_label: str,
+    mtime_ns: i64,
+) -> AppEntry {
+    let id = if !bundle_id.is_empty() {
+        bundle_id.clone()
+    } else {
+        resolved_path.clone()
+    }
+    AppEntry {
+        id
+        name: name.clone()
+        alt_name: alt_name.clone()
+        name_bytes: std.bytes.of_str(name)
+        alt_name_bytes: std.bytes.of_str(alt_name)
+        name_lower: ascii_lower_str(name)
+        path: path.clone()
+        resolved_path: resolved_path.clone()
+        bundle_id: bundle_id.clone()
+        dir_label: dir_label.clone()
+        mtime_ns
+    }
+}
+
+pub struct ScanRoot {
+    pub dir: str
+    pub max_depth: u64
+    pub label: str
+}
+
+priv fn path_basename(p: str) -> str {
+    let flavor = std.path.host_flavor()
+    let name_opt: Option<str> = try { .Some(std.path.file_name_in(flavor, p)?) } catch { std.NotFound { .. } => .None }
+    name_opt ?? "Apps"
+}
+
+pub fn default_scan_roots(home: str, extra_dirs: [str]) -> Vec<ScanRoot> {
+    let roots: Vec<ScanRoot> = []
+    roots.push(ScanRoot { dir: "/Applications", max_depth: 2u64, label: "Applications" })
+    if !home.is_empty() {
+        roots.push(ScanRoot { dir: "${home}/Applications", max_depth: 2u64, label: "Applications" })
+    }
+    roots.push(ScanRoot { dir: "/System/Applications", max_depth: 2u64, label: "System" })
+    roots.push(ScanRoot { dir: "/System/Library/CoreServices/Applications", max_depth: 1u64, label: "System" })
+    roots.push(ScanRoot { dir: "/System/Cryptexes/App/System/Applications", max_depth: 1u64, label: "System" })
+    for dir in extra_dirs {
+        let trimmed = dir.trim()
+        if !trimmed.is_empty() {
+            let lbl = path_basename(trimmed)
+            roots.push(ScanRoot { dir: trimmed.clone(), max_depth: 2u64, label: lbl })
+        }
+    }
+    move roots
+}
+
+pub fn watch_root_dirs(home: str, extra_dirs: [str]) -> Vec<str> {
+    let dirs: Vec<str> = []
+    dirs.push("/Applications")
+    if !home.is_empty() {
+        dirs.push("${home}/Applications")
+    }
+    dirs.push("/System/Applications")
+    dirs.push("/System/Library/CoreServices/Applications")
+    dirs.push("/System/Cryptexes/App/System/Applications")
+    for dir in extra_dirs {
+        let trimmed = dir.trim()
+        if !trimmed.is_empty() {
+            dirs.push(trimmed.clone())
+        }
+    }
+    move dirs
+}
+
+pub struct AppIndex {
+    pub apps: Vec<AppEntry>
+}
+
+pub struct IndexDiff {
+    pub added: Vec<str>
+    pub removed: Vec<str>
+    pub modified_paths: Vec<str>
+}
+
+priv fn is_app_bundle_name(name: str) -> bool {
+    let lower = ascii_lower_str(name)
+    lower.ends_with(".app") && lower.len() > 4u64
+}
+
+priv fn strip_app_ext(name: str) -> str {
+    let n = name.len()
+    if n > 4u64 {
+        let tail = ascii_lower_str(name[(n - 4u64)..n].clone())
+        if tail == ".app" {
+            return name[0u64..(n - 4u64)].clone()
+        }
+    }
+    name.clone()
+}
+
+priv fn is_excluded(meta: BundleMeta, excluded: [str]) -> bool {
+    if excluded.is_empty() { return false }
+    let bid_l = ascii_lower_str(meta.bundle_id)
+    let name_l = ascii_lower_str(meta.display_name)
+    for item in excluded {
+        let pat = ascii_lower_str(item.trim())
+        if pat.is_empty() { continue }
+        if pat == bid_l || pat == name_l {
+            return true
+        }
+    }
+    false
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    if dir.ends_with("/") {
+        "${dir}${name}"
+    } else {
+        "${dir}/${name}"
+    }
+}
+
+priv fn compare_str_asc(a: str, b: str) -> Ordering {
+    let min_len = std.num.min(a.len(), b.len())
+    for i in 0..min_len {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if ab < bb { return .Less }
+        if ab > bb { return .Greater }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn maybe_add_bundle(
+    path: str,
+    dir_label: str,
+    excluded: [str],
+    mut seen_resolved: Set<str>,
+    mut seen_bundle_ids: Set<str>,
+    mut apps: Vec<AppEntry>,
+) needs { MacPlatform } {
+    let .Some(meta) = MacPlatform.bundle_meta(path) else { return }
+    let is_finder = meta.bundle_id == FINDER_BUNDLE_ID
+    if (meta.is_background_only || meta.is_ui_element) && !is_finder {
+        return
+    }
+    if is_excluded(meta, excluded) {
+        return
+    }
+    let resolved = if !meta.resolved_path.is_empty() {
+        meta.resolved_path.clone()
+    } else {
+        path.clone()
+    }
+    if seen_resolved.contains(resolved) {
+        return
+    }
+    if !meta.bundle_id.is_empty() && seen_bundle_ids.contains(meta.bundle_id) {
+        return
+    }
+    seen_resolved.insert(resolved.clone())
+    if !meta.bundle_id.is_empty() {
+        seen_bundle_ids.insert(meta.bundle_id.clone())
+    }
+    let leaf = path_basename(path)
+    let stem = strip_app_ext(leaf)
+    let name = if !meta.display_name.is_empty() { meta.display_name.clone() } else { stem.clone() }
+    let alt_name = if ascii_lower_str(stem) != ascii_lower_str(name) { stem } else { "" }
+    apps.push(AppEntry.make(name, alt_name, path, resolved, meta.bundle_id, dir_label, meta.mtime_ns))
+}
+
+priv fn scan_dir(
+    dir: str,
+    depth: u64,
+    max_depth: u64,
+    label: str,
+    excluded: [str],
+    mut seen_resolved: Set<str>,
+    mut seen_bundle_ids: Set<str>,
+    mut apps: Vec<AppEntry>,
+) needs { std.sys.Fs, MacPlatform } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(entries) = entries_opt else { return }
+    for entry in entries {
+        if entry.name.is_empty() || entry.name.starts_with(".") {
+            continue
+        }
+        let child_path = join_path(dir, entry.name)
+        if is_app_bundle_name(entry.name) {
+            if entry.kind is .Dir || entry.kind is .Symlink {
+                maybe_add_bundle(child_path, label, excluded, mut seen_resolved, mut seen_bundle_ids, mut apps)
+            }
+            // Never descend inside an `.app` bundle.
+            continue
+        }
+        if entry.kind is .Dir && depth < max_depth {
+            let next_label = if entry.name == "Utilities" { "Utilities" } else { label }
+            scan_dir(
+                child_path,
+                depth + 1u64,
+                max_depth,
+                next_label,
+                excluded,
+                mut seen_resolved,
+                mut seen_bundle_ids,
+                mut apps,
+            )
+        }
+    }
+}
+
+pub fn AppIndex.scan_roots(
+    roots: [ScanRoot],
+    finder_path: Option<str>,
+    excluded: [str],
+) -> AppIndex needs { std.sys.Fs, MacPlatform } {
+    let seen_resolved: Set<str> = Set.new()
+    let seen_bundle_ids: Set<str> = Set.new()
+    let apps: Vec<AppEntry> = []
+
+    for root in roots {
+        scan_dir(
+            root.dir,
+            1u64,
+            root.max_depth,
+            root.label,
+            excluded,
+            mut seen_resolved,
+            mut seen_bundle_ids,
+            mut apps,
+        )
+    }
+
+    if finder_path is .Some(fp) && !fp.is_empty() {
+        maybe_add_bundle(fp, "System", excluded, mut seen_resolved, mut seen_bundle_ids, mut apps)
+    }
+
+    apps.sort_by { a, b =>
+        let cmp = compare_str_asc(a.name_lower, b.name_lower)
+        if cmp is .Equal {
+            compare_str_asc(a.path, b.path)
+        } else {
+            cmp
+        }
+    }
+
+    AppIndex { apps: move apps }
+}
+
+pub fn AppIndex.scan(cfg: Config) -> AppIndex needs { std.sys.Env, std.sys.Fs, MacPlatform } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let roots = default_scan_roots(home, cfg.extra_dirs.view_of())
+    AppIndex.scan_roots(roots.view_of(), .Some(FINDER_APP_PATH), cfg.excluded_apps.view_of())
+}
+
+pub fn AppIndex.diff(old: AppIndex, next: AppIndex) -> IndexDiff {
+    let old_by_id: Map<str, u64> = Map.new()
+    for i in 0..old.apps.len() {
+        old_by_id.insert(old.apps[i].id.clone(), i)
+    }
+    let next_ids: Set<str> = Set.new()
+    let added: Vec<str> = []
+    let modified: Vec<str> = []
+    for i in 0..next.apps.len() {
+        let cur = next.apps[i]
+        next_ids.insert(cur.id.clone())
+        if old_by_id.get_view(cur.id) is .Some(old_i) {
+            let prev = old.apps[old_i]
+            if prev.mtime_ns != cur.mtime_ns || prev.path != cur.path {
+                modified.push(cur.path.clone())
+            }
+        } else {
+            added.push(cur.path.clone())
+        }
+    }
+    let removed: Vec<str> = []
+    for i in 0..old.apps.len() {
+        if !next_ids.contains(old.apps[i].id) {
+            removed.push(old.apps[i].path.clone())
+        }
+    }
+    IndexDiff { added: move added, removed: move removed, modified_paths: move modified }
+}

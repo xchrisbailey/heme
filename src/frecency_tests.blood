@@ -1,0 +1,66 @@
+namespace heme
+
+test "frecency decay buckets are strictly ordered" {
+    let now: u64 = 10_000_000u64
+    let store = FrecencyStore.new()
+    store.record_launch("hour", now - 600u64)
+    store.record_launch("day", now - 7200u64)
+    store.record_launch("week", now - 200_000u64)
+    store.record_launch("month", now - 1_000_000u64)
+    store.record_launch("old", now - 5_000_000u64)
+
+    let s_hour = store.score("hour", now)
+    let s_day = store.score("day", now)
+    let s_week = store.score("week", now)
+    let s_month = store.score("month", now)
+    let s_old = store.score("old", now)
+    let s_none = store.score("unknown", now)
+
+    assert s_none == 0u64
+    assert s_hour > s_day
+    assert s_day > s_week
+    assert s_week > s_month
+    assert s_month > s_old
+    assert s_old > 0u64
+}
+
+test "frecency increases monotonically with launch count" {
+    let now: u64 = 5_000_000u64
+    let store = FrecencyStore.new()
+    store.record_launch("app.a", now - 100u64)
+    let s1 = store.score("app.a", now)
+
+    for _i in 0..4u64 {
+        store.record_launch("app.a", now - 100u64)
+    }
+    let s5 = store.score("app.a", now)
+
+    for _i in 0..15u64 {
+        store.record_launch("app.a", now - 100u64)
+    }
+    let s20 = store.score("app.a", now)
+
+    assert s5 > s1
+    assert s20 > s5
+}
+
+test "frecency save_to and load_from round-trip and corrupt fallback under MemFs" {
+    provide { std.sys.MemFs } {
+        let path = "/data/heme/frecency.json"
+        let empty = FrecencyStore.load_from(path)
+        assert empty.score("com.apple.Safari", 1_000_100u64) == 0u64
+
+        let store = FrecencyStore.new()
+        store.record_launch("com.apple.Safari", 1_000_000u64)
+        store.record_launch("com.apple.Safari", 1_000_060u64)
+        store.record_launch("com.apple.finder", 999_000u64)
+        store.save_to(path)?
+
+        let reloaded = FrecencyStore.load_from(path)
+        assert reloaded.score("com.apple.Safari", 1_000_100u64) > reloaded.score("com.apple.finder", 1_000_100u64)
+
+        std.sys.write_text(path, "{not valid json")?
+        let fallback = FrecencyStore.load_from(path)
+        assert fallback.score("com.apple.Safari", 1_000_100u64) == 0u64
+    }
+}

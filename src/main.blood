@@ -1,0 +1,459 @@
+namespace heme
+
+pub const HOTKEY_SUMMON_ID: u32 = 1u32
+pub const EV_APP_DIR_CHANGED: u32 = 0x4001u32
+pub const EV_MENUBAR_ACTION: u32 = 0x4002u32
+pub const PREWARM_LIMIT: u64 = 32u64
+
+priv fn position_panel_on_active_display(mut sh: ui.Window, panel_w: f32, panel_h: f32) needs { ui.WindowHost } {
+    let dm_opt = sh.display_at_pointer()
+    let dm_fallback = if dm_opt.is_some() { dm_opt } else { sh.window_display() }
+    let .Some(dm) = dm_fallback else { return }
+    let vr = dm.visible_rect()
+    let raw_x = vr.x + (vr.w - panel_w) * 0.5
+    // Cocoa visibleFrame and set_panel_origin use a bottom-left origin.
+    // Anchor the panel's top edge 22% down from the top so results expand downward smoothly.
+    let top_y = vr.y + vr.h * 0.78
+    let raw_y = top_y - panel_h
+    let max_x = vr.x + std.num.max(0.0, vr.w - panel_w)
+    let max_y = vr.y + std.num.max(0.0, vr.h - panel_h)
+    let x = std.num.clamp(raw_x, vr.x, max_x)
+    let y = std.num.clamp(raw_y, vr.y, max_y)
+    let _ = sh.set_panel_origin(x, y)
+}
+
+priv fn sync_scene_resize(
+    mut app: LauncherApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<LauncherMsg>,
+    height_pt: f32,
+) needs { ui.WindowHost } {
+    let h_f32 = std.num.max(height_pt, SEARCH_BAR_H_PT)
+    sh.set_logical_size(PANEL_WIDTH_PT.to_u32(), h_f32.to_u32())
+    w.input_with(
+        mut app,
+        ui.Input.Resize { width: PANEL_WIDTH_PT, height: h_f32 },
+        draw_launcher,
+        on_launcher_msg,
+    )
+    w.invalidate()
+    let kind = w.step_host_with(app, mut sh, draw_launcher)
+    if !(kind is .Idle) || sh.has_pending_submit() {
+        let _ = sh.present(mut w, kind, w.wants_frame())
+    }
+}
+
+priv fn focus_search_field(
+    mut app: LauncherApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<LauncherMsg>,
+) needs { ui.WindowHost } {
+    if w.control(search_field_id()).is_none() {
+        let _ = w.step_host_with(app, mut sh, draw_launcher)
+    }
+    w.input_with(
+        mut app,
+        ui.Input.Focus { id: search_field_id() },
+        draw_launcher,
+        on_launcher_msg,
+    )
+    w.invalidate()
+}
+
+priv fn execute_actions(
+    move actions: Vec<LauncherAction>,
+    mut app: LauncherApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<LauncherMsg>,
+    mb_handle: Option<MenuBarHandle>,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.WindowHost, MacPlatform } {
+    let keep_running = true
+    for act in move actions {
+        match move act {
+            .ShowPanel => {
+                let h = compute_panel_height(app.state)
+                sync_scene_resize(mut app, mut sh, mut w, h)
+                position_panel_on_active_display(mut sh, PANEL_WIDTH_PT, h)
+                if app.state.mode is .Search {
+                    focus_search_field(mut app, mut sh, mut w)
+                }
+                let kind = w.step_host_with(app, mut sh, draw_launcher)
+                let _ = sh.present(mut w, kind, w.wants_frame())
+                sh.set_visible(true)
+            }
+            .HidePanel { restore_pid } => {
+                if restore_pid > 0 {
+                    let _ = sh.hide_to_app(restore_pid)
+                } else {
+                    sh.set_visible(false)
+                }
+            }
+            .LaunchApp { path, bundle_id, app_id } => {
+                let _ = app_id
+                let _ = MacPlatform.launch_or_focus(path, bundle_id)
+            }
+            .RevealApp { path } => {
+                let _ = MacPlatform.reveal_in_finder(path)
+            }
+            .ResizePanel { height_pt } => {
+                sync_scene_resize(mut app, mut sh, mut w, height_pt)
+            }
+            .RebindHotkey { chord } => {
+                let ok = sh.register_hotkey(HOTKEY_SUMMON_ID, chord.key_code, chord.mods)
+                let follow = app.state.on_hotkey_rebind_result(chord, ok)
+                if !follow.is_empty() {
+                    let still = execute_actions(move follow, mut app, mut sh, mut w, mb_handle)
+                    if !still { keep_running = false }
+                }
+                w.invalidate()
+            }
+            .SetLoginItem { enabled } => {
+                let status = MacPlatform.set_login_item(enabled)
+                let follow = app.state.on_login_item_result(status)
+                if !follow.is_empty() {
+                    let still = execute_actions(move follow, mut app, mut sh, mut w, mb_handle)
+                    if !still { keep_running = false }
+                }
+                w.invalidate()
+            }
+            .SetMenuBarIcon { visible } => {
+                if mb_handle is .Some(mb) {
+                    MacPlatform.menubar_set_visible(mb, visible)
+                }
+            }
+            .SetAutoCheckUpdates { enabled } => {
+                let _ = MacPlatform.updater_set_auto_check(enabled)
+            }
+            .CheckForUpdates => {
+                let _ = MacPlatform.updater_check()
+            }
+            .SaveConfig => {
+                try { app.state.config.save()? } catch {
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("heme: failed to save config")
+                }
+            }
+            .SaveFrecency => {
+                try { app.frecency.save()? } catch {
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("heme: failed to save frecency")
+                }
+            }
+            .UpdateTheme { theme } => {
+                let _ = sh.set_theme(theme)
+                let _ = sh.set_glass(glass_knobs_for(theme))
+                w.invalidate()
+            }
+            .FocusSearch => {
+                focus_search_field(mut app, mut sh, mut w)
+            }
+            .Quit => {
+                keep_running = false
+            }
+        }
+    }
+    keep_running
+}
+
+priv fn run_launcher() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, ui.WindowHost, MacPlatform } {
+    let cfg = Config.load()
+    let frec = FrecencyStore.load()
+    let index = AppIndex.scan(cfg)
+    let now_s = now_epoch_s()
+    let sys_dark = MacPlatform.system_is_dark()
+    let login_st = MacPlatform.login_item_status()
+    let init_running = MacPlatform.running_bundle_ids()
+
+    let state = LauncherState.new(move cfg, sys_dark, login_st)
+    state.running_bundle_ids = move init_running
+    state.prewarm_paths = build_prewarm_paths(index, frec, now_s, PREWARM_LIMIT)
+    let ranker = Ranker.new()
+    state.rerank(index, mut ranker, frec, now_s)
+
+    let init_theme = state.effective_theme
+    let init_hk = state.config.hotkey
+    let init_h = compute_panel_height(state)
+    let sh = ui.Window.open(
+        PANEL_WIDTH_PT,
+        init_h,
+        "Heme",
+        init_theme,
+        ui.SurfaceMode.FloatingPanel { start_hidden: true, focus: .Activating },
+    )
+    if !sh.is_open() {
+        return 2u8
+    }
+    defer sh.close()
+
+    let _ = sh.set_dock_icon_visible(false)
+    let _ = sh.set_glass(glass_knobs_for(init_theme))
+    let _ = sh.register_hotkey(HOTKEY_SUMMON_ID, init_hk.key_code, init_hk.mods)
+
+    let upd_st = MacPlatform.updater_init(state.config.auto_check_updates)
+    let ver_str = MacPlatform.app_version()
+    state.updater_status = upd_st
+    state.set_app_version(move ver_str)
+
+    let mb_handle = MacPlatform.menubar_create(state.config.show_menu_bar_icon)
+    defer {
+        if mb_handle is .Some(mb) {
+            MacPlatform.menubar_destroy(mb)
+        }
+    }
+    let mb_wake: Option<ui.FdWake> = if mb_handle is .Some(mb) {
+        sh.watch_fd(mb.pipe_fd, EV_MENUBAR_ACTION)
+    } else {
+        .None
+    }
+    defer {
+        let taken = std.mem.take(mut mb_wake)
+        if taken is .Some(fw) {
+            let fw_mut = fw
+            fw_mut.close()
+        }
+    }
+
+    let home = std.sys.Env.var("HOME") ?? ""
+    let watch_dirs = watch_root_dirs(home, state.config.extra_dirs.view_of())
+    let watch_handle = MacPlatform.watch_start(watch_dirs.view_of())
+    defer {
+        if watch_handle is .Some(wh) {
+            MacPlatform.watch_stop(wh)
+        }
+    }
+    let fd_wake: Option<ui.FdWake> = if watch_handle is .Some(wh) {
+        sh.watch_fd(wh.pipe_fd, EV_APP_DIR_CHANGED)
+    } else {
+        .None
+    }
+    defer {
+        let taken = std.mem.take(mut fd_wake)
+        if taken is .Some(fw) {
+            let fw_mut = fw
+            fw_mut.close()
+        }
+    }
+
+    let app = LauncherApp {
+        state: move state
+        index: move index
+        ranker: move ranker
+        frecency: move frec
+        now_s
+        pending_actions: []
+    }
+
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, init_h)
+
+    // Warm the Metal pipeline and icon atlas offscreen before the very first hotkey summon.
+    app.state.prewarm_active = true
+    let pw_kind = w.step_host_with(app, mut sh, draw_launcher)
+    let _ = sh.present_offscreen(mut w, pw_kind, false)
+    app.state.prewarm_active = false
+
+    let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+    let ev_buf: Vec<ui.engine.HostEvent> = Vec.filled(32u64, empty_ev)
+    let outline = ui.OutlineText {}
+
+    let running = true
+    while running {
+        let wait_ms: u64 = if !app.state.visible {
+            60_000u64
+        } else if w.wants_frame() {
+            16u64
+        } else {
+            60_000u64
+        }
+        let n = sh.poll_window(wait_ms, mut ev_buf.items.slice_mut(0u64, 32u64), mut w, outline)
+        app.now_s = now_epoch_s()
+
+        for i in 0..n {
+            let ev = ev_buf[i]
+            if ev.kind == ui.engine.EV_QUIT {
+                running = false
+                break
+            } else if ev.kind == EV_APP_DIR_CHANGED {
+                if watch_handle is .Some(wh) {
+                    MacPlatform.watch_drain(wh.pipe_fd)
+                }
+                if fd_wake is .Some(fw) {
+                    let _ = fw.rearm()
+                }
+                let next_idx = AppIndex.scan(app.state.config)
+                let diff = AppIndex.diff(app.index, next_idx)
+                for mp in diff.modified_paths {
+                    let _ = sh.evict_icon(mp)
+                }
+                for rp in diff.removed {
+                    let _ = sh.evict_icon(rp)
+                }
+                app.index = move next_idx
+                if app.state.visible {
+                    app.state.rerank(app.index, mut app.ranker, app.frecency, app.now_s)
+                    sync_scene_resize(mut app, mut sh, mut w, compute_panel_height(app.state))
+                }
+            } else if ev.kind == EV_MENUBAR_ACTION {
+                if mb_handle is .Some(mb) {
+                    while true {
+                        let mb_act = MacPlatform.menubar_poll_action(mb.pipe_fd)
+                        if mb_act is .None {
+                            break
+                        } else if mb_act is .Open {
+                            let prev_pid = MacPlatform.frontmost_pid()
+                            let dark_now = MacPlatform.system_is_dark()
+                            let running_now = MacPlatform.running_bundle_ids()
+                            let acts = app.state.on_summon(
+                                prev_pid,
+                                dark_now,
+                                move running_now,
+                                app.index,
+                                mut app.ranker,
+                                app.frecency,
+                                app.now_s,
+                            )
+                            if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle) {
+                                running = false
+                                break
+                            }
+                        } else if mb_act is .Settings {
+                            let prev_pid = MacPlatform.frontmost_pid()
+                            let dark_now = MacPlatform.system_is_dark()
+                            let running_now = MacPlatform.running_bundle_ids()
+                            let acts = app.state.on_summon_settings(
+                                prev_pid,
+                                dark_now,
+                                move running_now,
+                                app.index,
+                                mut app.ranker,
+                                app.frecency,
+                                app.now_s,
+                            )
+                            if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle) {
+                                running = false
+                                break
+                            }
+                        } else if mb_act is .CheckUpdates {
+                            if app.state.updater_status is .Ready {
+                                if app.state.visible {
+                                    app.state.visible = false
+                                    sh.set_visible(false)
+                                }
+                                let _ = MacPlatform.updater_check()
+                            } else {
+                                let prev_pid = MacPlatform.frontmost_pid()
+                                let dark_now = MacPlatform.system_is_dark()
+                                let running_now = MacPlatform.running_bundle_ids()
+                                let acts = app.state.on_summon_settings(
+                                    prev_pid,
+                                    dark_now,
+                                    move running_now,
+                                    app.index,
+                                    mut app.ranker,
+                                    app.frecency,
+                                    app.now_s,
+                                )
+                                app.state.mode = .Settings {
+                                    recording_hotkey: false
+                                    status_note: .Some(updater_unavailable_note(app.state.updater_status))
+                                }
+                                if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle) {
+                                    running = false
+                                    break
+                                }
+                            }
+                        } else if mb_act is .Quit {
+                            running = false
+                            break
+                        }
+                    }
+                }
+                if mb_wake is .Some(fw) {
+                    let _ = fw.rearm()
+                }
+                if !running {
+                    break
+                }
+            } else if ev.kind == ui.engine.EV_HOTKEY && ev.a.to_u32() == HOTKEY_SUMMON_ID {
+                if app.state.visible {
+                    let prev_pid = app.state.prev_app_pid
+                    app.state.visible = false
+                    if prev_pid > 0 {
+                        let _ = sh.hide_to_app(prev_pid)
+                    } else {
+                        sh.set_visible(false)
+                    }
+                } else {
+                    let prev_pid = MacPlatform.frontmost_pid()
+                    let dark_now = MacPlatform.system_is_dark()
+                    let running_now = MacPlatform.running_bundle_ids()
+                    let acts = app.state.on_summon(
+                        prev_pid,
+                        dark_now,
+                        move running_now,
+                        app.index,
+                        mut app.ranker,
+                        app.frecency,
+                        app.now_s,
+                    )
+                    if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle) {
+                        running = false
+                        break
+                    }
+                }
+            } else if ev.kind == ui.engine.EV_BLUR {
+                let acts = app.state.on_blur()
+                if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle) {
+                    running = false
+                    break
+                }
+            } else if ev.kind == ui.engine.EV_FOCUS {
+                if app.state.visible && (app.state.mode is .Search) && w.focused() != search_field_id() {
+                    focus_search_field(mut app, mut sh, mut w)
+                }
+            } else if ev.kind == ui.engine.EV_KEY && (app.state.mode is .Settings { recording_hotkey: true, .. }) {
+                if ev.input(0.0, 0.0) is .Some(.Key { key, mods }) {
+                    if key is .Escape {
+                        let acts = app.state.reduce(.CancelRecordHotkey, app.index, mut app.ranker, mut app.frecency, app.now_s)
+                        if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle) {
+                            running = false
+                            break
+                        }
+                        w.invalidate()
+                    } else if HotkeyChord.from_key_event(key, mods) is .Some(chord) {
+                        let acts = app.state.reduce(.RecordedHotkey(chord), app.index, mut app.ranker, mut app.frecency, app.now_s)
+                        if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle) {
+                            running = false
+                            break
+                        }
+                    }
+                }
+            } else {
+                let alive = sh.route_event_with(ev, mut w, mut app, draw_launcher, on_launcher_msg)
+                if !app.pending_actions.is_empty() {
+                    let drained = std.mem.take(mut app.pending_actions)
+                    if !execute_actions(move drained, mut app, mut sh, mut w, mb_handle) {
+                        running = false
+                        break
+                    }
+                }
+                if !alive {
+                    running = false
+                    break
+                }
+            }
+        }
+
+        if running && app.state.visible {
+            let kind = w.step_host_with(app, mut sh, draw_launcher)
+            if !(kind is .Idle) || sh.has_pending_submit() {
+                let _ = sh.present(mut w, kind, w.wants_frame())
+            }
+        }
+    }
+
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, HemeMacSys, MacPlatformLive } {
+        run_launcher()
+    }
+}

@@ -1,0 +1,131 @@
+namespace heme
+
+priv fn fake_meta(
+    display_name: str,
+    bundle_id: str,
+    resolved_path: str,
+    is_ui_element: bool,
+    is_background_only: bool,
+    mtime_ns: i64,
+) -> BundleMeta {
+    BundleMeta {
+        display_name: display_name.clone()
+        bundle_id: bundle_id.clone()
+        resolved_path: resolved_path.clone()
+        is_ui_element
+        is_background_only
+        mtime_ns
+    }
+}
+
+test "indexer scans depth 2, skips app internals, deduplicates Safari, and filters helpers" {
+    let entries: Vec<FakeBundleEntry> = [
+        FakeBundleEntry {
+            path: "/Applications/Safari.app"
+            meta: fake_meta("Safari", "com.apple.Safari", "/System/Cryptexes/App/System/Applications/Safari.app", false, false, 100i64)
+        }
+        FakeBundleEntry {
+            path: "/System/Cryptexes/App/System/Applications/Safari.app"
+            meta: fake_meta("Safari", "com.apple.Safari", "/System/Cryptexes/App/System/Applications/Safari.app", false, false, 100i64)
+        }
+        FakeBundleEntry {
+            path: "/Applications/Code.app"
+            meta: fake_meta("Visual Studio Code", "com.microsoft.VSCode", "/Applications/Code.app", false, false, 200i64)
+        }
+        FakeBundleEntry {
+            path: "/Applications/Utilities/TerminalTool.app"
+            meta: fake_meta("Terminal Tool", "com.example.termtool", "/Applications/Utilities/TerminalTool.app", false, false, 300i64)
+        }
+        FakeBundleEntry {
+            path: "/Applications/Code.app/Contents/Helper.app"
+            meta: fake_meta("Code Helper", "com.microsoft.VSCode.Helper", "/Applications/Code.app/Contents/Helper.app", false, false, 400i64)
+        }
+        FakeBundleEntry {
+            path: "/Applications/BgDaemon.app"
+            meta: fake_meta("BgDaemon", "com.example.bg", "/Applications/BgDaemon.app", false, true, 500i64)
+        }
+        FakeBundleEntry {
+            path: "/Applications/MenuAgent.app"
+            meta: fake_meta("MenuAgent", "com.example.agent", "/Applications/MenuAgent.app", true, false, 600i64)
+        }
+        FakeBundleEntry {
+            path: "/Applications/Excluded.app"
+            meta: fake_meta("Excluded App", "com.example.excluded", "/Applications/Excluded.app", false, false, 700i64)
+        }
+        FakeBundleEntry {
+            path: "/System/Library/CoreServices/Finder.app"
+            meta: fake_meta("Finder", "com.apple.finder", "/System/Library/CoreServices/Finder.app", true, false, 800i64)
+        }
+        FakeBundleEntry {
+            path: "/opt/custom/Extra.app"
+            meta: fake_meta("Extra", "com.example.extra", "/opt/custom/Extra.app", false, false, 900i64)
+        }
+    ]
+    let fcfg = FakePlatformConfig { entries: move entries }
+    let extra: Vec<str> = ["/opt/custom"]
+    let roots = default_scan_roots("/Users/chris", extra.view_of())
+    let excluded: Vec<str> = ["com.example.excluded"]
+
+    provide { std.sys.MemFs, MacPlatformFake(fcfg) } {
+        std.sys.Fs.make_dir_all("/Applications/Safari.app")?
+        std.sys.Fs.make_dir_all("/Applications/Code.app/Contents/Helper.app")?
+        std.sys.Fs.make_dir_all("/Applications/Utilities/TerminalTool.app")?
+        std.sys.Fs.make_dir_all("/Applications/BgDaemon.app")?
+        std.sys.Fs.make_dir_all("/Applications/MenuAgent.app")?
+        std.sys.Fs.make_dir_all("/Applications/Excluded.app")?
+        std.sys.Fs.make_dir_all("/System/Cryptexes/App/System/Applications/Safari.app")?
+        std.sys.Fs.make_dir_all("/System/Library/CoreServices/Finder.app")?
+        std.sys.Fs.make_dir_all("/opt/custom/Extra.app")?
+
+        let idx = AppIndex.scan_roots(roots.view_of(), .Some(FINDER_APP_PATH), excluded.view_of())
+        assert idx.apps.len() == 5u64
+        // Sorted alphabetically by name_lower: Extra, Finder, Safari, Terminal Tool, Visual Studio Code
+        assert idx.apps[0].name == "Extra"
+        assert idx.apps[1].name == "Finder"
+        assert idx.apps[2].name == "Safari"
+        assert idx.apps[2].path == "/Applications/Safari.app"
+        assert idx.apps[3].name == "Terminal Tool"
+        assert idx.apps[3].dir_label == "Utilities"
+        assert idx.apps[4].name == "Visual Studio Code"
+        assert idx.apps[4].alt_name == "Code"
+    }
+}
+
+test "indexer diff detects added, removed, and modified bundles" {
+    let old = AppIndex {
+        apps: [
+            AppEntry.make("Safari", "", "/Applications/Safari.app", "/Applications/Safari.app", "com.apple.Safari", "Applications", 100i64)
+            AppEntry.make("Notes", "", "/System/Applications/Notes.app", "/System/Applications/Notes.app", "com.apple.Notes", "System", 200i64)
+            AppEntry.make("OldApp", "", "/Applications/OldApp.app", "/Applications/OldApp.app", "com.example.old", "Applications", 300i64)
+        ]
+    }
+    let next = AppIndex {
+        apps: [
+            AppEntry.make("Safari", "", "/Applications/Safari.app", "/Applications/Safari.app", "com.apple.Safari", "Applications", 100i64)
+            AppEntry.make("Notes", "", "/System/Applications/Notes.app", "/System/Applications/Notes.app", "com.apple.Notes", "System", 250i64)
+            AppEntry.make("NewApp", "", "/Applications/NewApp.app", "/Applications/NewApp.app", "com.example.new", "Applications", 400i64)
+        ]
+    }
+    let diff = AppIndex.diff(old, next)
+    assert diff.added.len() == 1u64
+    assert diff.added[0] == "/Applications/NewApp.app"
+    assert diff.removed.len() == 1u64
+    assert diff.removed[0] == "/Applications/OldApp.app"
+    assert diff.modified_paths.len() == 1u64
+    assert diff.modified_paths[0] == "/System/Applications/Notes.app"
+}
+
+test "indexer live macOS scan finds Finder and deduplicated Safari" {
+    provide { std.sys.Host, HemeMacSys, MacPlatformLive } {
+        let idx = AppIndex.scan(Config.default())
+        assert idx.apps.len() > 10u64
+        let safari_count: u64 = 0u64
+        let found_finder = false
+        for app in idx.apps {
+            if app.bundle_id == "com.apple.Safari" { safari_count = safari_count + 1u64 }
+            if app.bundle_id == "com.apple.finder" { found_finder = true }
+        }
+        assert found_finder
+        assert safari_count == 1u64
+    }
+}

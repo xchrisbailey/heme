@@ -1,0 +1,285 @@
+namespace heme
+
+pub struct RankedResult {
+    pub app_idx: u64
+    pub score: i64
+    pub match_positions: Vec<u64>
+}
+
+@derive(Copy)
+pub struct ScoreSlot {
+    pub app_idx: u64
+    pub score: i64
+    pub matched_alt: bool
+}
+
+pub struct Ranker {
+    priv matcher: fuzzy.Matcher
+    priv needle_buf: std.bytes.Bytes
+    priv candidates: Vec<ScoreSlot>
+}
+
+pub fn Ranker.new() -> Ranker {
+    Ranker {
+        matcher: fuzzy.Matcher.new(.Smart)
+        needle_buf: std.bytes.Bytes.with_capacity(64u64)
+        candidates: Vec.with_capacity(512u64)
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn trim_query_bounds(q: str) -> (u64, u64) {
+    let start: u64 = 0u64
+    let end: u64 = q.len()
+    while start < end && is_ascii_ws(q.byte(start)) {
+        start = start + 1u64
+    }
+    while end > start && is_ascii_ws(q.byte(end - 1u64)) {
+        end = end - 1u64
+    }
+    (start, end)
+}
+
+priv fn fold_ascii_byte(b: u8, folding: bool) -> u8 {
+    if folding && b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn slice_eq_fold(hay: [u8], at: u64, needle: [u8], folding: bool) -> bool {
+    if at > hay.len() || needle.len() > hay.len() - at {
+        return false
+    }
+    for i in 0..needle.len() {
+        if fold_ascii_byte(hay[at + i], folding) != fold_ascii_byte(needle[i], folding) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_word_sep(b: u8) -> bool {
+    b == 32u8 || b == 45u8 || b == 95u8 || b == 46u8 || b == 47u8
+}
+
+/// Zero-alloc launcher tier bonus: exact match (+500), start prefix (+200), word prefix (+100).
+priv fn tier_bonus(hay: [u8], needle: [u8], folding: bool) -> i64 {
+    if needle.is_empty() || hay.len() < needle.len() {
+        return 0i64
+    }
+    if hay.len() == needle.len() && slice_eq_fold(hay, 0u64, needle, folding) {
+        return 500i64
+    }
+    if slice_eq_fold(hay, 0u64, needle, folding) {
+        return 200i64
+    }
+    let lim = hay.len() - needle.len() + 1u64
+    let i: u64 = 1u64
+    while i < lim {
+        if is_word_sep(hay[i - 1u64]) && slice_eq_fold(hay, i, needle, folding) {
+            return 100i64
+        }
+        i = i + 1u64
+    }
+    0i64
+}
+
+/// Populates `r.candidates` sorted descending by score (tie-break ascending by `app_idx`).
+/// Once `r` is warm, performs zero heap allocations per candidate.
+pub fn Ranker.score_candidates(
+    mut r: Ranker,
+    query: str,
+    index: AppIndex,
+    frecency: FrecencyStore,
+    running: Set<str>,
+    now_s: u64,
+) {
+    r.candidates.clear()
+    r.needle_buf.clear()
+
+    let (start, end) = trim_query_bounds(query)
+    if start == end {
+        for i in 0..index.apps.len() {
+            let app = index.apps[i]
+            let frec = frecency.score(app.id, now_s)
+            let run_bonus = if !app.bundle_id.is_empty() && running.contains(app.bundle_id) {
+                1i64
+            } else {
+                0i64
+            }
+            let sc = frec.to_i64() * 10i64 + run_bonus
+            r.candidates.push(ScoreSlot { app_idx: i, score: sc, matched_alt: false })
+        }
+    } else {
+        for j in start..end {
+            r.needle_buf.push_byte(query.byte(j))
+        }
+        let needle = r.needle_buf.view_of()
+        let fold = fuzzy.fold_of(.Smart, needle)
+        let folding = fold is .Fold
+
+        for i in 0..index.apps.len() {
+            let app = index.apps[i]
+            let name_bytes = app.name_bytes.view_of()
+            let best_score: Option<i64> = .None
+            let matched_alt = false
+
+            if r.matcher.score_only_folded(needle, name_bytes, fold) is .Some(n_sc) {
+                let total = n_sc + tier_bonus(name_bytes, needle, folding)
+                best_score = .Some(total)
+            }
+
+            if !app.alt_name_bytes.is_empty() {
+                let alt_bytes = app.alt_name_bytes.view_of()
+                if r.matcher.score_only_folded(needle, alt_bytes, fold) is .Some(a_sc) {
+                    let alt_total = a_sc + tier_bonus(alt_bytes, needle, folding)
+                    let replace = if best_score is .Some(cur) { alt_total > cur } else { true }
+                    if replace {
+                        best_score = .Some(alt_total)
+                        matched_alt = true
+                    }
+                }
+            }
+
+            if best_score is .Some(base) {
+                let frec = frecency.score(app.id, now_s)
+                let boost = if frec > 180u64 { 180i64 } else { frec.to_i64() }
+                r.candidates.push(ScoreSlot { app_idx: i, score: base + boost, matched_alt })
+            }
+        }
+    }
+
+    r.candidates.sort_by { a, b =>
+        if a.score > b.score {
+            .Less
+        } else if a.score < b.score {
+            .Greater
+        } else if a.app_idx < b.app_idx {
+            .Less
+        } else if a.app_idx > b.app_idx {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+priv fn Ranker.candidate_count(r: Ranker) -> u64 {
+    r.candidates.len()
+}
+
+pub fn Ranker.candidate_at(r: Ranker, ix: u64) -> ScoreSlot {
+    r.candidates[ix]
+}
+
+/// Ranks `index` for `query`, writing the top `limit` results into `out` and computing
+/// `match_positions` only for those winners.
+pub fn Ranker.rank_into(
+    mut r: Ranker,
+    query: str,
+    index: AppIndex,
+    frecency: FrecencyStore,
+    running: Set<str>,
+    now_s: u64,
+    limit: u64,
+    mut out: Vec<RankedResult>,
+) {
+    r.score_candidates(query, index, frecency, running, now_s)
+    out.clear()
+    let top_n = std.num.min(limit, r.candidates.len())
+    let has_query = !r.needle_buf.is_empty()
+    let needle = r.needle_buf.view_of()
+    let fold = fuzzy.fold_of(.Smart, needle)
+
+    for k in 0..top_n {
+        let slot = r.candidates[k]
+        let pos: Vec<u64> = []
+        if has_query && !slot.matched_alt {
+            let app = index.apps[slot.app_idx]
+            let _ = r.matcher.match_indices_folded_into(needle, app.name_bytes.view_of(), fold, mut pos)
+        }
+        out.push(RankedResult {
+            app_idx: slot.app_idx
+            score: slot.score
+            match_positions: move pos
+        })
+    }
+}
+
+pub fn Ranker.rank(
+    mut r: Ranker,
+    query: str,
+    index: AppIndex,
+    frecency: FrecencyStore,
+    running: Set<str>,
+    now_s: u64,
+    limit: u64,
+) -> Vec<RankedResult> {
+    let out: Vec<RankedResult> = Vec.with_capacity(limit)
+    r.rank_into(query, index, frecency, running, now_s, limit, mut out)
+    move out
+}
+
+/// Builds a synthetic 250-app catalog for unit tests and zero-alloc checks.
+priv fn build_synthetic_catalog_250() -> AppIndex {
+    let apps: Vec<AppEntry> = Vec.with_capacity(250u64)
+    let seed_names = [
+        "Safari"
+        "Finder"
+        "Activity Monitor"
+        "Visual Studio Code"
+        "Terminal"
+        "System Settings"
+        "Notes"
+        "Calendar"
+        "Mail"
+        "Messages"
+    ]
+    for i in 0..250u64 {
+        let name = if i < seed_names.len() {
+            seed_names[i].clone()
+        } else {
+            let grp = i / 10u64
+            let sub = i % 10u64
+            "Studio App ${grp} Module ${sub}"
+        }
+        let alt = if name == "Visual Studio Code" { "Code" } else { "" }
+        apps.push(AppEntry.make(
+            name,
+            alt,
+            "/Applications/App${i}.app",
+            "/Applications/App${i}.app",
+            "com.heme.bench.app${i}",
+            "Applications",
+            1000i64 + i.to_i64(),
+        ))
+    }
+    AppIndex { apps: move apps }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn score_zero_alloc_check(
+    mut r: Ranker,
+    query: str,
+    idx: AppIndex,
+    frec: FrecencyStore,
+    running: Set<str>,
+    now_s: u64,
+) -> u64 {
+    r.score_candidates(query, idx, frec, running, now_s)
+    r.candidate_count()
+}
+
+test "ranker warm score_candidates performs zero heap allocations on 250 apps" {
+    let idx = build_synthetic_catalog_250()
+    let frec = FrecencyStore.new()
+    frec.record_launch("com.heme.bench.app0", 1000u64)
+    let running: Set<str> = Set.new()
+    running.insert("com.heme.bench.app1")
+
+    let ranker = Ranker.new()
+    ranker.score_candidates("saf", idx, frec, running, 1050u64)
+    let count = score_zero_alloc_check(mut ranker, "saf", idx, frec, running, 1050u64)
+    assert count > 0u64
+}

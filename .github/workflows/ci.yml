@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: 0.0.25
+  BLOOD_SHA256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
+
+jobs:
+  macos:
+    name: macOS Check, Test & Lint
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Blood toolchain and store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood/toolchains/v0.0.25
+            ~/.cache/blood
+          key: blood-${{ env.BLOOD_VERSION }}-macos-arm64-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-${{ env.BLOOD_VERSION }}-macos-arm64-
+
+      - name: Install Blood toolchain
+        run: |
+          set -euo pipefail
+          install_dir="$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          if [[ ! -x "$install_dir/blood" ]]; then
+            archive="$RUNNER_TEMP/blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+            curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-macos-arm64.tar.gz" -o "$archive"
+            actual_sha="$(shasum -a 256 "$archive" | awk '{print $1}')"
+            if [[ "$actual_sha" != "$BLOOD_SHA256" ]]; then
+              echo "::error::Blood ${BLOOD_VERSION} SHA-256 mismatch: expected ${BLOOD_SHA256}, got ${actual_sha}"
+              exit 1
+            fi
+            rm -rf "$install_dir"
+            mkdir -p "$install_dir"
+            tar -xzf "$archive" -C "$install_dir"
+            rm -f "$archive"
+          fi
+          mkdir -p "$HOME/.blood/bin"
+          ln -sfn "toolchains/v${BLOOD_VERSION}" "$HOME/.blood/default"
+          ln -sfn "../default/blood" "$HOME/.blood/bin/blood"
+          ln -sfn "../default/blood-dev" "$HOME/.blood/bin/blood-dev"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Show Blood version
+        run: blood --version
+
+      - name: Check, test, lint, and syntax-check scripts
+        run: |
+          set -euo pipefail
+          blood pkg fetch
+          blood check
+          blood test
+          blood lint
+          bash -n scripts/*.sh

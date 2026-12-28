@@ -1,0 +1,467 @@
+namespace heme
+
+pub enum Mode {
+    Search
+    Settings {
+        pub recording_hotkey: bool
+        pub status_note: Option<str>
+    }
+}
+
+pub enum LauncherMsg {
+    QueryChanged(str)
+    MoveNext
+    MovePrev
+    ActivateSelected
+    ActivateIndex(u64)
+    RevealSelected
+    EscapePressed
+    ToggleSettings
+    StartRecordHotkey
+    RecordedHotkey(HotkeyChord)
+    CancelRecordHotkey
+    ToggleLoginItem
+    ToggleMenuBarIcon
+    ToggleAutoCheckUpdates
+    CheckForUpdates
+    SelectTheme(u64)
+    QuitRequested
+}
+
+pub enum LauncherAction {
+    ShowPanel
+    HidePanel { pub restore_pid: i32 }
+    LaunchApp { pub path: str, pub bundle_id: str, pub app_id: str }
+    RevealApp { pub path: str }
+    ResizePanel { pub height_pt: f32 }
+    RebindHotkey { pub chord: HotkeyChord }
+    SetLoginItem { pub enabled: bool }
+    SetMenuBarIcon { pub visible: bool }
+    SetAutoCheckUpdates { pub enabled: bool }
+    CheckForUpdates
+    SaveConfig
+    SaveFrecency
+    UpdateTheme { pub theme: ui.tokens.Theme }
+    FocusSearch
+    Quit
+}
+
+pub struct LauncherState {
+    pub visible: bool
+    pub mode: Mode
+    pub query: str
+    pub results: Vec<RankedResult>
+    pub selected: u64
+    pub running_bundle_ids: Set<str>
+    pub prev_app_pid: i32
+    pub system_is_dark: bool
+    pub effective_theme: ui.tokens.Theme
+    pub config: Config
+    pub login_status: LoginItemStatus
+    pub updater_status: UpdaterStatus
+    pub app_version: str
+    pub settings_footer_text: str
+    pub prewarm_paths: Vec<str>
+    pub prewarm_active: bool
+    pub hotkey_display: str
+}
+
+pub fn updater_unavailable_note(st: UpdaterStatus) -> str {
+    match st {
+        .Ready => ""
+        .RequiresAppBundle => "Updates require running Heme.app"
+        .FrameworkMissing => "Sparkle.framework is not bundled in this build"
+        .NotConfigured => "Updater not configured (missing feed URL or EdDSA key)"
+        .Error => "Could not initialize Sparkle updater"
+    }
+}
+
+pub fn LauncherState.set_app_version(mut state: LauncherState, move ver: str) {
+    if ver.is_empty() {
+        state.app_version = ""
+        state.settings_footer_text = "Config: ~/.config/heme/config.toml"
+    } else {
+        state.settings_footer_text = "Heme v${ver}  ·  ~/.config/heme/config.toml"
+        state.app_version = move ver
+    }
+}
+
+pub fn LauncherState.new(
+    move cfg: Config,
+    system_is_dark: bool,
+    login_status: LoginItemStatus,
+) -> LauncherState {
+    let eff = resolve_theme(cfg.theme, system_is_dark)
+    let hk_disp = cfg.hotkey.to_display()
+    let cap = cfg.max_results
+    LauncherState {
+        visible: false
+        mode: .Search
+        query: ""
+        results: Vec.with_capacity(cap)
+        selected: 0u64
+        running_bundle_ids: Set.new()
+        prev_app_pid: 0
+        system_is_dark
+        effective_theme: eff
+        config: move cfg
+        login_status
+        updater_status: .RequiresAppBundle
+        app_version: ""
+        settings_footer_text: "Config: ~/.config/heme/config.toml"
+        prewarm_paths: []
+        prewarm_active: false
+        hotkey_display: hk_disp
+    }
+}
+
+pub fn has_active_query(q: str) -> bool {
+    for i in 0..q.len() {
+        let b = q.byte(i)
+        if b != 32u8 && b != 9u8 && b != 10u8 && b != 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn compute_panel_height(state: LauncherState) -> f32 {
+    if state.mode is .Settings { .. } {
+        return SETTINGS_H_PT
+    }
+    if !has_active_query(state.query) {
+        return SEARCH_BAR_H_PT
+    }
+    let raw_rows = if state.results.is_empty() { 1u64 } else { state.results.len() }
+    let rows = std.num.min(raw_rows, state.config.max_results)
+    SEARCH_BAR_H_PT + 1.0 + 8.0 + rows.to_f32() * ROW_H_PT + 8.0 + 1.0 + FOOTER_H_PT
+}
+
+pub fn build_prewarm_paths(
+    index: AppIndex,
+    frecency: FrecencyStore,
+    now_s: u64,
+    limit: u64,
+) -> Vec<str> {
+    let ranker = Ranker.new()
+    let empty_run: Set<str> = Set.new()
+    let ranked = ranker.rank("", index, frecency, empty_run, now_s, limit)
+    let out: Vec<str> = Vec.with_capacity(ranked.len())
+    for item in ranked {
+        out.push(index.apps[item.app_idx].path.clone())
+    }
+    move out
+}
+
+pub fn LauncherState.rerank(
+    mut state: LauncherState,
+    index: AppIndex,
+    mut ranker: Ranker,
+    frecency: FrecencyStore,
+    now_s: u64,
+) {
+    if !has_active_query(state.query) {
+        state.results.clear()
+        state.selected = 0u64
+        return
+    }
+    ranker.rank_into(
+        state.query,
+        index,
+        frecency,
+        state.running_bundle_ids,
+        now_s,
+        state.config.max_results,
+        mut state.results,
+    )
+    if state.results.is_empty() {
+        state.selected = 0u64
+    } else if state.selected >= state.results.len() {
+        state.selected = 0u64
+    }
+}
+
+pub fn LauncherState.on_summon(
+    mut state: LauncherState,
+    prev_pid: i32,
+    system_dark: bool,
+    move running: Set<str>,
+    index: AppIndex,
+    mut ranker: Ranker,
+    frecency: FrecencyStore,
+    now_s: u64,
+) -> Vec<LauncherAction> {
+    state.visible = true
+    state.mode = .Search
+    state.query = ""
+    state.selected = 0u64
+    state.prev_app_pid = prev_pid
+    state.system_is_dark = system_dark
+    state.effective_theme = resolve_theme(state.config.theme, system_dark)
+    state.running_bundle_ids = move running
+    state.rerank(index, mut ranker, frecency, now_s)
+    [
+        .UpdateTheme { theme: state.effective_theme }
+        .ResizePanel { height_pt: compute_panel_height(state) }
+        .ShowPanel
+        .FocusSearch
+    ]
+}
+
+pub fn LauncherState.on_summon_settings(
+    mut state: LauncherState,
+    prev_pid: i32,
+    system_dark: bool,
+    move running: Set<str>,
+    index: AppIndex,
+    mut ranker: Ranker,
+    frecency: FrecencyStore,
+    now_s: u64,
+) -> Vec<LauncherAction> {
+    state.visible = true
+    state.mode = .Settings { recording_hotkey: false, status_note: .None }
+    state.query = ""
+    state.selected = 0u64
+    state.prev_app_pid = prev_pid
+    state.system_is_dark = system_dark
+    state.effective_theme = resolve_theme(state.config.theme, system_dark)
+    state.running_bundle_ids = move running
+    state.rerank(index, mut ranker, frecency, now_s)
+    [
+        .UpdateTheme { theme: state.effective_theme }
+        .ResizePanel { height_pt: compute_panel_height(state) }
+        .ShowPanel
+    ]
+}
+
+pub fn LauncherState.on_blur(mut state: LauncherState) -> Vec<LauncherAction> {
+    if !state.visible {
+        return []
+    }
+    state.visible = false
+    if state.mode is .Settings { .. } {
+        state.mode = .Settings { recording_hotkey: false, status_note: .None }
+    }
+    [.HidePanel { restore_pid: 0 }]
+}
+
+pub fn LauncherState.on_hotkey_rebind_result(
+    mut state: LauncherState,
+    chord: HotkeyChord,
+    ok: bool,
+) -> Vec<LauncherAction> {
+    if ok {
+        state.config.hotkey = chord
+        state.hotkey_display = chord.to_display()
+        state.mode = .Settings {
+            recording_hotkey: false
+            status_note: .Some("Saved shortcut ${state.hotkey_display}")
+        }
+        [.SaveConfig]
+    } else {
+        state.mode = .Settings {
+            recording_hotkey: false
+            status_note: .Some("Shortcut unavailable (already in use)")
+        }
+        []
+    }
+}
+
+pub fn LauncherState.on_login_item_result(
+    mut state: LauncherState,
+    status: LoginItemStatus,
+) -> Vec<LauncherAction> {
+    state.login_status = status
+    match status {
+        .Enabled => {
+            state.config.launch_at_login = true
+            state.mode = .Settings { recording_hotkey: false, status_note: .None }
+            [.SaveConfig]
+        }
+        .Disabled => {
+            state.config.launch_at_login = false
+            state.mode = .Settings { recording_hotkey: false, status_note: .None }
+            [.SaveConfig]
+        }
+        .RequiresApproval => {
+            state.config.launch_at_login = true
+            state.mode = .Settings {
+                recording_hotkey: false
+                status_note: .Some("Approve Heme in System Settings -> Login Items")
+            }
+            [.SaveConfig]
+        }
+        .RequiresAppBundle => {
+            state.mode = .Settings {
+                recording_hotkey: false
+                status_note: .Some("Launch at login requires running Heme.app")
+            }
+            []
+        }
+        .Error => {
+            state.mode = .Settings {
+                recording_hotkey: false
+                status_note: .Some("Could not update login item")
+            }
+            []
+        }
+    }
+}
+
+priv fn launch_action_for(
+    mut state: LauncherState,
+    ix: u64,
+    index: AppIndex,
+    mut frecency: FrecencyStore,
+    now_s: u64,
+) -> Vec<LauncherAction> {
+    if ix >= state.results.len() {
+        return []
+    }
+    let app = index.apps[state.results[ix].app_idx]
+    frecency.record_launch(app.id, now_s)
+    state.visible = false
+    [
+        .LaunchApp {
+            path: app.path.clone()
+            bundle_id: app.bundle_id.clone()
+            app_id: app.id.clone()
+        }
+        .SaveFrecency
+        .HidePanel { restore_pid: 0 }
+    ]
+}
+
+pub fn LauncherState.reduce(
+    mut state: LauncherState,
+    move msg: LauncherMsg,
+    index: AppIndex,
+    mut ranker: Ranker,
+    mut frecency: FrecencyStore,
+    now_s: u64,
+) -> Vec<LauncherAction> {
+    match move msg {
+        .QueryChanged(q) => {
+            state.query = move q
+            state.selected = 0u64
+            state.rerank(index, mut ranker, frecency, now_s)
+            [.ResizePanel { height_pt: compute_panel_height(state) }]
+        }
+        .MoveNext => {
+            let n = state.results.len()
+            if n > 0u64 {
+                state.selected = (state.selected + 1u64) % n
+            }
+            []
+        }
+        .MovePrev => {
+            let n = state.results.len()
+            if n > 0u64 {
+                state.selected = if state.selected == 0u64 { n - 1u64 } else { state.selected - 1u64 }
+            }
+            []
+        }
+        .ActivateSelected => launch_action_for(mut state, state.selected, index, mut frecency, now_s)
+        .ActivateIndex(ix) => launch_action_for(mut state, ix, index, mut frecency, now_s)
+        .RevealSelected => {
+            if state.selected >= state.results.len() {
+                return []
+            }
+            let app = index.apps[state.results[state.selected].app_idx]
+            state.visible = false
+            [
+                .RevealApp { path: app.path.clone() }
+                .HidePanel { restore_pid: 0 }
+            ]
+        }
+        .EscapePressed => {
+            if state.mode is .Settings { recording_hotkey, .. } {
+                if recording_hotkey {
+                    state.mode = .Settings { recording_hotkey: false, status_note: .None }
+                    []
+                } else {
+                    state.mode = .Search
+                    [
+                        .ResizePanel { height_pt: compute_panel_height(state) }
+                        .FocusSearch
+                    ]
+                }
+            } else if !state.query.is_empty() {
+                state.query = ""
+                state.selected = 0u64
+                state.rerank(index, mut ranker, frecency, now_s)
+                [
+                    .ResizePanel { height_pt: compute_panel_height(state) }
+                    .FocusSearch
+                ]
+            } else {
+                state.visible = false
+                [.HidePanel { restore_pid: state.prev_app_pid }]
+            }
+        }
+        .ToggleSettings => {
+            if state.mode is .Settings { .. } {
+                state.mode = .Search
+                [
+                    .ResizePanel { height_pt: compute_panel_height(state) }
+                    .FocusSearch
+                ]
+            } else {
+                state.mode = .Settings { recording_hotkey: false, status_note: .None }
+                [.ResizePanel { height_pt: compute_panel_height(state) }]
+            }
+        }
+        .StartRecordHotkey => {
+            state.mode = .Settings {
+                recording_hotkey: true
+                status_note: .Some("Press a modifier + key (Esc to cancel)")
+            }
+            []
+        }
+        .CancelRecordHotkey => {
+            state.mode = .Settings { recording_hotkey: false, status_note: .None }
+            []
+        }
+        .RecordedHotkey(chord) => [.RebindHotkey { chord }]
+        .ToggleLoginItem => [.SetLoginItem { enabled: !state.config.launch_at_login }]
+        .ToggleMenuBarIcon => {
+            state.config.show_menu_bar_icon = !state.config.show_menu_bar_icon
+            [
+                .SetMenuBarIcon { visible: state.config.show_menu_bar_icon }
+                .SaveConfig
+            ]
+        }
+        .ToggleAutoCheckUpdates => {
+            state.config.auto_check_updates = !state.config.auto_check_updates
+            [
+                .SetAutoCheckUpdates { enabled: state.config.auto_check_updates }
+                .SaveConfig
+            ]
+        }
+        .CheckForUpdates => {
+            if state.updater_status is .Ready {
+                state.visible = false
+                [
+                    .HidePanel { restore_pid: 0 }
+                    .CheckForUpdates
+                ]
+            } else {
+                state.mode = .Settings {
+                    recording_hotkey: false
+                    status_note: .Some(updater_unavailable_note(state.updater_status))
+                }
+                []
+            }
+        }
+        .SelectTheme(ix) => {
+            let next_mode = theme_from_segment_index(ix)
+            state.config.theme = next_mode
+            state.effective_theme = resolve_theme(next_mode, state.system_is_dark)
+            [
+                .UpdateTheme { theme: state.effective_theme }
+                .SaveConfig
+            ]
+        }
+        .QuitRequested => [.Quit]
+    }
+}

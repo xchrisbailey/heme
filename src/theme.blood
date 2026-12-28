@@ -1,0 +1,97 @@
+namespace heme
+
+pub const PANEL_WIDTH_PT: f32 = 640.0
+pub const SEARCH_BAR_H_PT: f32 = 56.0
+pub const ROW_H_PT: f32 = 48.0
+pub const FOOTER_H_PT: f32 = 32.0
+pub const SETTINGS_H_PT: f32 = 456.0
+pub const PANEL_RADIUS_PT: f32 = 18.0
+
+pub fn resolve_theme(mode: ThemeMode, system_dark: bool) -> ui.tokens.Theme {
+    match mode {
+        .Dark => ui.tokens.Theme.Dark
+        .Light => ui.tokens.Theme.Light
+        .System => if system_dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    }
+}
+
+pub fn theme_to_segment_index(mode: ThemeMode) -> u64 {
+    match mode {
+        .System => 0u64
+        .Dark => 1u64
+        .Light => 2u64
+    }
+}
+
+pub fn theme_from_segment_index(ix: u64) -> ThemeMode {
+    match ix {
+        1u64 => .Dark
+        2u64 => .Light
+        _ => .System
+    }
+}
+
+pub fn glass_knobs_for(theme: ui.tokens.Theme) -> ui.GlassKnobs {
+    let base = ui.GlassKnobs.glass(.Regular, PANEL_RADIUS_PT)
+    let appearance = if theme is .Light {
+        ui.GlassAppearance.Light
+    } else {
+        ui.GlassAppearance.Dark
+    }
+    ui.GlassKnobs { appearance, ..base }
+}
+
+pub struct HemePalette {
+    pub panel_bg: ui.Color
+    pub panel_border: ui.Color
+    pub divider: ui.Color
+    pub text_primary: ui.Color
+    pub text_secondary: ui.Color
+    pub text_muted: ui.Color
+    pub text_match: ui.Color
+    pub row_selected_bg: ui.Color
+    pub row_hover_bg: ui.Color
+    pub running_dot: ui.Color
+    pub accent: ui.Color
+    pub pill_bg: ui.Color
+    pub pill_text: ui.Color
+    pub field_bg: ui.Color
+}
+
+pub fn palette_for(theme: ui.tokens.Theme) -> HemePalette {
+    if theme is .Light {
+        HemePalette {
+            panel_bg: ui.Color.srgb(248u8, 248u8, 252u8, 0.58)
+            panel_border: ui.Color.srgb(0u8, 0u8, 0u8, 0.12)
+            divider: ui.Color.srgb(0u8, 0u8, 0u8, 0.08)
+            text_primary: ui.Color.srgb(22u8, 22u8, 26u8, 0.96)
+            text_secondary: ui.Color.srgb(60u8, 60u8, 67u8, 0.80)
+            text_muted: ui.Color.srgb(90u8, 90u8, 98u8, 0.65)
+            text_match: ui.Color.srgb(0u8, 106u8, 230u8, 1.0)
+            row_selected_bg: ui.Color.srgb(0u8, 122u8, 255u8, 0.16)
+            row_hover_bg: ui.Color.srgb(0u8, 0u8, 0u8, 0.05)
+            running_dot: ui.Color.srgb(0u8, 122u8, 255u8, 0.85)
+            accent: ui.Color.srgb(0u8, 122u8, 255u8, 1.0)
+            pill_bg: ui.Color.srgb(0u8, 0u8, 0u8, 0.06)
+            pill_text: ui.Color.srgb(60u8, 60u8, 67u8, 0.72)
+            field_bg: ui.Color.clear()
+        }
+    } else {
+        HemePalette {
+            panel_bg: ui.Color.srgb(24u8, 24u8, 28u8, 0.44)
+            panel_border: ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
+            divider: ui.Color.srgb(255u8, 255u8, 255u8, 0.09)
+            text_primary: ui.Color.srgb(245u8, 245u8, 248u8, 0.96)
+            text_secondary: ui.Color.srgb(215u8, 215u8, 224u8, 0.78)
+            text_muted: ui.Color.srgb(175u8, 175u8, 188u8, 0.58)
+            text_match: ui.Color.srgb(100u8, 178u8, 255u8, 1.0)
+            row_selected_bg: ui.Color.srgb(10u8, 132u8, 255u8, 0.28)
+            row_hover_bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.07)
+            running_dot: ui.Color.srgb(120u8, 195u8, 255u8, 0.92)
+            accent: ui.Color.srgb(10u8, 132u8, 255u8, 1.0)
+            pill_bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.08)
+            pill_text: ui.Color.srgb(220u8, 220u8, 230u8, 0.68)
+            field_bg: ui.Color.clear()
+        }
+    }
+}
