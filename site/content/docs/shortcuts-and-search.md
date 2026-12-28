@@ -23,6 +23,7 @@ next_title: Configuration
 | `⌘R` | Retry a failed extension request, or reload an extension that changed |
 | `⌘1`–`⌘9` | Launch visible result #1–#9 immediately |
 | `Esc` | Cancel hotkey recording → exit Settings → clear query → back one extension view → dismiss & restore focus |
+| `⌘U` | Download an available update, or restart to install it |
 | `⌘,` | Toggle inline Settings view |
 | `⌘Q` | Quit Heme |
 

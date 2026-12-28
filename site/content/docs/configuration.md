@@ -49,7 +49,7 @@ api_url = "https://api.github.com"
 | `hotkey` | `"opt+space"` | Global summon shortcut parsed by `HotkeyChord.parse` |
 | `launch_at_login` | `false` | Synced with macOS `SMAppService` |
 | `show_menu_bar_icon` | `true` | Shows or hides the Erythro-Dash menu bar glyph |
-| `auto_check_updates` | `true` | Automatically checks `update.json` via `bsparkle` |
+| `auto_check_updates` | `true` | Checks for updates at launch and every 6 hours via `bsparkle` |
 | `theme` | `"system"` | `"system"`, `"dark"`, `"light"`, `"blood-rush"`, `"neon-ronin"`, `"spirit-grove"`, or `"pixel-dungeon"` |
 | `max_results` | `8` | Integer clamped to `4..=15` |
 | `extra_dirs` | `[]` | Additional directories scanned at depth `2` |
@@ -100,4 +100,6 @@ Instead of embedding Sparkle 2 or XPC helper binaries, Heme ships with **bsparkl
 - Verifies the manifest with an **Ed25519 signature** against `BSparklePublicKey` in `Info.plist`.
 - Verifies the archive using streaming **SHA-256** and macOS **`SecStaticCode` Team ID** checks.
 - Installs with atomic **APFS swaps** and prompts for Touch ID or admin elevation only if needed.
-- Exposes inline progress and install controls directly inside Settings (<kbd>⌘,</kbd>) and the menu bar.
+- Checks at every launch and every 6 hours while `auto_check_updates` is on.
+- Shows an **Update** button in the empty search bar when a new version is found. Click it or press <kbd>⌘U</kbd> to download, then again to restart into the new version. If something fails, it opens Settings with the reason.
+- Can also be checked and installed from Settings (<kbd>⌘,</kbd>), or checked from the menu bar.

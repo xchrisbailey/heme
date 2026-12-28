@@ -45,7 +45,7 @@ stdout is strictly reserved for protocol lines. Stray text without `"jsonrpc"` i
 ### Example Requests
 
 ```json
-{"jsonrpc":"2.0","method":"initialize","params":{"api":1,"heme_version":"0.3.1","extension_id":"github-prs","settings":{"api_url":"https://api.github.com"},"data_dir":"/Users/you/Library/Application Support/heme/extension-data/github-prs","cache_dir":"/Users/you/Library/Caches/heme/extensions/github-prs","appearance":"dark"},"id":1}
+{"jsonrpc":"2.0","method":"initialize","params":{"api":1,"heme_version":"0.3.2","extension_id":"github-prs","settings":{"api_url":"https://api.github.com"},"data_dir":"/Users/you/Library/Application Support/heme/extension-data/github-prs","cache_dir":"/Users/you/Library/Caches/heme/extensions/github-prs","appearance":"dark"},"id":1}
 ```
 
 ```json
