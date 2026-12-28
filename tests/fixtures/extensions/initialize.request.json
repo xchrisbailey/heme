@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"initialize","params":{"api":1,"heme_version":"0.2.1","extension_id":"github-prs","settings":{"token":"abc"},"data_dir":"/Users/chris/Library/Application Support/heme/extension-data/github-prs","cache_dir":"/Users/chris/Library/Caches/heme/extensions/github-prs","appearance":"dark"},"id":1}

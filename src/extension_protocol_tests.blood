@@ -1,0 +1,413 @@
+namespace heme
+
+priv fn read_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("tests/fixtures/extensions/${name}")?
+}
+
+priv fn decode_fixture_line(name: str) -> ExtIncoming needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = read_fixture(name)?
+    let bytes = std.text.into_bytes(text)
+    decode_line(bytes.view_of())
+}
+
+priv fn expect_decode_error(raw: str) -> str {
+    try {
+        let _reply = decode_reply(raw)?
+        "decoded"
+    } catch {
+        ProtocolError { message } => message,
+    }
+}
+
+priv fn build_list_reply(count: u64, bad_tail: bool) -> str {
+    let b = std.text.Builder.with_capacity(256u64)
+    b.push_str("{\"view\":{\"type\":\"list\",\"items\":[")
+    for i in 0..count {
+        if i > 0u64 { b.push_str(",") }
+        if bad_tail && i >= MAX_LIST_ITEMS {
+            b.push_str("{\"id\":\"bad\",\"title\":false}")
+        } else {
+            b.push_str("{\"id\":\"i")
+            b.push_u64(i)
+            b.push_str("\",\"title\":\"Item\"}")
+        }
+    }
+    b.push_str("]}}")
+    b.finish()
+}
+
+priv fn nested_push_reply(levels: u64) -> str {
+    let current = "{\"type\":\"list\",\"items\":[]}"
+    for _i in 0..levels {
+        current = "{\"type\":\"list\",\"items\":[{\"id\":\"i\",\"title\":\"t\",\"actions\":[{\"id\":\"a\",\"title\":\"a\",\"effects\":[{\"type\":\"push\",\"view\":${current}}]}]}]}"
+    }
+    "{\"view\":${current}}"
+}
+
+test "protocol request fixtures match encoder output" {
+    provide { std.sys.Host } {
+        let settings = std.json.Value.parse("{\"token\":\"abc\"}") catch {
+            std.json.Bad { .. } => std.json.Value.Null,
+        }
+        let init_req = ExtRequest.Initialize {
+            api: PROTOCOL_API,
+            heme_version: "0.2.1",
+            extension_id: "github-prs",
+            settings,
+            data_dir: "/Users/chris/Library/Application Support/heme/extension-data/github-prs",
+            cache_dir: "/Users/chris/Library/Caches/heme/extensions/github-prs",
+            appearance: "dark",
+        }
+        assert encode_request(1i64, init_req) == read_fixture("initialize.request.json")?
+        assert encode_request(2i64, ExtRequest.Open { command: "search", query: "fix login" }) == read_fixture("open.request.json")?
+        assert encode_request(3i64, ExtRequest.Query { command: "search", text: "login" }) == read_fixture("query.request.json")?
+        assert encode_request(4i64, ExtRequest.Action { command: "search", action: "open", item: .Some("pr-42") }) == read_fixture("action.request.json")?
+        let values: Vec<ExtFormValue> = [
+            ExtFormValue { id: "title", value: ExtFieldValue.Text("Fix login") },
+            ExtFormValue { id: "private", value: ExtFieldValue.Checked(false) },
+        ]
+        assert encode_request(5i64, ExtRequest.Submit { command: "new-issue", form: "issue", values }) == read_fixture("submit.request.json")?
+        assert encode_cancel(3i64) == read_fixture("cancel.request.json")?
+        assert encode_shutdown() == read_fixture("shutdown.request.json")?
+    }
+}
+
+test "protocol reply fixtures decode every view, field and effect" {
+    provide { std.sys.Host } {
+        match decode_fixture_line("reply.list.json")? {
+            ExtIncoming.Reply { id, raw } => {
+                assert id == 2i64
+                let reply = decode_reply(raw)?
+                assert reply.effects.is_empty()
+                match reply.view {
+                    .Some(ExtViewData.List { items, placeholder, empty, truncated }) => {
+                        assert placeholder == "Search pull requests"
+                        assert empty == "Nothing found"
+                        assert !truncated
+                        assert items.len() == 1u64
+                        assert items[0].id == "pr-42"
+                        assert items[0].title == "Fix login"
+                        assert items[0].subtitle == "#42 by chris"
+                        assert items[0].accessory == "Open"
+                        assert items[0].icon == "arrow.triangle.pull"
+                        assert items[0].keywords.len() == 2u64
+                        assert items[0].actions.len() == 2u64
+                        assert items[0].actions[1].effects is .None
+                        match items[0].actions[0].effects {
+                            .Some(effects) => {
+                                assert effects.len() == 1u64
+                                match effects[0] {
+                                    ExtEffect.Open { target } => assert target == "https://github.com/x/y/pull/42",
+                                    _ => assert false,
+                                }
+                            },
+                            .None => assert false,
+                        }
+                    },
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+
+        match decode_fixture_line("reply.detail.json")? {
+            ExtIncoming.Reply { id, raw } => {
+                assert id == 3i64
+                let reply = decode_reply(raw)?
+                match reply.view {
+                    .Some(ExtViewData.Detail { markdown, metadata, actions }) => {
+                        assert markdown == "# Fix login\n\nDetails here."
+                        assert metadata.len() == 1u64
+                        assert metadata[0].label == "Author"
+                        assert metadata[0].value == "chris"
+                        assert actions.len() == 2u64
+                        match actions[0].effects {
+                            .Some(effects) => match effects[0] {
+                                ExtEffect.Copy { text } => assert text == "https://example.com",
+                                _ => assert false,
+                            },
+                            .None => assert false,
+                        }
+                        match actions[1].effects {
+                            .Some(effects) => assert effects[0] is ExtEffect.Pop,
+                            .None => assert false,
+                        }
+                    },
+                    _ => assert false,
+                }
+                assert reply.effects.len() == 1u64
+                match reply.effects[0] {
+                    ExtEffect.Toast { message, tone } => {
+                        assert message == "Loaded"
+                        assert tone == ExtTone.Success
+                    },
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+
+        match decode_fixture_line("reply.form.json")? {
+            ExtIncoming.Reply { id, raw } => {
+                assert id == 4i64
+                let reply = decode_reply(raw)?
+                match reply.view {
+                    .Some(ExtViewData.Form { id: form_id, fields, submit_title }) => {
+                        assert form_id == "issue"
+                        assert submit_title == "Create issue"
+                        assert fields.len() == 5u64
+                        assert fields[0].kind is ExtFieldKind.Text
+                        assert fields[0].required
+                        assert fields[0].placeholder == "Short title"
+                        match fields[0].value {
+                            .Some(ExtFieldValue.Text(text)) => assert text == "Fix login",
+                            _ => assert false,
+                        }
+                        assert fields[1].kind is ExtFieldKind.Multiline
+                        assert fields[1].placeholder == "Details"
+                        assert fields[2].kind is ExtFieldKind.Password
+                        assert fields[2].error == "Required"
+                        assert fields[3].kind is ExtFieldKind.Checkbox
+                        match fields[3].value {
+                            .Some(ExtFieldValue.Checked(checked)) => assert !checked,
+                            _ => assert false,
+                        }
+                        assert fields[4].kind is ExtFieldKind.Select
+                        assert fields[4].options.len() == 2u64
+                        assert fields[4].options[1].value == "feature"
+                        assert fields[4].options[1].title == "Feature"
+                    },
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+
+        match decode_fixture_line("reply.effects.json")? {
+            ExtIncoming.Reply { id, raw } => {
+                assert id == 5i64
+                let reply = decode_reply(raw)?
+                assert reply.view is .None
+                assert reply.effects.len() == 4u64
+                match reply.effects[0] {
+                    ExtEffect.Reveal { path } => assert path == "/tmp/report.pdf",
+                    _ => assert false,
+                }
+                match reply.effects[1] {
+                    ExtEffect.Push { view } => {
+                        match std.Box.view(view) {
+                            ExtViewData.Detail { markdown, actions, .. } => {
+                                assert markdown == "Nested"
+                                assert actions.len() == 1u64
+                                match actions[0].effects {
+                                    .Some(effects) => assert effects[0] is ExtEffect.Close,
+                                    .None => assert false,
+                                }
+                            },
+                            _ => assert false,
+                        }
+                    },
+                    _ => assert false,
+                }
+                match reply.effects[2] {
+                    ExtEffect.Toast { message, tone } => {
+                        assert message == "Done"
+                        assert tone == ExtTone.Info
+                    },
+                    _ => assert false,
+                }
+                match reply.effects[3] {
+                    ExtEffect.Toast { message, tone } => {
+                        assert message == "Failed"
+                        assert tone == ExtTone.Error
+                    },
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+
+        match decode_fixture_line("reply.error.json")? {
+            ExtIncoming.RemoteError { id, message } => {
+                assert id == 6i64
+                assert message == "Unknown command"
+            },
+            _ => assert false,
+        }
+    }
+}
+
+test "protocol fixtures are the examples in protocol.md" {
+    provide { std.sys.Host } {
+        let doc = std.sys.Fs.read_text("docs/extensions/protocol.md")?
+        let names: Vec<str> = [
+            "initialize.request.json",
+            "open.request.json",
+            "query.request.json",
+            "action.request.json",
+            "submit.request.json",
+            "cancel.request.json",
+            "shutdown.request.json",
+            "reply.list.json",
+            "reply.detail.json",
+            "reply.form.json",
+            "reply.effects.json",
+            "reply.error.json",
+        ]
+        for name in names {
+            let fixture = read_fixture(name)?
+            assert std.text.contains(doc, fixture)
+        }
+    }
+}
+
+test "protocol decode errors name exact paths and unknown types" {
+    let missing = "{\"view\":{\"type\":\"list\",\"items\":[{\"id\":\"a\",\"title\":\"A\"},{\"id\":\"b\",\"title\":\"B\"},{\"id\":\"c\",\"title\":\"C\"},{\"id\":\"d\"}]}}"
+    assert expect_decode_error(missing) == "items[3].title is missing"
+
+    let unknown_effect = "{\"view\":{\"type\":\"list\",\"items\":[{\"id\":\"a\",\"title\":\"A\"},{\"id\":\"b\",\"title\":\"B\"},{\"id\":\"c\",\"title\":\"C\"},{\"id\":\"d\",\"title\":\"D\",\"actions\":[{\"id\":\"go\",\"title\":\"Go\",\"effects\":[{\"type\":\"copy\",\"text\":\"x\"},{\"type\":\"zap\"}]}]}]}}"
+    assert expect_decode_error(unknown_effect) == "items[3].actions[0].effects[1].type \"zap\" is not known"
+
+    let wrong_type = "{\"view\":{\"type\":\"list\",\"items\":[{\"id\":\"a\",\"title\":5}]}}"
+    assert expect_decode_error(wrong_type) == "items[0].title must be a string"
+
+    let wrong_array = "{\"view\":{\"type\":\"list\",\"items\":\"nope\"}}"
+    assert expect_decode_error(wrong_array) == "items must be an array"
+
+    let unknown_view = "{\"view\":{\"type\":\"grid\"}}"
+    assert expect_decode_error(unknown_view) == "type \"grid\" is not known"
+
+    let unknown_field = "{\"view\":{\"type\":\"form\",\"id\":\"f\",\"submit_title\":\"Go\",\"fields\":[{\"id\":\"a\",\"label\":\"A\",\"type\":\"date\"}]}}"
+    assert expect_decode_error(unknown_field) == "fields[0].type \"date\" is not known"
+
+    let bad_checkbox = "{\"view\":{\"type\":\"form\",\"id\":\"f\",\"submit_title\":\"Go\",\"fields\":[{\"id\":\"a\",\"label\":\"A\",\"type\":\"checkbox\",\"value\":\"yes\"}]}}"
+    assert expect_decode_error(bad_checkbox) == "fields[0].value must be a boolean"
+
+    let bad_text = "{\"view\":{\"type\":\"form\",\"id\":\"f\",\"submit_title\":\"Go\",\"fields\":[{\"id\":\"a\",\"label\":\"A\",\"type\":\"text\",\"value\":true}]}}"
+    assert expect_decode_error(bad_text) == "fields[0].value must be a string"
+
+    let no_options = "{\"view\":{\"type\":\"form\",\"id\":\"f\",\"submit_title\":\"Go\",\"fields\":[{\"id\":\"a\",\"label\":\"A\",\"type\":\"select\"}]}}"
+    assert expect_decode_error(no_options) == "fields[0].options is missing"
+
+    let empty_options = "{\"view\":{\"type\":\"form\",\"id\":\"f\",\"submit_title\":\"Go\",\"fields\":[{\"id\":\"a\",\"label\":\"A\",\"type\":\"select\",\"options\":[]}]}}"
+    assert expect_decode_error(empty_options) == "fields[0].options must not be empty"
+
+    let bad_tone = "{\"effects\":[{\"type\":\"toast\",\"message\":\"Hi\",\"tone\":\"loud\"}]}"
+    assert expect_decode_error(bad_tone) == "effects[0].tone \"loud\" is not known"
+
+    let bad_open = "{\"effects\":[{\"type\":\"open\",\"target\":\"javascript:alert(1)\"}]}"
+    assert expect_decode_error(bad_open) == "effects[0].target \"javascript:alert(1)\" is not a valid open target"
+
+    let bad_reveal = "{\"effects\":[{\"type\":\"reveal\",\"path\":\"relative/file.pdf\"}]}"
+    assert expect_decode_error(bad_reveal) == "effects[0].path \"relative/file.pdf\" is not an absolute or ~ path"
+
+    let not_object = "[]"
+    assert expect_decode_error(not_object) == "reply must be an object"
+}
+
+test "protocol rejects duplicate item, action and field ids" {
+    let dup_items = "{\"view\":{\"type\":\"list\",\"items\":[{\"id\":\"a\",\"title\":\"A\"},{\"id\":\"a\",\"title\":\"B\"}]}}"
+    assert expect_decode_error(dup_items) == "items[1].id \"a\" is a duplicate"
+
+    let dup_actions = "{\"view\":{\"type\":\"list\",\"items\":[{\"id\":\"a\",\"title\":\"A\",\"actions\":[{\"id\":\"go\",\"title\":\"One\"},{\"id\":\"go\",\"title\":\"Two\"}]}]}}"
+    assert expect_decode_error(dup_actions) == "items[0].actions[1].id \"go\" is a duplicate"
+
+    let dup_fields = "{\"view\":{\"type\":\"form\",\"id\":\"f\",\"submit_title\":\"Go\",\"fields\":[{\"id\":\"a\",\"label\":\"A\",\"type\":\"text\"},{\"id\":\"a\",\"label\":\"B\",\"type\":\"text\"}]}}"
+    assert expect_decode_error(dup_fields) == "fields[1].id \"a\" is a duplicate"
+}
+
+test "protocol caps list items and skips validation past the cap" {
+    let exact = decode_reply(build_list_reply(5_000u64, false))?
+    match exact.view {
+        .Some(ExtViewData.List { items, truncated, .. }) => {
+            assert items.len() == 5_000u64
+            assert !truncated
+        },
+        _ => assert false,
+    }
+
+    let capped = decode_reply(build_list_reply(5_001u64, true))?
+    match capped.view {
+        .Some(ExtViewData.List { items, truncated, .. }) => {
+            assert items.len() == 5_000u64
+            assert truncated
+            assert items[4_999u64].title == "Item"
+        },
+        _ => assert false,
+    }
+}
+
+test "protocol caps push nesting depth at 8" {
+    let ok = decode_reply(nested_push_reply(8u64))?
+    assert ok.view is .Some(ExtViewData.List { .. })
+    let too_deep = expect_decode_error(nested_push_reply(9u64))
+    assert std.text.contains(too_deep, "nesting exceeds depth 8")
+}
+
+test "protocol decodes ignored lines and rejects oversized lines" {
+    let stray = std.text.into_bytes("stray print\n")
+    match decode_line(stray.view_of()) {
+        ExtIncoming.Ignored { line } => assert line == "stray print",
+        _ => assert false,
+    }
+
+    let array_line = std.text.into_bytes("[1,2]\n")
+    match decode_line(array_line.view_of()) {
+        ExtIncoming.Ignored { line } => assert line == "[1,2]",
+        _ => assert false,
+    }
+
+    let string_id = std.text.into_bytes("{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{}}\n")
+    match decode_line(string_id.view_of()) {
+        ExtIncoming.Ignored { line } => assert line == "{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{}}",
+        _ => assert false,
+    }
+
+    let no_id = std.text.into_bytes("{\"jsonrpc\":\"2.0\",\"result\":{}}\n")
+    assert decode_line(no_id.view_of()) is ExtIncoming.Ignored { .. }
+
+    let error_string_id = std.text.into_bytes("{\"jsonrpc\":\"2.0\",\"id\":\"1\",\"error\":{\"code\":-1,\"message\":\"no\"}}\n")
+    assert decode_line(error_string_id.view_of()) is ExtIncoming.Ignored { .. }
+
+    let huge = std.bytes.Bytes.with_capacity(MAX_MESSAGE_BYTES + 1u64)
+    huge.resize(MAX_MESSAGE_BYTES + 1u64, 0x78u8)
+    match decode_line(huge.view_of()) {
+        ExtIncoming.Ignored { line } => assert line.len() == MAX_MESSAGE_BYTES + 1u64,
+        _ => assert false,
+    }
+}
+
+test "protocol validates open targets and local paths" {
+    assert is_valid_open_target("https://example.com/path?q=1")
+    assert is_valid_open_target("http://example.com")
+    assert is_valid_open_target("mailto:chris@example.com")
+    assert is_valid_open_target("slack://open")
+    assert is_valid_open_target("/Applications/Safari.app")
+    assert is_valid_open_target("~/Documents/report.pdf")
+    assert is_valid_open_target("~")
+    assert !is_valid_open_target("")
+    assert !is_valid_open_target("relative/path")
+    assert !is_valid_open_target("javascript:alert(1)")
+    assert !is_valid_open_target("JavaScript:alert(1)")
+    assert !is_valid_open_target("data:text/html,hi")
+    assert !is_valid_open_target("https://example.com/\n")
+    assert !is_valid_open_target("1http://example.com")
+    assert !is_valid_open_target(" https://example.com")
+    assert is_valid_local_path("/tmp/report.pdf")
+    assert is_valid_local_path("~/report.pdf")
+    assert !is_valid_local_path("report.pdf")
+    assert !is_valid_local_path("https://example.com")
+    assert !is_valid_local_path("/tmp/a\nb")
+}
+
+test "protocol encodes one line and escapes query text" {
+    let line = encode_request(7i64, ExtRequest.Open { command: "search", query: "a \"quote\"\nline" })
+    assert line.ends_with("\n")
+    assert std.text.contains(line, "a \\\"quote\\\"\\nline")
+    let newlines: u64 = 0u64
+    let bytes = std.text.into_bytes(line)
+    for i in 0..bytes.len() {
+        if bytes.byte(i) == '\n' { newlines += 1u64 }
+    }
+    assert newlines == 1u64
+}

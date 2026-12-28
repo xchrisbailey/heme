@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"submit","params":{"command":"new-issue","form":"issue","values":[{"id":"title","value":"Fix login"},{"id":"private","value":false}]},"id":5}

@@ -1,0 +1,673 @@
+namespace heme
+
+/// Protocol version and limits from the extensions epic.
+pub const PROTOCOL_API: i64 = 1i64
+pub const MAX_MESSAGE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+pub const MAX_LIST_ITEMS: u64 = 5_000u64
+pub const MAX_VIEW_DEPTH: u64 = 8u64
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ExtTone {
+    Info,
+    Success,
+    Error,
+}
+
+pub enum ExtEffect {
+    Open { target: str },
+    Reveal { path: str },
+    Copy { text: str },
+    Toast { message: str, tone: ExtTone },
+    Push { view: Box<ExtViewData> },
+    Pop,
+    Close,
+}
+
+pub struct ExtAction {
+    pub id: str,
+    pub title: str,
+    pub effects: Option<Vec<ExtEffect>>,
+}
+
+pub struct ExtItem {
+    pub id: str,
+    pub title: str,
+    pub subtitle: str,
+    pub accessory: str,
+    pub icon: str,
+    pub keywords: Vec<str>,
+    pub actions: Vec<ExtAction>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ExtMeta {
+    pub label: str,
+    pub value: str,
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum ExtFieldKind {
+    Text,
+    Multiline,
+    Password,
+    Checkbox,
+    Select,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ExtOption {
+    pub value: str,
+    pub title: str,
+}
+
+@derive(std.Eq, std.Show)
+pub enum ExtFieldValue {
+    Text(str),
+    Checked(bool),
+}
+
+@derive(std.Eq, std.Show)
+pub struct ExtField {
+    pub id: str,
+    pub label: str,
+    pub kind: ExtFieldKind,
+    pub value: Option<ExtFieldValue>,
+    pub placeholder: str,
+    pub error: str,
+    pub required: bool,
+    pub options: Vec<ExtOption>,
+}
+
+pub enum ExtViewData {
+    List { items: Vec<ExtItem>, placeholder: str, empty: str, truncated: bool },
+    Detail { markdown: str, metadata: Vec<ExtMeta>, actions: Vec<ExtAction> },
+    Form { id: str, fields: Vec<ExtField>, submit_title: str },
+}
+
+pub struct ExtReply {
+    pub view: Option<ExtViewData>,
+    pub effects: Vec<ExtEffect>,
+}
+
+/// Host-to-extension request. `Initialize.settings` is the extension's settings JSON object.
+pub enum ExtRequest {
+    Initialize {
+        api: i64,
+        heme_version: str,
+        extension_id: str,
+        settings: std.json.Value,
+        data_dir: str,
+        cache_dir: str,
+        appearance: str,
+    },
+    Open { command: str, query: str },
+    Query { command: str, text: str },
+    Action { command: str, action: str, item: Option<str> },
+    Submit { command: str, form: str, values: Vec<ExtFormValue> },
+}
+
+@derive(std.Eq, std.Show)
+pub struct ExtFormValue {
+    pub id: str,
+    pub value: ExtFieldValue,
+}
+
+@derive(std.Eq, std.Show)
+pub struct ProtocolError {
+    pub message: str,
+}
+
+/// One extension stdout line.
+pub enum ExtIncoming {
+    Reply { id: i64, raw: str },
+    RemoteError { id: i64, message: str },
+    Ignored { line: str },
+}
+
+/// An open target is a URL with a valid scheme, or an absolute or `~` path.
+pub fn is_valid_open_target(target: str) -> bool {
+    if target.is_empty() { return false }
+    if has_control_char(target) { return false }
+    if target.starts_with("/") { return true }
+    if target == "~" || target.starts_with("~/") { return true }
+    let first = std.text.byte(target, 0u64)
+    if !std.text.is_ascii_alpha(first) { return false }
+    let i: u64 = 1u64
+    while i < target.len() {
+        let b = std.text.byte(target, i)
+        if b == ':' {
+            let scheme_opt = std.text.get_view(target, 0u64, i)
+            match scheme_opt {
+                .Some(scheme) => {
+                    if std.text.eq_ignore_ascii_case(scheme, "javascript") { return false }
+                    if std.text.eq_ignore_ascii_case(scheme, "data") { return false }
+                    return true
+                },
+                .None => return false,
+            }
+        }
+        if !(std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.') { return false }
+        i += 1u64
+    }
+    false
+}
+
+priv fn has_control_char(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = std.text.byte(s, i)
+        if b < 0x20u8 || b == 0x7Fu8 { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// A reveal target must be an absolute or `~` path, with no control characters.
+pub fn is_valid_local_path(path: str) -> bool {
+    if path.is_empty() { return false }
+    if has_control_char(path) { return false }
+    if path.starts_with("/") { return true }
+    path == "~" || path.starts_with("~/")
+}
+
+pub fn encode_request(id: i64, req: ExtRequest) -> str {
+    let method = ""
+    let params = ""
+    match req {
+        ExtRequest.Initialize { api, heme_version, extension_id, settings, data_dir, cache_dir, appearance } => {
+            method = "initialize"
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_i64("api", api)
+            w.field_str("heme_version", heme_version)
+            w.field_str("extension_id", extension_id)
+            w.field("settings", settings)
+            w.field_str("data_dir", data_dir)
+            w.field_str("cache_dir", cache_dir)
+            w.field_str("appearance", appearance)
+            w.end_object()
+            params = w.finish()
+        },
+        ExtRequest.Open { command, query } => {
+            method = "open"
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("command", command)
+            w.field_str("query", query)
+            w.end_object()
+            params = w.finish()
+        },
+        ExtRequest.Query { command, text } => {
+            method = "query"
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("command", command)
+            w.field_str("text", text)
+            w.end_object()
+            params = w.finish()
+        },
+        ExtRequest.Action { command, action, item } => {
+            method = "action"
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("command", command)
+            w.field_str("action", action)
+            if item is .Some(value) { w.field_str("item", value) }
+            w.end_object()
+            params = w.finish()
+        },
+        ExtRequest.Submit { command, form, values } => {
+            method = "submit"
+            let w = std.json.Writer.new()
+            w.begin_object()
+            w.field_str("command", command)
+            w.field_str("form", form)
+            w.key("values")
+            w.begin_array()
+            for value in values {
+                w.begin_object()
+                w.field_str("id", value.id)
+                match value.value {
+                    ExtFieldValue.Text(text) => w.field_str("value", text),
+                    ExtFieldValue.Checked(checked) => w.field_bool("value", checked),
+                }
+                w.end_object()
+            }
+            w.end_array()
+            w.end_object()
+            params = w.finish()
+        },
+    }
+    let request = jsonrpc.Request { id: jsonrpc.Id.int(id), method: method.clone(), params: .Some(params) }
+    // Writer always emits a JSON object, so jsonrpc's params validation cannot fail here.
+    let encoded = try {
+        jsonrpc.encode_request(request)?
+    } catch {
+        jsonrpc.Error { .. } => no_params_request_line(id, method),
+    }
+    "${encoded}\n"
+}
+
+priv fn no_params_request_line(id: i64, method: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    jsonrpc.encode_request_no_params_into(jsonrpc.Id.int(id), method, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn no_params_notification_line(method: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    jsonrpc.encode_notification_no_params_into(method, mut out)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn encode_cancel(id: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("id", id)
+    w.end_object()
+    let params = w.finish()
+    let note = jsonrpc.Notification { method: "cancel", params: .Some(params) }
+    let encoded = try {
+        jsonrpc.encode_notification(note)?
+    } catch {
+        jsonrpc.Error { .. } => no_params_notification_line("cancel"),
+    }
+    "${encoded}\n"
+}
+
+pub fn encode_shutdown() -> str {
+    "${no_params_notification_line("shutdown")}\n"
+}
+
+pub fn decode_line(line: [u8]) -> ExtIncoming {
+    let end: u64 = line.len()
+    while end > 0u64 {
+        let b = line[end - 1u64]
+        if b == '\n' || b == '\r' { end -= 1u64 } else { break }
+    }
+    let payload = line[0u64..end]
+    if payload.len() > MAX_MESSAGE_BYTES {
+        return ExtIncoming.Ignored { line: std.text.from_utf8_lossy(payload) }
+    }
+    let parsed: Option<jsonrpc.Response> = try {
+        .Some(jsonrpc.parse_response_bytes(payload)?)
+    } catch {
+        jsonrpc.Error { .. } => .None,
+    }
+    let response = match parsed {
+        .Some(r) => r,
+        .None => return ignored_line(payload),
+    }
+    let id: i64 = match response.id {
+        jsonrpc.Id.Int { value } => value,
+        _ => return ignored_line(payload),
+    }
+    match response.outcome {
+        jsonrpc.Outcome.Result { raw } => ExtIncoming.Reply { id, raw },
+        jsonrpc.Outcome.Error { error } => ExtIncoming.RemoteError { id, message: error.message },
+    }
+}
+
+priv fn ignored_line(payload: [u8]) -> ExtIncoming {
+    ExtIncoming.Ignored { line: std.text.from_utf8_lossy(payload) }
+}
+
+pub fn decode_reply(raw: str) -> ExtReply fails { ProtocolError } {
+    let root = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail proto_error("reply is not valid JSON"),
+    }
+    if !root.is_object() { fail proto_error("reply must be an object") }
+    let view: Option<ExtViewData> = match root.get_view("view") {
+        .None => .None,
+        .Some(v) => if v.is_null() { .None } else { .Some(decode_view(v, "", 0u64)?) },
+    }
+    let effects: Vec<ExtEffect> = match root.get_view("effects") {
+        .None => [],
+        .Some(v) => if v.is_null() { [] } else { decode_effects(v, "effects", 0u64)? },
+    }
+    ExtReply { view, effects }
+}
+
+priv fn proto_error(message: str) -> ProtocolError {
+    ProtocolError { message: message.clone() }
+}
+
+priv fn field_path(path: str, key: str) -> str {
+    if path.is_empty() { key.clone() } else { "${path}.${key}" }
+}
+
+priv fn req_str(obj: std.json.Value, key: str, path: str) -> str fails { ProtocolError } {
+    let fp = field_path(path, key)
+    match obj.get_view(key) {
+        .None => fail proto_error("${fp} is missing"),
+        .Some(v) => match v.as_str() {
+            .Some(s) => s,
+            .None => fail proto_error("${fp} must be a string"),
+        },
+    }
+}
+
+priv fn opt_str(obj: std.json.Value, key: str, path: str, fallback: str) -> str fails { ProtocolError } {
+    match obj.get_view(key) {
+        .None => fallback.clone(),
+        .Some(v) => {
+            if v.is_null() { return fallback.clone() }
+            match v.as_str() {
+                .Some(s) => s,
+                .None => fail proto_error("${field_path(path, key)} must be a string"),
+            }
+        },
+    }
+}
+
+priv fn opt_bool(obj: std.json.Value, key: str, path: str, fallback: bool) -> bool fails { ProtocolError } {
+    match obj.get_view(key) {
+        .None => fallback,
+        .Some(v) => {
+            if v.is_null() { return fallback }
+            match v.as_bool() {
+                .Some(b) => b,
+                .None => fail proto_error("${field_path(path, key)} must be a boolean"),
+            }
+        },
+    }
+}
+
+priv fn decode_view(v: std.json.Value, path: str, depth: u64) -> ExtViewData fails { ProtocolError } {
+    if !v.is_object() {
+        if path.is_empty() { fail proto_error("view must be an object") }
+        fail proto_error("${path} must be an object")
+    }
+    let typ = req_str(v, "type", path)?
+    if typ == "list" { return decode_list(v, path, depth)? }
+    if typ == "detail" { return decode_detail(v, path, depth)? }
+    if typ == "form" { return decode_form(v, path)? }
+    fail proto_error("${field_path(path, "type")} \"${typ}\" is not known")
+}
+
+priv fn decode_list(v: std.json.Value, path: str, depth: u64) -> ExtViewData fails { ProtocolError } {
+    let items_path = field_path(path, "items")
+    let items_v = match v.get_view("items") {
+        .Some(x) => x,
+        .None => fail proto_error("${items_path} is missing"),
+    }
+    if !items_v.is_array() { fail proto_error("${items_path} must be an array") }
+    let total = items_v.len()
+    let keep = if total > MAX_LIST_ITEMS { MAX_LIST_ITEMS } else { total }
+    let items: Vec<ExtItem> = Vec.with_capacity<ExtItem>(keep)
+    let seen: Set<str> = Set.new()
+    for i in 0..keep {
+        let item_v = match items_v.at_view(i) {
+            .Some(x) => x,
+            .None => fail proto_error("${items_path}[${i}] is missing"),
+        }
+        let item_path = "${items_path}[${i}]"
+        let item = decode_item(item_v, item_path, depth)?
+        if !seen.insert(item.id.clone()) {
+            fail proto_error("${item_path}.id \"${item.id}\" is a duplicate")
+        }
+        items.push(move item)
+    }
+    let placeholder = opt_str(v, "placeholder", path, "")?
+    let empty = opt_str(v, "empty", path, "")?
+    ExtViewData.List { items, placeholder, empty, truncated: total > MAX_LIST_ITEMS }
+}
+
+priv fn decode_item(v: std.json.Value, path: str, depth: u64) -> ExtItem fails { ProtocolError } {
+    if !v.is_object() { fail proto_error("${path} must be an object") }
+    let id = req_str(v, "id", path)?
+    let title = req_str(v, "title", path)?
+    let subtitle = opt_str(v, "subtitle", path, "")?
+    let icon = opt_str(v, "icon", path, "")?
+    let accessory = opt_str(v, "accessory", path, "")?
+    let keywords: Vec<str> = []
+    match v.get_view("keywords") {
+        .None => (),
+        .Some(kv) => {
+            if !kv.is_null() {
+                let kp = field_path(path, "keywords")
+                if !kv.is_array() { fail proto_error("${kp} must be an array") }
+                for i in 0..kv.len() {
+                    let entry = match kv.at_view(i) {
+                        .Some(x) => x,
+                        .None => fail proto_error("${kp}[${i}] is missing"),
+                    }
+                    match entry.as_str() {
+                        .Some(s) => keywords.push(s),
+                        .None => fail proto_error("${kp}[${i}] must be a string"),
+                    }
+                }
+            }
+        },
+    }
+    let actions: Vec<ExtAction> = match v.get_view("actions") {
+        .None => [],
+        .Some(av) => if av.is_null() { [] } else { decode_actions(av, field_path(path, "actions"), depth)? },
+    }
+    ExtItem { id, title, subtitle, accessory, icon, keywords, actions }
+}
+
+priv fn decode_actions(v: std.json.Value, path: str, depth: u64) -> Vec<ExtAction> fails { ProtocolError } {
+    if !v.is_array() { fail proto_error("${path} must be an array") }
+    let actions: Vec<ExtAction> = Vec.with_capacity<ExtAction>(v.len())
+    let seen: Set<str> = Set.new()
+    for i in 0..v.len() {
+        let av = match v.at_view(i) {
+            .Some(x) => x,
+            .None => fail proto_error("${path}[${i}] is missing"),
+        }
+        let action_path = "${path}[${i}]"
+        let action = decode_action(av, action_path, depth)?
+        if !seen.insert(action.id.clone()) {
+            fail proto_error("${action_path}.id \"${action.id}\" is a duplicate")
+        }
+        actions.push(move action)
+    }
+    actions
+}
+
+priv fn decode_action(v: std.json.Value, path: str, depth: u64) -> ExtAction fails { ProtocolError } {
+    if !v.is_object() { fail proto_error("${path} must be an object") }
+    let id = req_str(v, "id", path)?
+    let title = req_str(v, "title", path)?
+    let effects: Option<Vec<ExtEffect>> = match v.get_view("effects") {
+        .None => .None,
+        .Some(ev) => if ev.is_null() { .None } else { .Some(decode_effects(ev, field_path(path, "effects"), depth)?) },
+    }
+    ExtAction { id, title, effects }
+}
+
+priv fn decode_effects(v: std.json.Value, path: str, depth: u64) -> Vec<ExtEffect> fails { ProtocolError } {
+    if !v.is_array() { fail proto_error("${path} must be an array") }
+    let effects: Vec<ExtEffect> = Vec.with_capacity<ExtEffect>(v.len())
+    for i in 0..v.len() {
+        let ev = match v.at_view(i) {
+            .Some(x) => x,
+            .None => fail proto_error("${path}[${i}] is missing"),
+        }
+        effects.push(decode_effect(ev, "${path}[${i}]", depth)?)
+    }
+    effects
+}
+
+priv fn decode_effect(v: std.json.Value, path: str, depth: u64) -> ExtEffect fails { ProtocolError } {
+    if !v.is_object() { fail proto_error("${path} must be an object") }
+    let typ = req_str(v, "type", path)?
+    if typ == "open" {
+        let target = req_str(v, "target", path)?
+        if !is_valid_open_target(target) {
+            fail proto_error("${field_path(path, "target")} \"${target}\" is not a valid open target")
+        }
+        return ExtEffect.Open { target }
+    }
+    if typ == "reveal" {
+        let target = req_str(v, "path", path)?
+        if !is_valid_local_path(target) {
+            fail proto_error("${field_path(path, "path")} \"${target}\" is not an absolute or ~ path")
+        }
+        return ExtEffect.Reveal { path: target }
+    }
+    if typ == "copy" {
+        let text = req_str(v, "text", path)?
+        return ExtEffect.Copy { text }
+    }
+    if typ == "toast" {
+        let message = req_str(v, "message", path)?
+        let tone_text = req_str(v, "tone", path)?
+        let tone = if tone_text == "info" {
+            ExtTone.Info
+        } else if tone_text == "success" {
+            ExtTone.Success
+        } else if tone_text == "error" {
+            ExtTone.Error
+        } else {
+            fail proto_error("${field_path(path, "tone")} \"${tone_text}\" is not known")
+        }
+        return ExtEffect.Toast { message, tone }
+    }
+    if typ == "push" {
+        let view_path = field_path(path, "view")
+        let view_v = match v.get_view("view") {
+            .Some(x) => x,
+            .None => fail proto_error("${view_path} is missing"),
+        }
+        if depth >= MAX_VIEW_DEPTH {
+            fail proto_error("${view_path} nesting exceeds depth 8")
+        }
+        let child = decode_view(view_v, view_path, depth + 1u64)?
+        return ExtEffect.Push { view: std.Box.new(move child) }
+    }
+    if typ == "pop" { return ExtEffect.Pop }
+    if typ == "close" { return ExtEffect.Close }
+    fail proto_error("${field_path(path, "type")} \"${typ}\" is not known")
+}
+
+priv fn decode_detail(v: std.json.Value, path: str, depth: u64) -> ExtViewData fails { ProtocolError } {
+    let markdown = req_str(v, "markdown", path)?
+    let metadata: Vec<ExtMeta> = []
+    match v.get_view("metadata") {
+        .None => (),
+        .Some(mv) => {
+            if !mv.is_null() {
+                let mp = field_path(path, "metadata")
+                if !mv.is_array() { fail proto_error("${mp} must be an array") }
+                for i in 0..mv.len() {
+                    let entry = match mv.at_view(i) {
+                        .Some(x) => x,
+                        .None => fail proto_error("${mp}[${i}] is missing"),
+                    }
+                    let entry_path = "${mp}[${i}]"
+                    if !entry.is_object() { fail proto_error("${entry_path} must be an object") }
+                    let label = req_str(entry, "label", entry_path)?
+                    let value = req_str(entry, "value", entry_path)?
+                    metadata.push(ExtMeta { label, value })
+                }
+            }
+        },
+    }
+    let actions: Vec<ExtAction> = match v.get_view("actions") {
+        .None => [],
+        .Some(av) => if av.is_null() { [] } else { decode_actions(av, field_path(path, "actions"), depth)? },
+    }
+    ExtViewData.Detail { markdown, metadata, actions }
+}
+
+priv fn decode_form(v: std.json.Value, path: str) -> ExtViewData fails { ProtocolError } {
+    let id = req_str(v, "id", path)?
+    let fields_path = field_path(path, "fields")
+    let fields_v = match v.get_view("fields") {
+        .Some(x) => x,
+        .None => fail proto_error("${fields_path} is missing"),
+    }
+    if !fields_v.is_array() { fail proto_error("${fields_path} must be an array") }
+    let fields: Vec<ExtField> = Vec.with_capacity<ExtField>(fields_v.len())
+    let seen: Set<str> = Set.new()
+    for i in 0..fields_v.len() {
+        let fv = match fields_v.at_view(i) {
+            .Some(x) => x,
+            .None => fail proto_error("${fields_path}[${i}] is missing"),
+        }
+        let field_path_i = "${fields_path}[${i}]"
+        let field = decode_field(fv, field_path_i)?
+        if !seen.insert(field.id.clone()) {
+            fail proto_error("${field_path_i}.id \"${field.id}\" is a duplicate")
+        }
+        fields.push(move field)
+    }
+    let submit_title = req_str(v, "submit_title", path)?
+    ExtViewData.Form { id, fields, submit_title }
+}
+
+priv fn decode_field(v: std.json.Value, path: str) -> ExtField fails { ProtocolError } {
+    if !v.is_object() { fail proto_error("${path} must be an object") }
+    let id = req_str(v, "id", path)?
+    let label = req_str(v, "label", path)?
+    let type_text = req_str(v, "type", path)?
+    let kind = if type_text == "text" {
+        ExtFieldKind.Text
+    } else if type_text == "multiline" {
+        ExtFieldKind.Multiline
+    } else if type_text == "password" {
+        ExtFieldKind.Password
+    } else if type_text == "checkbox" {
+        ExtFieldKind.Checkbox
+    } else if type_text == "select" {
+        ExtFieldKind.Select
+    } else {
+        fail proto_error("${field_path(path, "type")} \"${type_text}\" is not known")
+    }
+    let options: Vec<ExtOption> = []
+    match v.get_view("options") {
+        .None => {
+            if kind is ExtFieldKind.Select {
+                fail proto_error("${field_path(path, "options")} is missing")
+            }
+        },
+        .Some(ov) => {
+            if ov.is_null() {
+                if kind is ExtFieldKind.Select {
+                    fail proto_error("${field_path(path, "options")} is missing")
+                }
+            } else {
+                let op = field_path(path, "options")
+                if !ov.is_array() { fail proto_error("${op} must be an array") }
+                for i in 0..ov.len() {
+                    let entry = match ov.at_view(i) {
+                        .Some(x) => x,
+                        .None => fail proto_error("${op}[${i}] is missing"),
+                    }
+                    let entry_path = "${op}[${i}]"
+                    if !entry.is_object() { fail proto_error("${entry_path} must be an object") }
+                    let value = req_str(entry, "value", entry_path)?
+                    let title = req_str(entry, "title", entry_path)?
+                    options.push(ExtOption { value, title })
+                }
+                if kind is ExtFieldKind.Select && options.is_empty() {
+                    fail proto_error("${op} must not be empty")
+                }
+            }
+        },
+    }
+    let value: Option<ExtFieldValue> = match v.get_view("value") {
+        .None => .None,
+        .Some(val) => {
+            if val.is_null() {
+                .None
+            } else if kind is ExtFieldKind.Checkbox {
+                match val.as_bool() {
+                    .Some(checked) => .Some(ExtFieldValue.Checked(checked)),
+                    .None => fail proto_error("${field_path(path, "value")} must be a boolean"),
+                }
+            } else {
+                match val.as_str() {
+                    .Some(text) => .Some(ExtFieldValue.Text(text)),
+                    .None => fail proto_error("${field_path(path, "value")} must be a string"),
+                }
+            }
+        },
+    }
+    let placeholder = opt_str(v, "placeholder", path, "")?
+    let error = opt_str(v, "error", path, "")?
+    let required = opt_bool(v, "required", path, false)?
+    ExtField { id, label, kind, value, placeholder, error, required, options }
+}
