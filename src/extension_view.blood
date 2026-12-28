@@ -589,14 +589,19 @@ priv fn LauncherState.hide_for_effect(
 
 priv fn LauncherState.pop_view_effect(mut state: LauncherState, mut out: Vec<LauncherAction>) {
     let n = state.ext_views.views.len()
+    if n == 0u64 { return }
+    // A form that saves replies with a toast and then a pop; the message must outlive its view.
+    let toast = state.ext_views.views[n - 1u64].toast.clone()
+    let ext_id = state.ext_views.views[n - 1u64].ext_id.clone()
     if n > 1u64 {
         state.ext_views.views.truncate(n - 1u64)
-        return
-    }
-    if n == 1u64 {
+    } else {
         state.reset_to_search()
         out.push(.ResizePanel { height_pt: compute_panel_height(state) })
         out.push(.FocusSearch)
+    }
+    if toast is .Some(t) {
+        state.show_ext_toast(t.message, t.tone, ext_id)
     }
 }
 
@@ -669,7 +674,6 @@ priv fn LauncherState.apply_effects(
                     let parent_ext_id = state.ext_views.views[parent_ix].ext_id.clone()
                     let command_id = state.ext_views.views[parent_ix].command_id.clone()
                     let title = state.ext_views.views[parent_ix].title.clone()
-                    let filter = state.ext_views.views[parent_ix].filter
                     let token = state.ext_views.alloc_token()
                     let placeholder = match data {
                         .List { placeholder, .. } => placeholder.clone()
@@ -681,7 +685,8 @@ priv fn LauncherState.apply_effects(
                         command_id
                         title
                         placeholder
-                        filter
+                        // `query` names only the command, so its reply would replace a pushed list with root results.
+                        filter: .Heme
                         status: .Ready
                         body: .Some(move data)
                         query: ""

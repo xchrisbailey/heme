@@ -1529,3 +1529,34 @@ test "holding backspace on an empty extension query does not leave the view" {
     assert app.state.mode is .Search
     assert app.state.ext_views.views.is_empty()
 }
+
+test "a pushed list filters locally and a toast before pop outlives its view" {
+    let app = ext_test_app()
+    let _ = reduce_ext(mut app, .QueryChanged("issue "))
+    assert app.state.ext_views.views[0].filter is .Extension
+    let root_token = app.state.ext_views.views[0].token
+    let _ = reduce_ext(mut app, .ExtReplied {
+        token: root_token
+        reply: reply_list(ext_items_abc(), [.Push { view: std.Box.new(ext_list_data(ext_items_abc())) }])
+    })
+    assert app.state.ext_views.views.len() == 2u64
+    assert reduce_ext(mut app, .QueryChanged("al")).is_empty()
+    assert app.state.ext_views.views[1].status is .Ready
+
+    let child_token = app.state.ext_views.views[1].token
+    let _ = reduce_ext(mut app, .ExtReplied {
+        token: child_token
+        reply: reply_effects([.Toast { message: "Created", tone: .Success }, .Pop])
+    })
+    assert app.state.ext_views.views.len() == 1u64
+    let .Some(kept) = app.state.ext_views.views[0].toast else { assert false; return }
+    assert kept.message == "Created"
+
+    let _ = reduce_ext(mut app, .ExtReplied {
+        token: root_token
+        reply: reply_effects([.Toast { message: "Saved", tone: .Success }, .Pop])
+    })
+    assert app.state.mode is .Search
+    let .Some(note) = app.state.ext_note else { assert false; return }
+    assert note.message == "Saved"
+}
