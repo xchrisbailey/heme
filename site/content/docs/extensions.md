@@ -1,11 +1,11 @@
 ---
 title: Extensions Overview
-order: 4
-chapter: "04"
+order: 6
+chapter: "06"
 group: "extensions"
 summary: Build your first Lua extension in 60 seconds, learn the extension.toml manifest schema, choose a runtime, and handle secrets safely.
-prev_path: /docs/configuration/
-prev_title: Configuration
+prev_path: /docs/built-in-extensions/
+prev_title: Built-in Extensions
 next_path: /docs/extension-views/
 next_title: Views, Actions & Effects
 ---
@@ -23,7 +23,7 @@ flowchart LR
 ```
 
 > [!NOTE]
-> Extension support is actively built on Heme's `feat/extensions` branch. Follow this handbook for the v1 manifest, view model, Lua host, TypeScript SDK, and protocol specification.
+> Heme already ships with [nine extensions](/docs/built-in-extensions/), including GitHub, Google Chrome, and Homebrew. This chapter is about writing your own.
 
 ## First Lua Extension
 

@@ -1,7 +1,7 @@
 ---
 title: TypeScript & Executables
-order: 7
-chapter: "07"
+order: 9
+chapter: "09"
 group: "extensions"
 summary: Ship async TypeScript extensions with the zero-dependency SDK or fast native executables written in Blood, Rust, or Go — plus debugging tips.
 prev_path: /docs/lua-extensions/

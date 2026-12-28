@@ -24,7 +24,7 @@ body_class: "surface-paper"
       </div>
 
       <h1 class="hero-title">Apps open in a <span class="accent">heartbeat.</span></h1>
-      <p class="hero-lead">A native Liquid Glass launcher written in Blood. Fuzzy search ranks 250 apps in about a microsecond, idle CPU stays at zero, and scriptable extensions fit in a single folder.</p>
+      <p class="hero-lead">A native Liquid Glass launcher written in Blood. Fuzzy search ranks 250 apps in about a microsecond, idle CPU stays at zero, and a calculator, clipboard history, and nine extensions come built in.</p>
 
       <div class="hero-actions">
         <a class="btn btn-primary" href="{{ $data.release.dmg_url }}">Download v{{ $data.release.version }} (.dmg)</a>
@@ -41,8 +41,8 @@ body_class: "surface-paper"
             type="text"
             class="launcher-input"
             data-launcher-input
-            placeholder="Search apps, bm, gh, or unit 10 km to mi..."
-            aria-label="Try searching apps or extensions"
+            placeholder="Search apps, 20% of 50, 10 km to mi, or clip..."
+            aria-label="Try searching apps, sums, or extensions"
             autocomplete="off"
             spellcheck="false"
           />
@@ -60,8 +60,10 @@ body_class: "surface-paper"
         <span class="launcher-chips-label">Try:</span>
         <button type="button" class="demo-chip" data-demo-query="vsc">vsc</button>
         <button type="button" class="demo-chip" data-demo-query="saf">saf</button>
-        <button type="button" class="demo-chip" data-demo-query="bm ">bm </button>
-        <button type="button" class="demo-chip" data-demo-query="unit 10 km to mi">unit 10 km to mi</button>
+        <button type="button" class="demo-chip" data-demo-query="20% of 50">20% of 50</button>
+        <button type="button" class="demo-chip" data-demo-query="10 km to mi">10 km to mi</button>
+        <button type="button" class="demo-chip" data-demo-query="clip ">clip</button>
+        <button type="button" class="demo-chip" data-demo-query="gh ">gh</button>
         <button type="button" class="demo-chip" data-demo-query="dash">dash</button>
       </div>
     </div>
@@ -79,8 +81,8 @@ body_class: "surface-paper"
       <div class="stat-label">Idle CPU · FSEventStream</div>
     </div>
     <div class="stat-cell">
-      <div class="stat-value">3</div>
-      <div class="stat-label">Extension runtimes</div>
+      <div class="stat-value">9</div>
+      <div class="stat-label">Built-in extensions</div>
     </div>
     <div class="stat-cell">
       <div class="stat-value">0</div>
@@ -128,6 +130,21 @@ body_class: "surface-paper"
         <h3>Quiet Accessory Process</h3>
         <p>Runs with <code>LSUIElement = true</code> (no Dock icon), an optional Erythro-Dash menu bar glyph, direct <code>NSWorkspace</code> launches, and launch-at-login.</p>
       </article>
+      <article class="feature-cell">
+        <span class="feature-num">07</span>
+        <h3>Calculator Built In</h3>
+        <p>Type <code>20% of 50</code> or <code>5 km to mi</code> and press <kbd>↵</kbd> to copy the answer. It all runs on your Mac, with no network lookups.</p>
+      </article>
+      <article class="feature-cell">
+        <span class="feature-num">08</span>
+        <h3>Clipboard History</h3>
+        <p>Off until you turn it on. Keeps text, links, images, and files on your Mac, and skips what password managers mark as private. <a href="{{ $site.base_path }}/docs/clipboard-history/">How it works</a></p>
+      </article>
+      <article class="feature-cell">
+        <span class="feature-num">09</span>
+        <h3>Four Extra Themes</h3>
+        <p>Blood Rush, Neon Ronin, Spirit Grove, and Pixel Dungeon sit alongside the standard light and dark glass.</p>
+      </article>
     </div>
   </div>
 </section>
@@ -140,8 +157,9 @@ body_class: "surface-paper"
           <rubric:inline src="icons/erythro-dash-sticker.svg" />
         </div>
         <div class="eyebrow"><span class="spark-icon"><rubric:inline src="icons/erythro-spark.svg" /></span>Extensions</div>
-        <h2>Drop in a folder. Ship a command.</h2>
-        <p class="ext-split-lead">Extensions speak JSON-RPC 2.0 over stdin and stdout. You return data—lists, Markdown detail pages, or forms—and Heme draws them natively in Liquid Glass.</p>
+        <h2>Nine built in. Yours in a folder.</h2>
+        <p class="ext-split-lead">Turn on GitHub, Google Chrome, Homebrew, VS Code, Apple Music, Obsidian, Atuin, Kill Process, or System in Settings. <a href="{{ $site.base_path }}/docs/built-in-extensions/">See every command</a>.</p>
+        <p class="ext-split-lead">To add your own, drop in a folder. Extensions speak JSON-RPC 2.0 over stdin and stdout. You return data—lists, Markdown detail pages, or forms—and Heme draws them natively in Liquid Glass.</p>
 
         <div class="runtime-pills">
           <span class="runtime-pill is-lua">Built-in Lua 5.1</span>

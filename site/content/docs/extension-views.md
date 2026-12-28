@@ -1,7 +1,7 @@
 ---
 title: Views, Actions & Effects
-order: 5
-chapter: "05"
+order: 7
+chapter: "07"
 group: "extensions"
 summary: Return lists, GFM Markdown detail views, validated forms, inline or callback actions, and composable navigation effects.
 prev_path: /docs/extensions/
@@ -39,7 +39,7 @@ Errors in a reply name the exact offending path — for example `items[3].title 
 ```
 
 - `items` is required; item `id` values must be unique.
-- Optional item fields: `subtitle`, `icon`, `accessory`, `keywords` (string array), and `actions`.
+- Optional item fields: `subtitle`, `icon`, `accessory`, `keywords` (string array), and `actions`. Titles and keywords match fuzzily, except that a keyword over 256 bytes has to contain the words that were typed.
 - Lists longer than **5,000 items** are truncated and marked as truncated by Heme.
 - With `filter = "heme"`, Heme filters items locally without spawning extra requests. With `filter = "extension"`, every query change fires a `query` request.
 - A list pushed via the `push` effect always filters locally, even if the parent command uses `filter = "extension"`.

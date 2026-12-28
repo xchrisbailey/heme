@@ -1,7 +1,7 @@
 ---
 title: Protocol v1
-order: 8
-chapter: "08"
+order: 10
+chapter: "10"
 group: "extensions"
 summary: Wire-level JSON-RPC 2.0 specification covering lifecycle, cancellation, payloads, errors, and hard limits.
 prev_path: /docs/typescript-and-executables/

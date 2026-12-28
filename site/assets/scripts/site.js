@@ -115,8 +115,8 @@
       { id: 'mail', title: 'Mail', sub: 'Applications', badge: 'M', kind: 'app', running: false, score: 58, keywords: ['email'] },
       { id: 'messages', title: 'Messages', sub: 'Applications', badge: '💬', kind: 'app', running: false, score: 60, keywords: ['sms', 'chat'] },
       { id: 'ext-bm', title: 'Search Bookmarks', sub: 'Bookmarks · Lua extension', badge: 'bm', kind: 'ext', tag: 'Lua', score: 75, fill: 'bm ', keywords: ['bm', 'bookmark', 'links'] },
-      { id: 'ext-gh', title: 'Search GitHub Repositories', sub: 'GitHub · TypeScript extension', badge: 'gh', kind: 'ext', tag: 'TS', score: 72, fill: 'gh ', keywords: ['gh', 'github', 'repo'] },
-      { id: 'ext-unit', title: 'Convert Units', sub: 'Unit Converter · Blood exec', badge: 'unit', kind: 'ext', tag: 'Exec', score: 71, fill: 'unit 10 km to mi', keywords: ['unit', 'convert', 'km', 'mi'] },
+      { id: 'ext-gh', title: 'Search GitHub Repositories', sub: 'GitHub · Built in', badge: 'gh', kind: 'ext', tag: 'gh', score: 72, fill: 'gh ', keywords: ['gh', 'github', 'repo'] },
+      { id: 'clip', title: 'Clipboard History', sub: 'Heme', badge: '⧉', kind: 'ext', tag: 'clip', score: 74, fill: 'clip ', keywords: ['clip', 'clipboard', 'paste', 'history'] },
     ];
 
     const bookmarks = [
@@ -130,6 +130,13 @@
       { id: 'gh-1', title: 'xchrisbailey/heme', sub: 'Native Liquid Glass macOS launcher in Blood', badge: 'H', kind: 'ext', tag: 'Blood', toast: 'Opened xchrisbailey/heme detail view' },
       { id: 'gh-2', title: 'xchrisbailey/rubric', sub: 'Fast single-binary static site generator in Blood', badge: 'R', kind: 'ext', tag: 'Blood', toast: 'Opened xchrisbailey/rubric detail view' },
       { id: 'gh-3', title: 'xchrisbailey/bsparkle', sub: 'Pure-Blood Ed25519 self-updater for macOS apps', badge: 'b', kind: 'ext', tag: 'Blood', toast: 'Opened xchrisbailey/bsparkle detail view' },
+    ];
+
+    const clips = [
+      { id: 'clip-1', title: 'git rebase -i origin/main', sub: 'Terminal', badge: '⧉', kind: 'ext', tag: 'Pinned', toast: 'Pasted into the app you were using' },
+      { id: 'clip-2', title: 'https://heme.srcery.computer/docs/', sub: 'Safari', badge: '↗', kind: 'ext', tag: '2m ago', toast: 'Pasted into the app you were using' },
+      { id: 'clip-3', title: 'Image 1440×900', sub: 'Preview', badge: '▣', kind: 'ext', tag: '5m ago', toast: 'Pasted into the app you were using' },
+      { id: 'clip-4', title: '2 files: README.md…', sub: 'Finder', badge: '❐', kind: 'ext', tag: '6m ago', toast: 'Pasted into the app you were using' },
     ];
 
     const unitFactors = {
@@ -148,13 +155,59 @@
       if (['c', 'f', 'k'].includes(from) && ['c', 'f', 'k'].includes(to)) {
         const c = from === 'c' ? val : from === 'f' ? (val - 32) * (5 / 9) : val - 273.15;
         const out = to === 'c' ? c : to === 'f' ? c * (9 / 5) + 32 : c + 273.15;
-        return `${val} ${from.toUpperCase()} = ${out.toFixed(2).replace(/\.00$/, '')} ${to.toUpperCase()}`;
+        return `${Number(out.toPrecision(7))} ${to === 'k' ? 'K' : `°${to.toUpperCase()}`}`;
       }
       const f = unitFactors[from];
       const t = unitFactors[to];
       if (!f || !t || f[0] !== t[0]) return null;
       const out = (val * f[1]) / t[1];
-      return `${val} ${from} = ${Number(out.toFixed(4))} ${to}`;
+      return `${Number(out.toPrecision(7)).toLocaleString('en-US', { maximumFractionDigits: 10 })} ${f[0] === 'data' ? to.toUpperCase() : to}`;
+    };
+
+    // Arithmetic for the demo only; Heme's own calculator does more.
+    const calculate = (text) => {
+      const src = text.toLowerCase().replace(/\s+of\s+/g, '*').replace(/[,\s]/g, '');
+      if (!/^[\d.(-][\d.+\-*/^%()]*$/.test(src) || !/\d[+\-*/^%]+[\d(.]/.test(src)) return null;
+      let at = 0;
+      const eat = (ch) => src[at] === ch && (at += 1) > 0;
+      const atom = () => {
+        if (eat('(')) {
+          const inner = sum();
+          eat(')');
+          return inner;
+        }
+        const num = src.slice(at).match(/^(\d+\.?\d*|\.\d+)/);
+        if (!num) return { v: NaN };
+        at += num[0].length;
+        return eat('%') ? { v: parseFloat(num[0]) / 100, percent: true } : { v: parseFloat(num[0]) };
+      };
+      const power = () => {
+        const base = atom();
+        return eat('^') ? { v: base.v ** signed().v } : base;
+      };
+      const signed = () => (eat('-') ? { v: -signed().v } : power());
+      const product = () => {
+        let left = signed();
+        for (;;) {
+          if (eat('*')) left = { v: left.v * signed().v };
+          else if (eat('/')) left = { v: left.v / signed().v };
+          else return left;
+        }
+      };
+      function sum() {
+        let left = product();
+        for (;;) {
+          const sign = eat('+') ? 1 : eat('-') ? -1 : 0;
+          if (!sign) return left;
+          const right = product();
+          // As on a pocket calculator, 200 + 10% adds a tenth of 200.
+          const part = right.percent && !left.percent ? left.v * right.v : right.v;
+          left = { v: left.v + sign * part, percent: left.percent && right.percent };
+        }
+      }
+      const { v } = sum();
+      if (at !== src.length || !Number.isFinite(v)) return null;
+      return Number(v.toPrecision(12)).toLocaleString('en-US', { maximumFractionDigits: 10 });
     };
 
     const fuzzyScore = (needle, text) => {
@@ -207,30 +260,20 @@
       if (lower.startsWith('gh ') || lower === 'gh') {
         const sub = q.slice(2).trim();
         const hits = repos.filter((r) => !sub || fuzzyScore(sub, `${r.title} ${r.sub}`) > 0);
-        if (footLeft) footLeft.textContent = 'GitHub (TypeScript) · ↵ Open · Esc Back';
+        if (footLeft) footLeft.textContent = 'GitHub · ↵ Open · Esc Back';
         return hits;
       }
 
-      if (lower.startsWith('unit ') || lower === 'unit') {
-        const expr = q.slice(4).trim();
-        if (footLeft) footLeft.textContent = 'Unit Converter (Blood exec) · ↵ Copy';
-        const converted = expr ? convertUnits(expr) : null;
-        if (converted) {
-          return [{
-            id: 'unit-res',
-            title: converted,
-            sub: 'Press Enter to copy result',
-            badge: '=',
-            kind: 'ext',
-            tag: 'Copy',
-            toast: `Copied "${converted}"`,
-          }];
-        }
-        return [
-          { id: 'unit-ex1', title: '10 km to mi', sub: 'Try: 10 km = 6.2137 mi', badge: '↔', kind: 'ext', tag: 'Fill', fill: 'unit 10 km to mi' },
-          { id: 'unit-ex2', title: '100 c to f', sub: 'Try: 100 C = 212 F', badge: '°', kind: 'ext', tag: 'Fill', fill: 'unit 100 c to f' },
-          { id: 'unit-ex3', title: '3 kg to lb', sub: 'Try: 3 kg = 6.6139 lb', badge: '⚖', kind: 'ext', tag: 'Fill', fill: 'unit 3 kg to lb' },
-        ];
+      if (lower.startsWith('clip ') || lower === 'clip') {
+        const sub = q.slice(4).trim();
+        if (footLeft) footLeft.textContent = 'Clipboard History · ↵ Paste · ⌘↵ Copy';
+        return clips.filter((c) => !sub || fuzzyScore(sub, `${c.title} ${c.sub}`) > 0);
+      }
+
+      const answer = convertUnits(q) || calculate(q);
+      if (answer) {
+        if (footLeft) footLeft.textContent = '↵ Copy answer · Esc Clear';
+        return [{ id: 'calc', title: answer, sub: q.trim(), badge: '=', kind: 'ext', tag: 'Copy', toast: `Copied ${answer}` }];
       }
 
       if (footLeft) footLeft.textContent = '↑↓ Move · ↵ Launch · Esc Clear';
@@ -286,7 +329,7 @@
       if (currentRows.length === 0) {
         const empty = document.createElement('li');
         empty.className = 'launcher-empty';
-        empty.textContent = 'No matching apps or commands. Try “vsc”, “bm ”, or “dash”.';
+        empty.textContent = 'No matching apps or commands. Try “vsc”, “20% of 50”, or “clip”.';
         list.appendChild(empty);
         return;
       }
