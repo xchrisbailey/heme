@@ -153,27 +153,59 @@ test "state reducer settings, hotkey recording, and theme switching" {
     assert upd_on[0] is .SetAutoCheckUpdates { enabled: true }
     assert upd_on[1] is .SaveConfig
 
-    // CheckForUpdates shows status_note when updater is unavailable
+    // CheckForUpdates keeps panel visible in Settings and transitions inline state to Checking
     app.state.visible = true
-    app.state.updater_status = .NotConfigured
-    let cu_unavail = app.state.reduce(.CheckForUpdates, app.index, mut app.ranker, mut app.frecency, app.now_s)
-    assert cu_unavail.is_empty()
+    let cu_acts = app.state.reduce(.CheckForUpdates, app.index, mut app.ranker, mut app.frecency, app.now_s)
     assert app.state.visible
-    assert app.state.mode is .Settings { status_note: .Some(_), .. }
+    assert cu_acts.len() == 1u64
+    assert cu_acts[0] is .CheckForUpdates
+    assert app.state.update_state is .Checking
+    assert app.state.update_button_label == "Checking…"
 
-    app.state.updater_status = .RequiresAppBundle
-    let cu_bundle = app.state.reduce(.CheckForUpdates, app.index, mut app.ranker, mut app.frecency, app.now_s)
-    assert cu_bundle.is_empty()
-    assert app.state.visible
-    assert app.state.mode is .Settings { status_note: .Some(_), .. }
+    // Inline bsparkle state transitions update captions and actions cleanly
+    let sample_rel = bsparkle.ReleaseInfo {
+        version: "0.2.0"
+        build: "0.2.0"
+        pub_date: ""
+        min_macos: "15.0"
+        notes_markdown: ""
+        notes_url: ""
+        asset: bsparkle.TargetAsset {
+            url: "https://example.com/Heme-0.2.0-arm64.zip"
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+            size: 100u64
+        }
+    }
+    app.state.set_install_capability(.ReadyElevated)
+    app.state.set_update_state(.Available { release: sample_rel.duplicate() })
+    assert app.state.update_caption.contains("0.2.0")
+    assert app.state.update_button_label == "Download v0.2.0"
+    let dl_acts = app.state.reduce(.DownloadUpdate, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert dl_acts.len() == 1u64
+    assert dl_acts[0] is .DownloadUpdate
 
-    // CheckForUpdates hides panel and emits CheckForUpdates when Ready
-    app.state.updater_status = .Ready
-    let cu_ready = app.state.reduce(.CheckForUpdates, app.index, mut app.ranker, mut app.frecency, app.now_s)
-    assert !app.state.visible
-    assert cu_ready.len() == 2u64
-    assert cu_ready[0] is .HidePanel { restore_pid: 0 }
-    assert cu_ready[1] is .CheckForUpdates
+    app.state.set_update_state(.Downloading { release: sample_rel.duplicate(), received: 50u64, total: 100u64 })
+    assert app.state.update_caption.contains("50%")
+
+    app.state.set_update_state(.ReadyToInstall {
+        staged: bsparkle.StagedUpdate {
+            release: sample_rel.duplicate()
+            stage_dir: "/tmp/stage"
+            staged_app_path: "/tmp/stage/extracted/Heme.app"
+            archive_path: "/tmp/stage/update.zip"
+        }
+    })
+    assert app.state.update_button_label == "Install & Relaunch"
+    let inst_acts = app.state.reduce(.InstallUpdate, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert inst_acts.len() == 1u64
+    assert inst_acts[0] is .InstallUpdate
+
+    // Translocated fallback switches button to Reveal Update and emits RevealApp
+    app.state.set_install_capability(.Translocated)
+    assert app.state.update_button_label == "Reveal Update"
+    let rev_acts = app.state.reduce(.RevealStagedUpdate, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert rev_acts.len() == 1u64
+    assert rev_acts[0] is .RevealApp { .. }
 
     // set_app_version formats footer text cleanly
     app.state.set_app_version(move "0.1.0")

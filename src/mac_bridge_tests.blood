@@ -51,11 +51,9 @@ test "mac_bridge menubar_create returns None headless and poll_action handles in
     }
 }
 
-test "mac_bridge updater and app_version report headless status cleanly" {
+test "mac_bridge app_version and info_string report headless status cleanly" {
     provide { HemeMacSys, MacPlatformLive } {
-        assert MacPlatform.updater_init(true) is .RequiresAppBundle
-        assert MacPlatform.updater_status() is .RequiresAppBundle
-        assert !MacPlatform.updater_check()
         assert MacPlatform.app_version().is_empty()
+        assert MacPlatform.info_string("BSparkleFeedURL").is_empty()
     }
 }

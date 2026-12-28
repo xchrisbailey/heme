@@ -30,15 +30,9 @@
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
-    <key>SUFeedURL</key>
-    <string>@SU_FEED_URL@</string>
-    <key>SUPublicEDKey</key>
-    <string>@SU_PUBLIC_ED_KEY@</string>
-    <key>SUEnableAutomaticChecks</key>
-    <true/>
-    <key>SUAutomaticallyUpdate</key>
-    <false/>
-    <key>SUScheduledCheckInterval</key>
-    <integer>86400</integer>
+    <key>BSparkleFeedURL</key>
+    <string>@BSPARKLE_FEED_URL@</string>
+    <key>BSparklePublicKey</key>
+    <string>@BSPARKLE_PUBLIC_KEY@</string>
 </dict>
 </plist>
