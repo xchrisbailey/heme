@@ -7,6 +7,7 @@ pub struct ThemeArt {
     pub hero: ui.ImageId
     pub footer: ui.ImageId
     pub row: ui.ImageId
+    pub font_ok: bool
 }
 
 pub fn ThemeArt.none(id: ThemeId) -> ThemeArt {
@@ -16,7 +17,12 @@ pub fn ThemeArt.none(id: ThemeId) -> ThemeArt {
         hero: ui.ImageId.none()
         footer: ui.ImageId.none()
         row: ui.ImageId.none()
+        font_ok: false
     }
+}
+
+pub fn theme_face(art: ThemeArt, face: u8) -> u8 {
+    if art.id is .PixelDungeon && art.font_ok { ui.FACE_USER } else { face }
 }
 
 priv fn theme_root() -> str needs { std.sys.Env, MacPlatform } {
@@ -43,12 +49,18 @@ pub fn load_theme_art(mut sh: ui.Window, id: ThemeId) -> ThemeArt needs { std.sy
     }
     let root = theme_root()
     let slug = ThemeId.slug(id)
+    let font_ok = if id is .PixelDungeon {
+        sh.font(ui.FACE_USER, "${root}/${slug}/DotGothic16-Regular.ttf", 0u8)
+    } else {
+        false
+    }
     ThemeArt {
         id
         backdrop: load_layer(mut sh, "${root}/${slug}/backdrop.png")
         hero: load_layer(mut sh, "${root}/${slug}/hero.png")
         footer: load_layer(mut sh, "${root}/${slug}/footer.png")
         row: load_layer(mut sh, "${root}/${slug}/row.png")
+        font_ok
     }
 }
 

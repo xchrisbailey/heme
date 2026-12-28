@@ -80,24 +80,194 @@ priv fn attach_search_shortcuts(mut v: ui.View<LauncherMsg>, on_field: bool) {
     }
 }
 
+priv fn text_face(art: ThemeArt, face: u8, text: str) -> u8 {
+    if art.id is .PixelDungeon
+        && (text.contains("⌘") || text.contains("↵") || text.contains("⌥")
+            || text.contains("⌃") || text.contains("⌄") || text.contains("⌫")
+            || text.contains("⌦")) {
+        return face
+    }
+    theme_face(art, face)
+}
+
+priv fn caret_color(id: ThemeId, pal: HemePalette) -> ui.Color {
+    match id {
+        .NeonRonin | .SpiritGrove | .PixelDungeon => pal.running_dot
+        _ => pal.accent
+    }
+}
+
+priv fn draw_key_chip(
+    key: str,
+    label: str,
+    art: ThemeArt,
+    pal: HemePalette,
+    text_color: ui.Color,
+    mut v: ui.View<LauncherMsg>,
+) {
+    let border = ui.Color.with_alpha(text_color, 0.30)
+    let chip_style = v.style(ui.Style {
+        bg: .Some(pal.pill_bg)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 4.0
+        pad: ui.Insets.xy(5.0, 2.0)
+    })
+    let keys_font = ui.Font.sized(11.0, text_face(art, ui.FACE_MONO, label))
+    v.row(key, ui.Box { style: chip_style, w: .Hug, h: .Hug, align: .Center }, |mut v| {
+        let keys_style = v.style(ui.Style {
+            font: keys_font
+            color: .Some(text_color)
+        })
+        v.text("keys", label, keys_style)
+    })
+}
+
+priv fn draw_row_content(
+    app: LauncherApp,
+    pal: HemePalette,
+    ix: u64,
+    is_sel: bool,
+    entry: AppEntry,
+    is_run: bool,
+    name_style: ui.StyleId,
+    name_selected_style: ui.StyleId,
+    dir_style: ui.StyleId,
+    dir_selected_style: ui.StyleId,
+    dot_style: ui.StyleId,
+    icon_spec: ui.IconSpec,
+    icon_size: ui.Size,
+    mut v: ui.View<LauncherMsg>,
+) {
+    v.icon("ic", entry.path, icon_size, icon_spec)
+    v.text_box(
+        "nm",
+        entry.name,
+        .Fill,
+        .Hug,
+        if is_sel { name_selected_style } else { name_style },
+    )
+    if is_run {
+        v.rect("dot", ui.Box {
+            w: .Fixed { pt: 5.0 }
+            h: .Fixed { pt: 5.0 }
+            style: dot_style
+        })
+    }
+    v.text("dir", entry.dir_label, if is_sel { dir_selected_style } else { dir_style })
+    if ix < 9u64 {
+        let label = shortcut_label_for(ix)
+        if ThemeId.is_custom(app.state.theme_id()) {
+            let text_color = if is_sel { pal.row_selected_text } else { pal.pill_text }
+            draw_key_chip("k", label, app.art, pal, text_color, mut v)
+        } else {
+            ui.kit.kbd(mut v, "k", label, app.state.effective_theme)
+        }
+    }
+}
+
+priv fn draw_pixel_frame(panel_h: f32, mut v: ui.View<LauncherMsg>) {
+    let outer = ui.Color.srgb(242u8, 193u8, 78u8, 1.0)
+    let inner = ui.Color.srgb(233u8, 238u8, 251u8, 1.0)
+    let gem = ui.Color.srgb(214u8, 48u8, 74u8, 1.0)
+    let w = PANEL_WIDTH_PT
+
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, 2.0), fill: outer })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, w, 2.0), fill: outer, pin_y: .End })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 2.0, panel_h), fill: outer })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 2.0, panel_h), fill: outer, pin_x: .End })
+
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(2.0, 2.0, w - 4.0, 2.0), fill: inner })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(2.0, -2.0, w - 4.0, 2.0), fill: inner, pin_y: .End })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(2.0, 2.0, 2.0, panel_h - 4.0), fill: inner })
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(-2.0, 2.0, 2.0, panel_h - 4.0)
+        fill: inner
+        pin_x: .End
+    })
+
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 12.0, 12.0), fill: outer })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(2.0, 2.0, 8.0, 8.0), fill: gem })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 12.0, 12.0), fill: outer, pin_x: .End })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(-2.0, 2.0, 8.0, 8.0), fill: gem, pin_x: .End })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, 0.0, 12.0, 12.0), fill: outer, pin_y: .End })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(2.0, -2.0, 8.0, 8.0), fill: gem, pin_y: .End })
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(0.0, 0.0, 12.0, 12.0)
+        fill: outer
+        pin_x: .End
+        pin_y: .End
+    })
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(-2.0, -2.0, 8.0, 8.0)
+        fill: gem
+        pin_x: .End
+        pin_y: .End
+    })
+}
+
+priv fn draw_theme_layers(app: LauncherApp, mut v: ui.View<LauncherMsg>) {
+    let id = app.state.theme_id()
+    let panel_h = compute_panel_height(app.state)
+    let search = app.state.mode is .Search
+    let show_footer = if search { has_active_query(app.state.query) } else { true }
+    // A zero-height stack keeps the art out of layout while painting it before the content.
+    v.stack("art", ui.Box { w: .Fill, h: .Fixed { pt: 0.0 } }) { mut v =>
+        v.image("backdrop", ui.Size { w: PANEL_WIDTH_PT, h: 826.0 }, app.art.backdrop)
+        v.decorative()
+        if search {
+            v.image("hero", ui.Size { w: PANEL_WIDTH_PT, h: SEARCH_BAR_H_PT }, app.art.hero)
+            v.decorative()
+        }
+        if show_footer {
+            v.col("footer_art", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: panel_h }
+                justify: .End
+            }) { mut v =>
+                v.image("footer_img", ui.Size { w: PANEL_WIDTH_PT, h: 96.0 }, app.art.footer)
+                v.decorative()
+            }
+            v.decorative()
+        }
+        if id is .PixelDungeon {
+            v.stack("frame", ui.Box { w: .Fill, h: .Fixed { pt: panel_h } }) { mut v =>
+                draw_pixel_frame(panel_h, mut v)
+            }
+            v.decorative()
+        }
+    }
+    v.decorative()
+}
+
 priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<LauncherMsg>) {
     attach_search_shortcuts(mut v, false)
 
-    let field_font = ui.Font.sized(20.0, ui.FACE_REGULAR)
+    let id = app.state.theme_id()
+    let custom = ThemeId.is_custom(id)
+    let field_font = ui.Font.sized(20.0, theme_face(app.art, ui.FACE_REGULAR))
+    let caret_ink: Option<ui.Color> = if custom { .Some(caret_color(id, pal)) } else { .None }
     let field_style = v.style(ui.Style {
         bg: .Some(pal.field_bg)
         color: .Some(pal.text_primary)
         font: field_font
+        caret_ink
         border_w: 0.0
         pad: ui.Insets.zero()
     })
     let pill_style = v.style(ui.Style {
         bg: .Some(pal.pill_bg)
         color: .Some(pal.pill_text)
-        font: ui.Font.sized(11.0, ui.FACE_MONO)
+        font: ui.Font.sized(11.0, text_face(app.art, ui.FACE_MONO, app.state.hotkey_display))
         radius: 6.0
         pad: ui.Insets.xy(8.0, 4.0)
     })
+    let bar_pad = if custom {
+        let right = if id is .PixelDungeon { 128.0 } else { 92.0 }
+        ui.Insets { left: 16.0, right, top: 0.0, bottom: 0.0 }
+    } else {
+        ui.Insets.xy(16.0, 0.0)
+    }
 
     // Search bar
     v.row("search_bar", ui.Box {
@@ -105,7 +275,7 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
         h: .Fixed { pt: SEARCH_BAR_H_PT }
         align: .Center
         gap: 12.0
-        pad: ui.Insets.xy(16.0, 0.0)
+        pad: bar_pad
     }) { mut v =>
         v.icon(
             "mag",
@@ -137,41 +307,55 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
             radius: 10.0
             hover_bg: .Some(pal.row_hover_bg)
         })
-        let row_selected = v.style(ui.Style {
-            bg: .Some(pal.row_selected_bg)
-            radius: 10.0
-            hover_bg: .Some(pal.row_selected_bg)
-        })
+        let row_selected = if custom && !app.art.row.is_none() {
+            v.style(ui.Style { radius: 10.0 })
+        } else {
+            v.style(ui.Style {
+                bg: .Some(pal.row_selected_bg)
+                radius: 10.0
+                hover_bg: .Some(pal.row_selected_bg)
+            })
+        }
         let name_style = v.style(ui.Style {
             color: .Some(pal.text_primary)
-            font: ui.Font.sized(15.0, ui.FACE_MEDIUM)
+            font: ui.Font.sized(15.0, theme_face(app.art, ui.FACE_MEDIUM))
             text_trim: .Cap
         })
+        let selected_name_color = if custom { pal.row_selected_text } else { pal.text_primary }
         let name_selected_style = v.style(ui.Style {
-            color: .Some(pal.text_primary)
-            font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+            color: .Some(selected_name_color)
+            font: ui.Font.sized(15.0, theme_face(app.art, ui.FACE_SEMIBOLD))
             text_trim: .Cap
         })
         let dir_style = v.style(ui.Style {
             color: .Some(pal.text_muted)
-            font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+            font: ui.Font.sized(12.0, theme_face(app.art, ui.FACE_REGULAR))
             text_trim: .Cap
         })
+        let dir_selected_style = if custom {
+            v.style(ui.Style {
+                color: .Some(pal.row_selected_text)
+                font: ui.Font.sized(12.0, theme_face(app.art, ui.FACE_REGULAR))
+                text_trim: .Cap
+            })
+        } else {
+            dir_style
+        }
         let dot_style = v.style(ui.Style {
             bg: .Some(pal.running_dot)
             radius: 2.5
         })
         let empty_style = v.style(ui.Style {
             color: .Some(pal.text_muted)
-            font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+            font: ui.Font.sized(14.0, theme_face(app.art, ui.FACE_REGULAR))
         })
         let footer_hint_style = v.style(ui.Style {
             color: .Some(pal.text_muted)
-            font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+            font: ui.Font.sized(11.5, text_face(app.art, ui.FACE_REGULAR, "↵ Open   ⌘↵ Reveal"))
         })
         let footer_btn_style = v.style(ui.Style {
             color: .Some(pal.text_secondary)
-            font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+            font: ui.Font.sized(11.5, text_face(app.art, ui.FACE_MEDIUM, "⌘, Settings"))
             radius: 5.0
             pad: ui.Insets.xy(6.0, 3.0)
             hover_bg: .Some(pal.row_hover_bg)
@@ -198,41 +382,80 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
             } else {
                 let icon_spec = ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } }
                 let icon_size = ui.Size { w: 32.0, h: 32.0 }
-                let theme = app.state.effective_theme
+                let row_pad = if id is .PixelDungeon {
+                    ui.Insets { left: 36.0, right: 10.0, top: 0.0, bottom: 0.0 }
+                } else {
+                    ui.Insets.xy(10.0, 0.0)
+                }
                 for i in 0..app.state.results.len() {
                     let res = app.state.results[i]
                     let entry = app.index.apps[res.app_idx]
                     let is_sel = i == app.state.selected
                     let is_run = !entry.bundle_id.is_empty() && app.state.running_bundle_ids.contains(entry.bundle_id)
-                    v.row_ix(i, ui.Box {
-                        w: .Fill
-                        h: .Fixed { pt: ROW_H_PT }
-                        align: .Center
-                        gap: 12.0
-                        pad: ui.Insets.xy(10.0, 0.0)
-                        style: if is_sel { row_selected } else { row_normal }
-                    }) { mut v =>
-                        v.icon("ic", entry.path, icon_size, icon_spec)
-                        v.text_box(
-                            "nm",
-                            entry.name,
-                            .Fill,
-                            .Hug,
-                            if is_sel { name_selected_style } else { name_style },
-                        )
-                        if is_run {
-                            v.rect("dot", ui.Box {
-                                w: .Fixed { pt: 5.0 }
-                                h: .Fixed { pt: 5.0 }
-                                style: dot_style
-                            })
+                    if custom {
+                        v.stack_ix(i, ui.Box {
+                            w: .Fill
+                            h: .Fixed { pt: ROW_H_PT }
+                            style: if is_sel { row_selected } else { row_normal }
+                        }) { mut v =>
+                            if is_sel && !app.art.row.is_none() {
+                                v.image("row_art", ui.Size { w: 624.0, h: ROW_H_PT }, app.art.row)
+                                v.decorative()
+                            }
+                            v.row("content", ui.Box {
+                                w: .Fill
+                                h: .Fill
+                                align: .Center
+                                gap: 12.0
+                                pad: row_pad
+                            }) { mut v =>
+                                draw_row_content(
+                                    app,
+                                    pal,
+                                    i,
+                                    is_sel,
+                                    entry,
+                                    is_run,
+                                    name_style,
+                                    name_selected_style,
+                                    dir_style,
+                                    dir_selected_style,
+                                    dot_style,
+                                    icon_spec,
+                                    icon_size,
+                                    mut v,
+                                )
+                            }
                         }
-                        v.text("dir", entry.dir_label, dir_style)
-                        if i < 9u64 {
-                            ui.kit.kbd(mut v, "k", shortcut_label_for(i), theme)
+                        v.on_click(.ActivateIndex(i))
+                    } else {
+                        v.row_ix(i, ui.Box {
+                            w: .Fill
+                            h: .Fixed { pt: ROW_H_PT }
+                            align: .Center
+                            gap: 12.0
+                            pad: row_pad
+                            style: if is_sel { row_selected } else { row_normal }
+                        }) { mut v =>
+                            draw_row_content(
+                                app,
+                                pal,
+                                i,
+                                is_sel,
+                                entry,
+                                is_run,
+                                name_style,
+                                name_selected_style,
+                                dir_style,
+                                dir_selected_style,
+                                dot_style,
+                                icon_spec,
+                                icon_size,
+                                mut v,
+                            )
                         }
+                        v.on_click(.ActivateIndex(i))
                     }
-                    v.on_click(.ActivateIndex(i))
                 }
             }
         }
@@ -669,23 +892,39 @@ priv fn draw_settings_mode(
 }
 
 pub fn draw_launcher(app: LauncherApp, mut v: ui.View<LauncherMsg>) {
-    let pal = palette_for(app.state.theme_id(), app.state.effective_theme)
-    let root_style = v.style(ui.Style {
-        bg: .Some(pal.panel_bg)
-        border_w: 1.0
-        border: .Some(pal.panel_border)
-        radius: PANEL_RADIUS_PT
-        corners: .Squircle
-        clip_children: true
-        glass: .Surface
-        glass_rim: .Some(ui.GlassRim {})
-    })
+    let id = app.state.theme_id()
+    let pal = palette_for(id, app.state.effective_theme)
+    let custom = ThemeId.is_custom(id)
+    let root_style = if !custom {
+        v.style(ui.Style {
+            bg: .Some(pal.panel_bg)
+            border_w: 1.0
+            border: .Some(pal.panel_border)
+            radius: PANEL_RADIUS_PT
+            corners: .Squircle
+            clip_children: true
+            glass: .Surface
+            glass_rim: .Some(ui.GlassRim {})
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(pal.panel_bg)
+            border_w: pal.panel_border_w
+            border: .Some(pal.panel_border)
+            radius: panel_radius(id)
+            corners: if id is .PixelDungeon { .Sharp } else { .Squircle }
+            clip_children: true
+        })
+    }
 
     v.col("root", ui.Box {
         w: .Fill
         h: .Fill
         style: root_style
     }) { mut v =>
+        if custom {
+            draw_theme_layers(app, mut v)
+        }
         if app.state.prewarm_active {
             let pw_spec = ui.IconSpec { kind: .Prewarm }
             let zero_sz = ui.Size { w: 32.0, h: 32.0 }
