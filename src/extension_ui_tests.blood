@@ -1,0 +1,841 @@
+namespace heme
+
+priv fn eui_cmd_entry() -> AppEntry {
+    AppEntry.make_command(CommandEntrySpec {
+        ext_id: "alpha"
+        ext_name: "Alpha Extension"
+        command_id: "search"
+        ext_dir: "/ext/alpha"
+        title: "Search Pull Requests"
+        keyword: "pr"
+        icon: .Symbol("star")
+        view: .List
+        filter: .Heme
+    })
+}
+
+priv fn eui_noview_entry() -> AppEntry {
+    AppEntry.make_command(CommandEntrySpec {
+        ext_id: "alpha"
+        ext_name: "Alpha Extension"
+        command_id: "run"
+        ext_dir: "/ext/alpha"
+        title: "Run Silent"
+        keyword: "run"
+        icon: .Symbol("bolt")
+        view: .NoView
+        filter: .Heme
+    })
+}
+
+priv fn eui_index() -> AppIndex {
+    AppIndex {
+        apps: [
+            AppEntry.make("Safari", "", "/Applications/Safari.app", "/Applications/Safari.app", "com.apple.Safari", "Applications", 2i64)
+            eui_cmd_entry()
+            eui_noview_entry()
+        ]
+    }
+}
+
+priv fn eui_app() -> LauncherApp {
+    let idx = eui_index()
+    let frec = FrecencyStore.new()
+    let state = LauncherState.new(Config.default(), true, .RequiresAppBundle)
+    let ranker = Ranker.new()
+    let running: Set<str> = Set.new()
+    let _ = state.on_summon(42, true, move running, idx, mut ranker, frec, 10_000u64)
+    LauncherApp {
+        state: move state
+        index: idx
+        ranker
+        frecency: frec
+        now_s: 10_000u64
+        pending_actions: []
+    }
+}
+
+priv fn eui_reduce(mut app: LauncherApp, move msg: LauncherMsg) -> Vec<LauncherAction> {
+    app.state.reduce(move msg, app.index, mut app.ranker, mut app.frecency, app.now_s)
+}
+
+priv fn eui_act(id: str, title: str, move effects: Option<Vec<ExtEffect>>) -> ExtAction {
+    ExtAction { id: id.clone(), title: title.clone(), effects }
+}
+
+priv fn eui_item(
+    id: str,
+    title: str,
+    subtitle: str,
+    accessory: str,
+    icon: str,
+    move keywords: Vec<str>,
+    move actions: Vec<ExtAction>,
+) -> ExtItem {
+    ExtItem {
+        id: id.clone()
+        title: title.clone()
+        subtitle: subtitle.clone()
+        accessory: accessory.clone()
+        icon: icon.clone()
+        keywords
+        actions
+    }
+}
+
+priv fn eui_item_simple(id: str, title: str) -> ExtItem {
+    let actions: Vec<ExtAction> = [eui_act("open", "Open", .None)]
+    eui_item(id, title, "", "", "", [], move actions)
+}
+
+priv fn eui_list_data(
+    move items: Vec<ExtItem>,
+    placeholder: str,
+    empty: str,
+    truncated: bool,
+) -> ExtViewData {
+    .List { items, placeholder: placeholder.clone(), empty: empty.clone(), truncated }
+}
+
+priv fn eui_open_with(
+    mut app: LauncherApp,
+    title: str,
+    ext_dir: str,
+    filter: FilterMode,
+    move data: ExtViewData,
+) -> u64 {
+    let ident = ExtViewIdentity { ext_id: "alpha", command_id: "search", title: title.clone(), ext_dir: ext_dir.clone() }
+    let acts = app.state.start_extension_command(ident, .List, filter, "")
+    let token = eui_token_of(acts)
+    let _ = eui_reduce(mut app, .ExtReplied { token, reply: ExtReply { view: .Some(move data), effects: [] } })
+    token
+}
+
+priv fn eui_token_of(actions: Vec<LauncherAction>) -> u64 {
+    let token = 0u64
+    for act in actions {
+        match act {
+            .SendExtRequest { token: t, .. } => token = t
+            .ScheduleExtQuery { token: t, .. } => token = t
+            _ => ()
+        }
+    }
+    token
+}
+
+priv fn eui_decl_text(w: ui.Scene<LauncherMsg>, id: ui.Id) -> str {
+    let .Some(node) = w.slab.v.decl.find(id) else { return "" }
+    let at = w.slab.v.decl.text_at[node].to_u64()
+    let len = w.slab.v.decl.text_len[node].to_u64()
+    std.bytes.to_str(w.slab.v.decl.bytes[at..(at + len)]) ?? ""
+}
+
+priv fn eui_icon_kind(w: ui.Scene<LauncherMsg>, id: ui.Id) -> Option<ui.IconKind> {
+    let .Some(node) = w.slab.v.decl.find(id) else { return .None }
+    let decl = w.slab.v.decl
+    for i in 0..decl.icons.len() {
+        if decl.icons[i].node == node {
+            return .Some(decl.icons[i].spec.kind)
+        }
+    }
+    .None
+}
+
+priv fn eui_realized(w: ui.Scene<LauncherMsg>, id: ui.Id) -> bool {
+    w.slab.v.decl.find(id).is_some()
+}
+
+priv fn eui_row(body: ui.Id, pos: u64) -> ui.Id {
+    body.child("ext_list").index(pos)
+}
+
+priv fn eui_click(
+    mut w: ui.Scene<LauncherMsg>,
+    mut app: LauncherApp,
+    x: f32,
+    y: f32,
+) {
+    w.input_with(mut app, .Move { x, y }, draw_launcher, on_launcher_msg)
+    w.input_with(mut app, .Down { x, y }, draw_launcher, on_launcher_msg)
+    w.input_with(mut app, .Up { x, y }, draw_launcher, on_launcher_msg)
+}
+
+test "extension list draws chip, rows, hints, icons and empty states" {
+    let app = eui_app()
+    app.state.config.max_results = 4u64
+    let actions_a: Vec<ExtAction> = [eui_act("open", "Open", .None), eui_act("copy", "Copy", .None)]
+    let actions_b: Vec<ExtAction> = [eui_act("open", "Open", .None)]
+    let items: Vec<ExtItem> = [
+        eui_item("a", "Alpha", "First subtitle", "acc", "star", [], move actions_a)
+        eui_item("b", "Beta", "Second", "", "", [], move actions_b)
+        eui_item("c", "Gamma", "", "G", "🚀", [], [])
+    ]
+    let _ = eui_open_with(mut app, "A Very Long Command Title For Chip", "/ext/alpha", .Heme, eui_list_data(move items, "Search items", "Nothing here", false))
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let root = ui.key("root")
+    let search_bar = root.child("search_bar")
+    let body = root.child("ext_body")
+    let chip = eui_decl_text(w, search_bar.child("ext_title"))
+    assert chip.ends_with("…")
+    assert eui_realized(w, search_bar.child("query"))
+    assert eui_decl_text(w, eui_row(body, 0u64).child("txt").child("nm")) == "Alpha"
+    assert eui_decl_text(w, eui_row(body, 0u64).child("txt").child("sub")) == "First subtitle"
+    assert eui_decl_text(w, eui_row(body, 0u64).child("acc")) == "acc"
+    assert eui_decl_text(w, eui_row(body, 1u64).child("txt").child("nm")) == "Beta"
+    assert eui_decl_text(w, eui_row(body, 2u64).child("txt").child("nm")) == "Gamma"
+    assert eui_realized(w, eui_row(body, 0u64).child("k"))
+    assert eui_realized(w, eui_row(body, 1u64).child("k"))
+    assert eui_icon_kind(w, eui_row(body, 0u64).child("ic")) is .Some(.Symbol)
+    assert eui_icon_kind(w, eui_row(body, 1u64).child("ic")) is .None
+    assert eui_realized(w, eui_row(body, 1u64).child("ic"))
+    assert eui_icon_kind(w, eui_row(body, 2u64).child("ic")) is .Some(.Emoji)
+    let .Some(r0) = w.rect_of(eui_row(body, 0u64).child("txt").child("nm")) else { assert false; return }
+    let .Some(r1) = w.rect_of(eui_row(body, 1u64).child("txt").child("nm")) else { assert false; return }
+    assert (r0.x - r1.x).abs() < 0.01
+    assert eui_decl_text(w, root.child("footer").child("hints")) == "↵ Open   ⌘↵ Copy   ⌘K Actions"
+
+    let spoke = w.a11y.speak(eui_row(body, 0u64))
+    assert std.text.contains(spoke, "Alpha")
+    assert std.text.contains(spoke, "First subtitle")
+    assert std.text.contains(spoke, "acc")
+    assert std.text.contains(spoke, "selected")
+
+    // Empty wording falls back to the extension's text, or No results.
+    let app2 = eui_app()
+    let empty_items: Vec<ExtItem> = []
+    let _ = eui_open_with(mut app2, "Empty Ext", "/ext/alpha", .Heme, eui_list_data(move empty_items, "Search", "Nothing here", false))
+    let h2 = compute_panel_height(app2.state)
+    let w2 = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h2)
+    w2.invalidate()
+    let _ = w2.step_outline_with(app2, mut shell, outline, draw_launcher)
+    let body2 = ui.key("root").child("ext_body")
+    assert eui_decl_text(w2, body2.child("ext_list").child("empty_row").child("empty_txt")) == "Nothing here"
+
+    let app3 = eui_app()
+    let empty_items2: Vec<ExtItem> = []
+    let _ = eui_open_with(mut app3, "Empty Ext", "/ext/alpha", .Heme, eui_list_data(move empty_items2, "Search", "", false))
+    let h3 = compute_panel_height(app3.state)
+    let w3 = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h3)
+    w3.invalidate()
+    let _ = w3.step_outline_with(app3, mut shell, outline, draw_launcher)
+    assert eui_decl_text(w3, ui.key("root").child("ext_body").child("ext_list").child("empty_row").child("empty_txt")) == "No results"
+}
+
+test "extension list scrolls with selection, wheel, visible Cmd+1..9 and row clicks" {
+    let app = eui_app()
+    app.state.config.max_results = 3u64
+    let items: Vec<ExtItem> = []
+    for i in 0..10u64 {
+        items.push(eui_item_simple("i${i}", "Item ${i}"))
+    }
+    let _ = eui_open_with(mut app, "Scroll Ext", "/ext/alpha", .Heme, eui_list_data(move items, "Search", "Empty", false))
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let root = ui.key("root")
+    let body = root.child("ext_body")
+    assert eui_realized(w, eui_row(body, 0u64))
+    assert ent_exists(w, eui_row(body, 3u64)) == false
+    let _ = eui_reduce(mut app, .MoveNext)
+    let _ = eui_reduce(mut app, .MoveNext)
+    let _ = eui_reduce(mut app, .MoveNext)
+    assert app.state.ext_views.views[0].selected == 3u64
+    assert app.state.ext_views.views[0].first_visible == 1u64
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert !eui_realized(w, eui_row(body, 0u64))
+    assert eui_realized(w, eui_row(body, 3u64))
+    // Cmd+1..9 acts on visible rows: offset 0 is item i1.
+    let acts = eui_reduce(mut app, .ActivateIndex(0u64))
+    assert app.state.ext_views.views[0].selected == 1u64
+    let mut_action_id = ""
+    let mut_action_item = ""
+    for act in acts {
+        match act {
+            .SendExtRequest { req, .. } => match req {
+                .Action { action, item, .. } => {
+                    mut_action_id = action.clone()
+                    match item {
+                        .Some(id) => mut_action_item = id.clone()
+                        .None => ()
+                    }
+                }
+                _ => ()
+            }
+            _ => ()
+        }
+    }
+    assert mut_action_id == "open"
+    assert mut_action_item == "i1"
+    // Wrap around moves scroll as well.
+    let _ = eui_reduce(mut app, .MovePrev)
+    assert app.state.ext_views.views[0].selected == 0u64
+    let _ = eui_reduce(mut app, .MovePrev)
+    assert app.state.ext_views.views[0].selected == 9u64
+    assert app.state.ext_views.views[0].first_visible == 7u64
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert eui_realized(w, eui_row(body, 9u64))
+    assert !eui_realized(w, eui_row(body, 0u64))
+    let _ = eui_reduce(mut app, .MoveNext)
+    assert app.state.ext_views.views[0].selected == 0u64
+    assert app.state.ext_views.views[0].first_visible == 0u64
+
+    // Mouse wheel scrolls the window and keeps the selection visible.
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    w.input_with(mut app, ui.Input.Wheel { x: 120.0, y: 120.0, dy: 60.0 }, draw_launcher, on_launcher_msg)
+    assert app.state.ext_views.views[0].first_visible == 1u64
+    assert app.state.ext_views.views[0].selected == 1u64
+    let _ = eui_reduce(mut app, .ExtScroll { dy: -60.0 })
+    assert app.state.ext_views.views[0].first_visible == 0u64
+
+    // Click a row: selects and activates its first action.
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let .Some(rect) = w.rect_of(eui_row(body, 1u64)) else { assert false; return }
+    eui_click(mut w, mut app, rect.x + 20.0, rect.y + rect.h * 0.5)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert app.state.ext_views.views[0].selected == 1u64
+}
+
+priv fn ent_exists(w: ui.Scene<LauncherMsg>, id: ui.Id) -> bool {
+    w.slab.v.decl.find(id).is_some()
+}
+
+test "extension Heme filter ranks title and keywords, resets selection and refilters on escape and set_body" {
+    let app = eui_app()
+    let items: Vec<ExtItem> = [
+        eui_item("a", "Search Pull Requests", "sub", "", "star", ["github"], [])
+        eui_item("b", "Search Issues", "", "", "star", ["issue"], [])
+        eui_item("c", "Deploy Status", "", "", "star", ["pr"], [])
+    ]
+    let _ = eui_open_with(mut app, "Filter Ext", "/ext/alpha", .Heme, eui_list_data(move items, "Search", "Nothing matched", false))
+    assert app.state.ext_views.views[0].visible.len() == 3u64
+    let _ = eui_reduce(mut app, .MoveNext)
+    assert app.state.ext_views.views[0].selected == 1u64
+    let acts = eui_reduce(mut app, .QueryChanged("pr"))
+    assert acts.is_empty()
+    assert app.state.ext_views.views[0].selected == 0u64
+    assert app.state.ext_views.views[0].visible.len() >= 2u64
+    assert app.state.ext_views.views[0].filter_index.rows.len() == 3u64
+    assert app.state.ext_views.views[0].filter_index.kw_ranges.len() == 3u64
+    // Exact keyword match on item c outranks title-only matches.
+    assert app.state.ext_views.views[0].visible[0] == 2u64
+    assert app.state.ext_views.views[0].query == "pr"
+    let _ = eui_reduce(mut app, .QueryChanged("zzz"))
+    assert app.state.ext_views.views[0].visible.is_empty()
+    assert app.state.ext_views.views[0].selected == 0u64
+    let _ = eui_reduce(mut app, .EscapePressed)
+    assert app.state.ext_views.views[0].query.is_empty()
+    assert app.state.ext_views.views[0].visible.len() == 3u64
+    assert app.state.ext_views.views[0].visible[0] == 0u64
+
+    // Replacing items keeps selection by id even when the list order changes.
+    let _ = eui_reduce(mut app, .MoveNext)
+    assert app.state.ext_views.views[0].selected == 1u64
+    let replacement: Vec<ExtItem> = [
+        eui_item("a", "Search Pull Requests", "", "", "", [], [])
+        eui_item("c", "Deploy Status", "", "", "", [], [])
+        eui_item("b", "Search Issues", "", "", "", [], [])
+    ]
+    let _ = eui_reduce(mut app, .ExtReplied { token: app.state.ext_views.views[0].token, reply: ExtReply { view: .Some(eui_list_data(move replacement, "Search", "None", false)), effects: [] } })
+    assert app.state.ext_views.views[0].selected == 2u64
+    match selected_item_id(app.state.ext_views.views[0]) {
+        .Some(id) => assert id == "b"
+        .None => assert false
+    }
+
+    // set_body refilters an active local query.
+    let _ = eui_reduce(mut app, .QueryChanged("status"))
+    let more: Vec<ExtItem> = [
+        eui_item("b", "Search Issues", "", "", "", [], [])
+        eui_item("c", "Deploy Status", "", "", "", [], [])
+        eui_item("a", "Search Pull Requests", "", "", "", [], [])
+    ]
+    let _ = eui_reduce(mut app, .ExtReplied { token: app.state.ext_views.views[0].token, reply: ExtReply { view: .Some(eui_list_data(move more, "Search", "None", false)), effects: [] } })
+    assert app.state.ext_views.views[0].visible.len() == 1u64
+    assert app.state.ext_views.views[0].visible[0] == 1u64
+}
+
+test "extension loading spinner waits for timer and reload keeps rows" {
+    let app = eui_app()
+    app.state.config.max_results = 3u64
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    ui.dispatch_with(mut w, mut app, .QueryChanged("pr"), draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    ui.dispatch_with(mut w, mut app, .ActivateSelected, draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert app.state.mode is .Extension
+    assert app.state.ext_views.views[0].status is .Loading
+    assert app.state.ext_views.views[0].body is .None
+    let root = ui.key("root")
+    let body = root.child("ext_body")
+    assert !eui_realized(w, body.child("ext_list").child("ext_loading"))
+    w.input_with(mut app, ui.Input.Tick { now_ns: 300_000_001u64 }, draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert app.state.ext_views.views[0].show_spinner
+    assert eui_realized(w, body.child("ext_list").child("ext_loading").child("ext_spin"))
+
+    // Reply removes the spinner.
+    let token = app.state.ext_views.views[0].token
+    let items: Vec<ExtItem> = [
+        eui_item("a", "Alpha", "", "", "star", [], [])
+        eui_item("b", "Beta", "", "", "star", [], [])
+        eui_item("c", "Gamma", "", "", "star", [], [])
+        eui_item("d", "Delta", "", "", "star", [], [])
+    ]
+    ui.dispatch_with(mut w, mut app, .ExtReplied { token, reply: ExtReply { view: .Some(eui_list_data(move items, "Search", "Empty", false)), effects: [] } }, draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert !eui_realized(w, body.child("ext_list").child("ext_loading"))
+    assert eui_realized(w, eui_row(body, 0u64))
+    assert eui_realized(w, eui_row(body, 2u64))
+    assert !eui_realized(w, eui_row(body, 3u64))
+    let full_h = compute_panel_height(app.state)
+
+    assert !w.wants_frame()
+
+    // Reload with a body keeps the rows and shows a small progress mark after 300 ms.
+    app.state.ext_views.views[0].filter = .Extension
+    ui.dispatch_with(mut w, mut app, .QueryChanged("ab"), draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert app.state.ext_views.views[0].status is .Loading
+    assert app.state.ext_views.views[0].body is .Some { .. }
+    assert eui_realized(w, eui_row(body, 0u64))
+    assert !eui_realized(w, root.child("footer").child("footer_right").child("ext_prog"))
+    w.input_with(mut app, ui.Input.Tick { now_ns: 700_000_000u64 }, draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert eui_realized(w, root.child("footer").child("footer_right").child("ext_prog"))
+    assert compute_panel_height(app.state) == full_h
+}
+
+test "extension failed states draw reason, log tail, buttons and banner while keeping rows" {
+    let app = eui_app()
+    app.state.config.max_results = 4u64
+    let _ = eui_open_with(mut app, "Fail Ext", "/ext/alpha", .Heme, eui_list_data([], "Search", "Empty", false))
+    // Force a failed view with no body through a fresh open.
+    let app2 = eui_app()
+    let ident2 = ExtViewIdentity { ext_id: "alpha", command_id: "search", title: "Fail Ext", ext_dir: "/ext/alpha" }
+    let open_acts = app2.state.start_extension_command(ident2, .List, .Heme, "")
+    let token = eui_token_of(open_acts)
+    let _ = eui_reduce(mut app2, .ExtFailed { token, reason: "process crashed", log_tail: "line one
+last stderr line" })
+    let h = compute_panel_height(app2.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app2, mut shell, outline, draw_launcher)
+    let root = ui.key("root")
+    let failed = root.child("ext_body").child("ext_list").child("ext_failed")
+    assert std.text.contains(eui_decl_text(w, failed.child("err_msg")), "process crashed")
+    assert std.text.contains(eui_decl_text(w, failed.child("err_log")), "last stderr line")
+    assert eui_realized(w, failed.child("err_actions").child("retry_btn"))
+    assert eui_realized(w, failed.child("err_actions").child("log_btn"))
+    let spoke = w.a11y.speak(failed.child("err_actions").child("retry_btn"))
+    assert std.text.contains(spoke, "Retry")
+
+    // Failed with a body keeps rows and shows a one-line banner above the footer.
+    let app3 = eui_app()
+    app3.state.config.max_results = 4u64
+    let items: Vec<ExtItem> = [
+        eui_item_simple("a", "Alpha")
+        eui_item_simple("b", "Beta")
+    ]
+    let body_token = eui_open_with(mut app3, "Fail Body", "/ext/alpha", .Heme, eui_list_data(move items, "Search", "Empty", false))
+    let _ = eui_reduce(mut app3, .ExtFailed { token: body_token, reason: "action failed", log_tail: "tail" })
+    assert app3.state.ext_views.views[0].body is .Some { .. }
+    let h3 = compute_panel_height(app3.state)
+    let w3 = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h3)
+    w3.invalidate()
+    let _ = w3.step_outline_with(app3, mut shell, outline, draw_launcher)
+    let body3 = ui.key("root").child("ext_body")
+    assert eui_realized(w3, eui_row(body3, 0u64))
+    assert eui_decl_text(w3, body3.child("fail_banner_place").child("error_banner").child("error_banner_txt")) == "action failed"
+    let _ = app
+}
+
+test "extension action menu lists a bounded window, moves, runs and closes" {
+    let app = eui_app()
+    app.state.config.max_results = 4u64
+    let actions: Vec<ExtAction> = []
+    for i in 0..8u64 {
+        actions.push(eui_act("a${i}", "Action ${i}", .None))
+    }
+    let items: Vec<ExtItem> = [eui_item("i0", "Alpha", "", "", "", [], move actions)]
+    let _ = eui_open_with(mut app, "Menu Ext", "/ext/alpha", .Heme, eui_list_data(move items, "Search", "Empty", false))
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let _ = eui_reduce(mut app, .OpenActionMenu)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let root = ui.key("root")
+    let menu = root.child("ext_body").child("menu_overlay").child("menu_place").child("action_menu")
+    assert eui_realized(w, menu)
+    assert eui_realized(w, menu.index(0u64))
+    assert eui_realized(w, menu.index(5u64))
+    assert !eui_realized(w, menu.index(6u64))
+    let menu_spoke = w.a11y.speak(menu.index(0u64))
+    assert std.text.contains(menu_spoke, "Action 0")
+    assert std.text.contains(menu_spoke, "selected")
+    for _ in 0..6u64 {
+        let _ = eui_reduce(mut app, .MoveNext)
+    }
+    match app.state.ext_views.views[0].menu {
+        .Some(menu) => assert menu.selected == 6u64
+        .None => assert false
+    }
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert !eui_realized(w, menu.index(1u64))
+    assert eui_realized(w, menu.index(2u64))
+    assert eui_realized(w, menu.index(7u64))
+    let acts = eui_reduce(mut app, .ActivateSelected)
+    assert app.state.ext_views.views[0].menu is .None
+    let chosen = ""
+    for act in acts {
+        match act {
+            .SendExtRequest { req, .. } => match req {
+                .Action { action, .. } => chosen = action.clone()
+                _ => ()
+            }
+            _ => ()
+        }
+    }
+    assert chosen == "a6"
+    // Escape closes and click runs an action.
+    let _ = eui_reduce(mut app, .OpenActionMenu)
+    let _ = eui_reduce(mut app, .EscapePressed)
+    assert app.state.ext_views.views[0].menu is .None
+    let _ = eui_reduce(mut app, .OpenActionMenu)
+    let _ = eui_reduce(mut app, .RunAction(2u64))
+    assert app.state.ext_views.views[0].menu is .None
+}
+
+test "extension toast renders, clears on next key and truncated footer wording" {
+    let app = eui_app()
+    app.state.config.max_results = 3u64
+    let items: Vec<ExtItem> = [
+        eui_item("a", "Alpha", "", "", "", [], [eui_act("open", "Open", .None)])
+        eui_item("b", "Beta", "", "", "", [], [])
+    ]
+    let _ = eui_open_with(mut app, "Toast Ext", "/ext/alpha", .Heme, eui_list_data(move items, "Search", "Empty", true))
+    let toast_effects: Vec<ExtEffect> = [.Toast { message: "All done", tone: .Success }]
+    // Run a local action with a toast effect.
+    let actions: Vec<ExtAction> = [eui_act("open", "Open", .Some(toast_effects))]
+    let items2: Vec<ExtItem> = [eui_item("a", "Alpha", "", "", "", [], move actions)]
+    let token = eui_token_of(eui_reduce(mut app, .ExtReplied { token: app.state.ext_views.views[0].token, reply: ExtReply { view: .Some(eui_list_data(move items2, "Search", "Empty", true)), effects: [] } }))
+    let _ = token
+    let acts = eui_reduce(mut app, .ActivateSelected)
+    assert acts.is_empty()
+    assert app.state.ext_views.views[0].toast is .Some { .. }
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let footer = ui.key("root").child("footer")
+    assert eui_decl_text(w, footer.child("footer_right").child("toast")) == "All done"
+    assert eui_decl_text(w, footer.child("footer_right").child("trunc")) == "Showing the first 5,000 items"
+    let seq = app.state.ext_views.views[0].toast_seq
+    let view_token = app.state.ext_views.views[0].token
+    let _ = eui_reduce(mut app, .ExtToastExpired { token: view_token, seq })
+    assert app.state.ext_views.views[0].toast is .None
+    let _ = eui_reduce(mut app, .ActivateSelected)
+    assert app.state.ext_views.views[0].toast is .Some { .. }
+    let _ = eui_reduce(mut app, .MoveNext)
+    assert app.state.ext_views.views[0].toast is .None
+}
+
+test "extension search note shows tone, retry and open log, and clears on query edit" {
+    let app = eui_app()
+    let _ = eui_reduce(mut app, .QueryChanged("run"))
+    let open_acts = eui_reduce(mut app, .ActivateSelected)
+    let token = eui_token_of(open_acts)
+    let _ = eui_reduce(mut app, .ExtFailed { token, reason: "crashed", log_tail: "stderr tail" })
+    assert app.state.ext_note is .Some { .. }
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let root = ui.key("root")
+    let note = root.child("ext_note")
+    assert eui_decl_text(w, note.child("ext_note_txt")) == "crashed"
+    assert eui_realized(w, note.child("ext_note_retry"))
+    assert eui_realized(w, note.child("ext_note_log"))
+    let _ = eui_reduce(mut app, .QueryChanged(""))
+    assert app.state.ext_note is .None
+}
+
+
+test "extension icon classifier handles paths, emoji, symbols and empty" {
+    assert classify_ext_icon("") is .None
+    assert classify_ext_icon("/Applications/Safari.app") is .File
+    assert classify_ext_icon("~/Pictures/a.png") is .File
+    assert classify_ext_icon("assets/icon.png") is .File
+    assert classify_ext_icon("icon.svg") is .File
+    assert classify_ext_icon("star.fill") is .Symbol
+    assert classify_ext_icon("🚀") is .Emoji
+    assert classify_ext_icon("../secret.png") is .None
+    assert classify_ext_icon("assets/../secret.png") is .None
+    assert classify_ext_icon("~other") is .None
+    assert ext_image_path("A.PNG") && ext_image_path("x.webp") && !ext_image_path("x.txt")
+}
+
+test "extension image cache decodes once, keeps failures, caps entries and falls back in draw" {
+    let rgba: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 200u8)
+    let fcfg = FakePlatformConfig {
+        decoded_images: [
+            FakeDecodedImage { path: "/tmp/a.png", width: 64u32, height: 64u32, rgba: rgba.clone() }
+            FakeDecodedImage { path: "/tmp/b.png", width: 64u32, height: 64u32, rgba: rgba.clone() }
+        ]
+    }
+    provide { MacPlatformFake(fcfg), ui.WindowHost } {
+        let cache = ExtImageCache.new()
+        cache.cap = 2u64
+        cache.ensure_decoded("/tmp/a.png")
+        assert cache.decode_attempts == 1u64
+        cache.ensure_decoded("/tmp/a.png")
+        assert cache.decode_attempts == 1u64
+        cache.ensure_decoded("/tmp/missing.png")
+        assert cache.is_failed("/tmp/missing.png")
+        assert cache.decode_attempts == 2u64
+        cache.ensure_decoded("/tmp/missing.png")
+        assert cache.decode_attempts == 2u64
+        cache.ensure_decoded("/tmp/b.png")
+        assert cache.entries.len() == 2u64
+        assert cache.find("/tmp/a.png").is_none()
+        assert cache.decode_attempts == 3u64
+    }
+
+    let app = eui_app()
+    app.state.config.max_results = 6u64
+    let items: Vec<ExtItem> = []
+    for i in 0..8u64 {
+        items.push(eui_item("i${i}", "Image ${i}", "", "", "/img/${i}.png", [], []))
+    }
+    let _ = eui_open_with(mut app, "Images", "/ext/alpha", .Heme, eui_list_data(move items, "Search", "None", false))
+    let img_cfg = FakePlatformConfig {
+        decoded_images: [
+            FakeDecodedImage { path: "/img/0.png", width: 64u32, height: 64u32, rgba: rgba.clone() }
+            FakeDecodedImage { path: "/img/1.png", width: 64u32, height: 64u32, rgba: rgba.clone() }
+            FakeDecodedImage { path: "/img/2.png", width: 64u32, height: 64u32, rgba: rgba.clone() }
+            FakeDecodedImage { path: "/img/3.png", width: 64u32, height: 64u32, rgba: rgba.clone() }
+            FakeDecodedImage { path: "/img/4.png", width: 64u32, height: 64u32, rgba: rgba.clone() }
+            FakeDecodedImage { path: "/img/5.png", width: 64u32, height: 64u32, rgba: rgba.clone() }
+            FakeDecodedImage { path: "/img/6.png", width: 64u32, height: 64u32, rgba: rgba.clone() }
+            FakeDecodedImage { path: "/img/7.png", width: 64u32, height: 64u32, rgba: rgba.clone() }
+        ]
+    }
+    provide { MacPlatformFake(img_cfg), ui.WindowHost } {
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = prepare_extension_images(mut app, mut sh)
+        assert app.ext_images.decode_attempts == 4u64
+        let _ = prepare_extension_images(mut app, mut sh)
+        assert app.ext_images.decode_attempts == 6u64
+        let _ = prepare_extension_images(mut app, mut sh)
+        assert app.ext_images.decode_attempts == 6u64
+        assert app.ext_images.find("/img/6.png").is_none()
+        assert app.ext_images.is_failed("/img/0.png")
+        let h = compute_panel_height(app.state)
+        let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+        let shell = ui.FakeShell {}
+        let outline = ui.OutlineText {}
+        let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+        let body = ui.key("root").child("ext_body")
+        assert eui_icon_kind(w, eui_row(body, 0u64).child("ic")) is .Some(.File)
+        assert eui_icon_kind(w, eui_row(body, 1u64).child("ic")) is .Some(.File)
+
+        // A ready cache entry draws an image node instead of the generic file icon.
+        app.ext_images.mark_ready("/img/0.png", ui.ImageId { raw: 42u32 })
+        w.invalidate()
+        let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+        assert eui_realized(w, eui_row(body, 0u64).child("ic"))
+        assert eui_icon_kind(w, eui_row(body, 0u64).child("ic")) is .None
+        assert eui_icon_kind(w, eui_row(body, 1u64).child("ic")) is .Some(.File)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn eui_warm_list_frame(
+    app: LauncherApp,
+    mut w: ui.Scene<LauncherMsg>,
+    mut shell: ui.FakeShell,
+    outline: ui.OutlineText,
+) {
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+}
+
+test "extension warm 5000-item list draws only visible rows with zero heap allocations" {
+    let app = eui_app()
+    app.state.config.max_results = 8u64
+    let items: Vec<ExtItem> = Vec.with_capacity(5000u64)
+    for i in 0..5000u64 {
+        let actions: Vec<ExtAction> = [eui_act("open", "Open", .None), eui_act("copy", "Copy", .None)]
+        items.push(eui_item("i${i}", "Pull Request Number ${i} In Project Alpha", "subtitle line for row ${i}", "acc", "star", [], move actions))
+    }
+    let _ = eui_open_with(mut app, "Big List", "/ext/alpha", .Heme, eui_list_data(move items, "Search", "Empty", false))
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    eui_warm_list_frame(app, mut w, mut shell, outline)
+    assert shell.presented >= 3u64
+    let body = ui.key("root").child("ext_body")
+    assert eui_realized(w, eui_row(body, 0u64))
+    assert !eui_realized(w, eui_row(body, 8u64))
+    assert !eui_realized(w, eui_row(body, 4999u64))
+    assert w.slab.v.decl.len() < 300u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn eui_filter_warm(mut view: ExtensionView) -> u64 {
+    view.rebuild_visible()
+    view.visible.len()
+}
+
+test "extension filter rebuild with a warm 5000-item view makes zero heap allocations" {
+    let items: Vec<ExtItem> = Vec.with_capacity(5000u64)
+    for i in 0..5000u64 {
+        items.push(eui_item_simple("i${i}", "Pull Request ${i}"))
+    }
+    let data: ExtViewData = eui_list_data(move items, "Search", "None", false)
+    let view = ExtensionView.new(1u64, ExtViewIdentity { ext_id: "alpha", command_id: "search", title: "PRs", ext_dir: "/ext/alpha" }, .Heme, "pr", .Open { query: "" })
+    view.set_body(move data)
+    view.query = "pr"
+    view.rebuild_visible()
+    let count = eui_filter_warm(mut view)
+    assert count > 0u64
+}
+
+test "no-view command shows progress in search after 300 ms and clears on reply" {
+    let app = eui_app()
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    ui.dispatch_with(mut w, mut app, .QueryChanged("run"), draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    ui.dispatch_with(mut w, mut app, .ActivateSelected, draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert app.state.mode is .Search
+    assert app.state.ext_noview_pending.len() == 1u64
+    let root = ui.key("root")
+    let search_bar = root.child("search_bar")
+    assert !eui_realized(w, search_bar.child("ext_progress"))
+    w.input_with(mut app, ui.Input.Tick { now_ns: 300_000_001u64 }, draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert eui_realized(w, search_bar.child("ext_progress"))
+    let token = app.state.ext_noview_pending[0u64].token
+    let effects: Vec<ExtEffect> = [.Toast { message: "Done", tone: .Success }]
+    ui.dispatch_with(mut w, mut app, .ExtReplied { token, reply: ExtReply { view: .None, effects } }, draw_launcher, on_launcher_msg)
+    w.input_with(mut app, ui.Input.Resize { width: PANEL_WIDTH_PT, height: compute_panel_height(app.state) }, draw_launcher, on_launcher_msg)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert !eui_realized(w, search_bar.child("ext_progress"))
+    assert eui_decl_text(w, root.child("ext_note").child("ext_note_txt")) == "Done"
+}
+
+test "extension menu click runs the clicked action and toast timer clears it" {
+    let app = eui_app()
+    app.state.config.max_results = 3u64
+    let toast_effects: Vec<ExtEffect> = [.Toast { message: "Copied", tone: .Info }]
+    let actions: Vec<ExtAction> = [
+        eui_act("a0", "Zero", .None)
+        eui_act("a1", "One", .None)
+        eui_act("a2", "Two", .Some(toast_effects))
+    ]
+    let items: Vec<ExtItem> = [eui_item("i0", "Alpha", "", "", "", [], move actions)]
+    let _ = eui_open_with(mut app, "Menu Click", "/ext/alpha", .Heme, eui_list_data(move items, "Search", "Empty", false))
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let _ = eui_reduce(mut app, .OpenActionMenu)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let root = ui.key("root")
+    let menu = root.child("ext_body").child("menu_overlay").child("menu_place").child("action_menu")
+    let .Some(rect) = w.rect_of(menu.index(2u64)) else { assert false; return }
+    eui_click(mut w, mut app, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert app.state.ext_views.views[0].menu is .None
+    assert app.state.ext_views.views[0].toast is .Some { .. }
+    // Timer clears the toast after about 3 seconds through on_launcher_msg scheduling.
+    let token = app.state.ext_views.views[0].token
+    let effects2: Vec<ExtEffect> = [.Toast { message: "Timed", tone: .Info }]
+    ui.dispatch_with(mut w, mut app, .ExtReplied { token, reply: ExtReply { view: .None, effects: effects2 } }, draw_launcher, on_launcher_msg)
+    assert app.state.ext_views.views[0].toast is .Some { .. }
+    w.input_with(mut app, ui.Input.Tick { now_ns: 3_100_000_000u64 }, draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert app.state.ext_views.views[0].toast is .None
+}
+
+test "search command image icons use the shared cache and prepare path" {
+    let app = eui_app()
+    let cmd = AppEntry.make_command(CommandEntrySpec {
+        ext_id: "alpha"
+        ext_name: "Alpha Extension"
+        command_id: "pic"
+        ext_dir: "/ext/alpha"
+        title: "Picture Command"
+        keyword: "pic"
+        icon: .File("/img/cmd.png")
+        view: .List
+        filter: .Heme
+    })
+    app.index = AppIndex { apps: [eui_cmd_entry(), cmd] }
+    let _ = eui_reduce(mut app, .QueryChanged("pic"))
+    app.ext_images.mark_ready("/img/cmd.png", ui.ImageId { raw: 77u32 })
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let row0 = ui.key("root").child("results").index(0u64)
+    assert eui_icon_kind(w, row0.child("ic")) is .None
+    assert eui_realized(w, row0.child("ic"))
+    let rgba: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 100u8)
+    let cfg = FakePlatformConfig {
+        decoded_images: [FakeDecodedImage { path: "/img/raw.png", width: 64u32, height: 64u32, rgba }]
+    }
+    let app2 = eui_app()
+    let cmd2 = AppEntry.make_command(CommandEntrySpec {
+        ext_id: "alpha"
+        ext_name: "Alpha Extension"
+        command_id: "raw"
+        ext_dir: "/ext/alpha"
+        title: "Raw Picture"
+        keyword: "raw"
+        icon: .File("/img/raw.png")
+        view: .List
+        filter: .Heme
+    })
+    app2.index = AppIndex { apps: [cmd2] }
+    let _ = eui_reduce(mut app2, .QueryChanged("raw"))
+    provide { MacPlatformFake(cfg), ui.WindowHost } {
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let _ = prepare_extension_images(mut app2, mut sh)
+        assert app2.ext_images.decode_attempts == 1u64
+        assert app2.ext_images.is_failed("/img/raw.png")
+    }
+}
