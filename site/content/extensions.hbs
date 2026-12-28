@@ -9,10 +9,10 @@ body_class: "surface-paper"
   <div class="ext-dir-inner">
     <div class="eyebrow">
       <span class="spark-icon"><rubric:inline src="icons/erythro-spark.svg" /></span>
-      <span>Extensions Directory · Pure Lua</span>
+      <span>Extensions Directory · Lua &amp; Blood</span>
     </div>
     <h1 class="ext-dir-title">Extensions that install in <span class="accent">one command.</span></h1>
-    <p class="ext-dir-lead">Every extension in <a href="{{ $data.extensions.repo_url }}" rel="noopener"><code>heme-extensions</code></a> is pure Lua and runs on Heme's built-in host with nothing extra to install. Copy a command, run it in Terminal, and toggle the extension on in <strong>Settings (⌘,) → Extensions</strong>.</p>
+    <p class="ext-dir-lead">Community extensions from <a href="{{ $data.extensions.repo_url }}" rel="noopener"><code>heme-extensions</code></a> — pure Lua (zero dependencies) and native Blood (auto-built locally on install). Copy a command, run it in Terminal, and toggle it on in <strong>Settings (⌘,) → Extensions</strong>.</p>
 
     <div class="ext-dir-all-bar">
       <div class="ext-dir-all-label">Install all extensions at once</div>
@@ -58,11 +58,11 @@ body_class: "surface-paper"
         class="ext-card"
         data-ext-card
         data-category="{{ ext.category }}"
-        data-search="{{ ext.id }} {{ ext.name }} {{ ext.description }} {{ ext.category }} {{#each ext.commands as cmd}}{{ cmd.title }} {{ cmd.keyword }} {{/each}}"
+        data-search="{{ ext.id }} {{ ext.name }} {{ ext.description }} {{ ext.category }} {{ ext.runtime }} {{#each ext.commands as cmd}}{{ cmd.title }} {{ cmd.keyword }} {{/each}}"
       >
         <div class="ext-card-top">
           <span class="ext-card-cat">{{ ext.category }}</span>
-          <span class="ext-card-runtime">{{ ext.runtime }}</span>
+          <span class="ext-card-runtime ext-card-runtime-{{ ext.runtime }}">{{ ext.runtime }}</span>
         </div>
 
         <h2 class="ext-card-title">{{ ext.name }}</h2>

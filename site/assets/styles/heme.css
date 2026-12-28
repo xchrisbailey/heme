@@ -2017,6 +2017,13 @@ div.math {
   text-transform: uppercase;
 }
 
+.ext-card-runtime-blood {
+  color: var(--crimson-deep);
+  background: var(--crimson-soft);
+  border-color: rgba(225, 29, 56, 0.25);
+  font-weight: 600;
+}
+
 .ext-card-title {
   margin: 0;
   font-size: 1.22rem;
