@@ -5,6 +5,7 @@ pub const EV_APP_DIR_CHANGED: u32 = 0x4001u32
 pub const EV_MENUBAR_ACTION: u32 = 0x4002u32
 pub const EV_UPDATER_EVENT: u32 = 0x4003u32
 pub const EV_EXTENSION_HOST: u32 = 0x4004u32
+pub const EV_EXTENSION_DIR_CHANGED: u32 = 0x4005u32
 pub const PREWARM_LIMIT: u64 = 32u64
 
 pub const DEFAULT_BUNDLE_ID: str = "com.xchrisbailey.heme"
@@ -203,9 +204,29 @@ priv fn execute_actions(
                     let _ = MacPlatform.open_target(paths.log)
                 }
             }
-            .SetExtensionEnabled { .. } => {}
-            .RescanExtensions => {}
-            .OpenExtensionsFolder => {}
+            .SetExtensionEnabled { id, dir, on } => {
+                let root = extension_root_for(app.state)
+                let appearance = extension_appearance(app.state)
+                let store_path = extension_store_path()
+                let _ = set_extension_enabled(mut app, mut host, store_path, id, dir, on, root, appearance)
+                if app.state.visible {
+                    sync_scene_resize(mut app, mut sh, mut w, compute_panel_height(app.state))
+                }
+                w.invalidate()
+            }
+            .RescanExtensions => {
+                let root = extension_root_for(app.state)
+                let appearance = extension_appearance(app.state)
+                rescan_extensions(mut app, mut host, root, appearance)
+                if app.state.visible {
+                    sync_scene_resize(mut app, mut sh, mut w, compute_panel_height(app.state))
+                }
+                w.invalidate()
+            }
+            .OpenExtensionsFolder => {
+                let root = extension_root_for(app.state)
+                let _ = open_extensions_folder(root)
+            }
         }
     }
     keep_running
@@ -251,24 +272,21 @@ priv fn run_launcher() -> u8 needs {
 
     bsparkle.with_client(upd_cfg, |upd_client| -> u8 {
         let frec = FrecencyStore.load()
-        let ext_scan = scan_extensions(extensions_root())
-        let ext_store = ExtensionStore.load()
-        let index = build_catalog(AppIndex.scan(cfg), ext_scan, ext_store)
         let now_s = now_epoch_s()
         let sys_dark = MacPlatform.system_is_dark()
         let host_home = std.sys.Env.var("HOME") ?? ""
         let host_theme = resolve_theme(cfg.theme, sys_dark)
         let host_appearance = if host_theme is .Light { "light" } else { "dark" }
         let host_version = if bundle_ver.is_empty() { DEFAULT_APP_VERSION.clone() } else { bundle_ver.clone() }
-        let host_manifests = enabled_extension_manifests(ext_scan.loaded, ext_store)
-        let host_cfg = HostConfig.new(host_manifests, cfg.extension_settings, host_version, host_appearance, host_home)
+        let host_cfg = HostConfig.new(Vec.new<ExtensionManifest>(), cfg.extension_settings, host_version, host_appearance, host_home)
         with_extension_host(host_cfg, |mut host| -> u8 {
         let login_st = MacPlatform.login_item_status()
         let init_running = MacPlatform.running_bundle_ids()
 
+        let base_apps = AppIndex.scan(cfg)
         let state = LauncherState.new(move cfg, sys_dark, login_st)
+        state.ext_store = ExtensionStore.load()
         state.running_bundle_ids = move init_running
-        state.prewarm_paths = build_prewarm_paths(index, frec, now_s, PREWARM_LIMIT)
         state.set_install_capability(upd_client.install_capability())
         let prev_err = upd_client.last_install_error()
         if !prev_err.is_empty() {
@@ -277,11 +295,22 @@ priv fn run_launcher() -> u8 needs {
         state.set_app_version(bundle_ver.clone())
 
         let ranker = Ranker.new()
-        state.rerank(index, mut ranker, frec, now_s)
+        let app = LauncherApp {
+            state: move state
+            index: base_apps
+            ranker
+            frecency: frec
+            now_s
+            pending_actions: []
+        }
+        let ext_root = extensions_root()
+        rescan_extensions(mut app, mut host, ext_root, host_appearance)
+        app.state.prewarm_paths = build_prewarm_paths(app.index, app.frecency, now_s, PREWARM_LIMIT)
+        app.state.rerank(app.index, mut app.ranker, app.frecency, now_s)
 
-        let init_theme = state.effective_theme
-        let init_hk = state.config.hotkey
-        let init_h = compute_panel_height(state)
+        let init_theme = app.state.effective_theme
+        let init_hk = app.state.config.hotkey
+        let init_h = compute_panel_height(app.state)
         let sh = ui.Window.open(
             PANEL_WIDTH_PT,
             init_h,
@@ -324,7 +353,7 @@ priv fn run_launcher() -> u8 needs {
             }
         }
 
-        let mb_handle = MacPlatform.menubar_create(state.config.show_menu_bar_icon)
+        let mb_handle = MacPlatform.menubar_create(app.state.config.show_menu_bar_icon)
         defer {
             if mb_handle is .Some(mb) {
                 MacPlatform.menubar_destroy(mb)
@@ -344,8 +373,8 @@ priv fn run_launcher() -> u8 needs {
         }
 
         let home = std.sys.Env.var("HOME") ?? ""
-        state.home = home.clone()
-        let watch_dirs = watch_root_dirs(home, state.config.extra_dirs.view_of())
+        app.state.home = home.clone()
+        let watch_dirs = watch_root_dirs(home, app.state.config.extra_dirs.view_of())
         let watch_handle = MacPlatform.watch_start(watch_dirs.view_of())
         defer {
             if watch_handle is .Some(wh) {
@@ -365,14 +394,10 @@ priv fn run_launcher() -> u8 needs {
             }
         }
 
-        let app = LauncherApp {
-            state: move state
-            index: move index
-            ranker: move ranker
-            frecency: move frec
-            now_s
-            pending_actions: []
-        }
+        let ext_config_dir = config_dir()
+        let extension_watcher = ExtensionWatcher.start(mut sh, ext_root, ext_config_dir, EV_EXTENSION_DIR_CHANGED)
+        defer { extension_watcher.stop() }
+        let extension_watch_debounce = ExtensionWatchDebounce.new()
 
         let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, init_h)
 
@@ -399,6 +424,11 @@ priv fn run_launcher() -> u8 needs {
             if host.next_wait_ms(wait_now) is .Some(host_ms) {
                 if host_ms < wait_ms {
                     wait_ms = host_ms
+                }
+            }
+            if extension_watch_debounce.next_wait_ms(wait_now) is .Some(ext_ms) {
+                if ext_ms < wait_ms {
+                    wait_ms = ext_ms
                 }
             }
             let n = sh.poll_window(wait_ms, mut ev_buf.items.slice_mut(0u64, 32u64), mut w, outline)
@@ -467,11 +497,18 @@ priv fn run_launcher() -> u8 needs {
                     for rp in diff.removed {
                         let _ = sh.evict_icon(rp)
                     }
-                    app.index = build_catalog(next_apps, ext_scan, ext_store)
+                    app.index = build_catalog(next_apps, app.state.ext_scan, app.state.ext_store)
                     if app.state.visible {
                         app.state.rerank(app.index, mut app.ranker, app.frecency, app.now_s)
                         sync_scene_resize(mut app, mut sh, mut w, compute_panel_height(app.state))
                     }
+                } else if ev.kind == EV_EXTENSION_DIR_CHANGED {
+                    extension_watcher_drain(extension_watcher)
+                    let moved = extension_watcher.retarget(mut sh, ext_root, ext_config_dir, EV_EXTENSION_DIR_CHANGED)
+                    if !moved {
+                        extension_watcher_rearm(extension_watcher)
+                    }
+                    extension_watch_debounce.mark(std.sys.Clock.now())
                 } else if ev.kind == EV_MENUBAR_ACTION {
                     if mb_handle is .Some(mb) {
                         while true {
@@ -612,7 +649,18 @@ priv fn run_launcher() -> u8 needs {
             }
 
             if running {
-                host.flush_due(std.sys.Clock.now(), app.state.ext_views)
+                let due_now = std.sys.Clock.now()
+                if extension_watch_debounce.take_due(due_now) {
+                    let appearance = extension_appearance(app.state)
+                    rescan_extensions(mut app, mut host, ext_root, appearance)
+                    let _ = extension_watcher.retarget(mut sh, ext_root, ext_config_dir, EV_EXTENSION_DIR_CHANGED)
+                    if app.state.visible {
+                        sync_scene_resize(mut app, mut sh, mut w, compute_panel_height(app.state))
+                    } else {
+                        w.invalidate()
+                    }
+                }
+                host.flush_due(due_now, app.state.ext_views)
             }
 
             if running && app.state.visible {

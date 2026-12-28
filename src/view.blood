@@ -336,8 +336,8 @@ priv fn draw_settings_mode(
     v.col("settings_body", ui.Box {
         w: .Fill
         h: .Fill
-        gap: 18.0
-        pad: ui.Insets.xy(18.0, 18.0)
+        gap: 12.0
+        pad: ui.Insets.xy(18.0, 12.0)
     }) { mut v =>
         // Global Hotkey row
         v.row("hk_row", ui.Box {
@@ -557,7 +557,8 @@ pub fn on_launcher_msg(
     move cmds: ui.Cmds<LauncherMsg>,
 ) -> ui.Cmds<LauncherMsg> {
     let mark = ext_timer_mark(app.state)
-    let refocus_settings = msg is .OpenExtensionSettings || msg is .MoveNext || msg is .MovePrev
+    let refocus_settings = msg is .OpenExtensionSettings || msg is .MoveNext || msg is .MovePrev || msg is .SelectExtensionRow { .. }
+    let settings_tab = msg is .ExtSettingsTab { .. }
     let actions = app.state.reduce(
         move msg,
         app.index,
@@ -571,8 +572,12 @@ pub fn on_launcher_msg(
         }
         app.pending_actions.push(move act)
     }
-    if refocus_settings && app.state.mode is .ExtensionSettings && !app.state.ext_settings.rows.is_empty() {
-        cmds.focus(ext_settings_row_action_id(app.state.ext_settings.selected))
+    if app.state.mode is .ExtensionSettings {
+        if settings_tab {
+            cmds.focus(ext_settings_tab_id(app.state.ext_settings.tab_stop, app.state.ext_settings.selected))
+        } else if refocus_settings && !app.state.ext_settings.rows.is_empty() {
+            cmds.focus(ext_settings_row_action_id(app.state.ext_settings.selected))
+        }
     }
     app.state.arm_ext_timers(mark, mut cmds)
     move cmds

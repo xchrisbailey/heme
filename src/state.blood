@@ -45,6 +45,8 @@ pub enum LauncherMsg {
     ExtToastExpired { pub token: u64, pub seq: u64 }
     OpenExtensionSettings
     ToggleExtension { pub id: str }
+    SelectExtensionRow { pub row: u64 }
+    ExtSettingsTab { pub backward: bool }
     ReloadExtensions
     OpenExtensionsFolder
 }
@@ -106,6 +108,9 @@ pub struct LauncherState {
     pub ext_note: Option<ExtNotice>
     pub home: str
     pub ext_settings: ExtSettingsState
+    pub ext_store: ExtensionStore
+    pub ext_snapshot: ExtScanSnapshot
+    pub ext_scan: ExtensionScan
 }
 
 priv fn format_update_ui(
@@ -198,6 +203,9 @@ pub fn LauncherState.new(
         ext_note: .None
         home: ""
         ext_settings: ExtSettingsState.empty("")
+        ext_store: ExtensionStore.new()
+        ext_snapshot: ExtScanSnapshot.empty()
+        ext_scan: ExtensionScan { loaded: [], failed: [] }
     }
 }
 
@@ -722,6 +730,7 @@ pub fn LauncherState.reduce(
         .QuitRequested => [.Quit]
         .OpenExtensionSettings => {
             state.mode = .ExtensionSettings
+            state.ext_settings.tab_stop = 0u64
             [.RescanExtensions]
         }
         .ReloadExtensions => [.RescanExtensions]
@@ -732,6 +741,18 @@ pub fn LauncherState.reduce(
             } else {
                 []
             }
+        }
+        .SelectExtensionRow { row } => {
+            if state.mode is .ExtensionSettings {
+                state.ext_settings.select_row(row)
+            }
+            []
+        }
+        .ExtSettingsTab { backward } => {
+            if state.mode is .ExtensionSettings {
+                state.ext_settings.tab(backward)
+            }
+            []
         }
     }
 }

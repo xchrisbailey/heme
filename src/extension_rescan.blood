@@ -1,0 +1,332 @@
+namespace heme
+
+pub const EXTENSION_WATCH_DEBOUNCE_NS: u64 = 300_000_000u64
+
+@derive(Copy)
+pub struct ExtensionWatchDebounce {
+    pub deadline_ns: Option<u64>
+}
+
+pub fn ExtensionWatchDebounce.new() -> ExtensionWatchDebounce {
+    ExtensionWatchDebounce { deadline_ns: .None }
+}
+
+pub fn ExtensionWatchDebounce.mark(mut d: ExtensionWatchDebounce, now_ns: u64) {
+    d.deadline_ns = .Some(now_ns + EXTENSION_WATCH_DEBOUNCE_NS)
+}
+
+pub fn ExtensionWatchDebounce.next_wait_ms(d: ExtensionWatchDebounce, now_ns: u64) -> Option<u64> {
+    let .Some(deadline) = d.deadline_ns else { return .None }
+    if deadline <= now_ns {
+        return .Some(0u64)
+    }
+    let rem = deadline - now_ns
+    .Some((rem - 1u64) / 1_000_000u64 + 1u64)
+}
+
+pub fn ExtensionWatchDebounce.take_due(mut d: ExtensionWatchDebounce, now_ns: u64) -> bool {
+    let .Some(deadline) = d.deadline_ns else { return false }
+    if deadline > now_ns {
+        return false
+    }
+    d.deadline_ns = .None
+    true
+}
+
+priv fn rescan_path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind is .Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn nearest_existing_dir(path: str) -> str needs { std.sys.Fs } {
+    let cur = path.clone()
+    loop {
+        if cur.is_empty() {
+            return ""
+        }
+        if rescan_path_is_dir(cur) {
+            return cur
+        }
+        let flavor = std.path.host_flavor()
+        let parent_opt: Option<str> = try { .Some(std.path.parent_in(flavor, cur)?) } catch {
+            std.NotFound { .. } => .None
+        }
+        let .Some(parent) = parent_opt else { return "" }
+        if parent == cur {
+            return cur
+        }
+        cur = parent
+    }
+    ""
+}
+
+pub struct ExtensionWatchPlan {
+    pub root_watched: bool
+    pub base: str
+    pub paths: Vec<str>
+}
+
+priv fn watch_plan_has(paths: Vec<str>, path: str) -> bool {
+    for i in 0..paths.len() {
+        if paths[i] == path {
+            return true
+        }
+    }
+    false
+}
+
+pub fn extension_watch_plan(root: str, config_dir: str) -> ExtensionWatchPlan needs { std.sys.Fs } {
+    let root_is_dir = rescan_path_is_dir(root)
+    let base = if root_is_dir {
+        root.clone()
+    } else if rescan_path_is_dir(config_dir) {
+        config_dir.clone()
+    } else {
+        nearest_existing_dir(config_dir)
+    }
+    let paths: Vec<str> = []
+    if !base.is_empty() {
+        paths.push(base.clone())
+    }
+    if root_is_dir {
+        let resolved_opt: Option<str> = try { .Some(std.sys.Fs.resolve(root)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if resolved_opt is .Some(resolved) && resolved != base && rescan_path_is_dir(resolved) && !watch_plan_has(paths, resolved) {
+            paths.push(resolved)
+        }
+        let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(root)?) } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if entries_opt is .Some(entries) {
+            for i in 0..entries.len() {
+                let entry = entries[i]
+                if !(entry.kind is .Symlink) { continue }
+                let child = join_path(root, entry.name)
+                let child_resolved_opt: Option<str> = try { .Some(std.sys.Fs.resolve(child)?) } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if child_resolved_opt is .Some(child_resolved) && rescan_path_is_dir(child_resolved) && !watch_plan_has(paths, child_resolved) {
+                    paths.push(child_resolved)
+                }
+            }
+        }
+    }
+    ExtensionWatchPlan { root_watched: root_is_dir, base, paths }
+}
+
+pub fn extension_watch_plan_changed(a: ExtensionWatchPlan, b: ExtensionWatchPlan) -> bool {
+    if a.base != b.base || a.root_watched != b.root_watched || a.paths.len() != b.paths.len() {
+        return true
+    }
+    for i in 0..a.paths.len() {
+        if a.paths[i] != b.paths[i] {
+            return true
+        }
+    }
+    false
+}
+
+pub struct ExtensionWatcher {
+    pub plan: ExtensionWatchPlan
+    pub handle: Option<WatchHandle>
+    pub wake: Option<ui.FdWake>
+}
+
+pub fn ExtensionWatcher.start(
+    mut sh: ui.Window,
+    root: str,
+    config_dir: str,
+    event_kind: u32,
+) -> ExtensionWatcher needs { std.sys.Fs, MacPlatform, ui.WindowHost } {
+    let plan = extension_watch_plan(root, config_dir)
+    let handle: Option<WatchHandle> = if plan.paths.is_empty() {
+        .None
+    } else {
+        MacPlatform.watch_start(plan.paths.view_of())
+    }
+    let wake: Option<ui.FdWake> = if handle is .Some(h) {
+        sh.watch_fd(h.pipe_fd, event_kind)
+    } else {
+        .None
+    }
+    ExtensionWatcher { plan, handle, wake }
+}
+
+pub fn ExtensionWatcher.stop(mut watcher: ExtensionWatcher) needs { MacPlatform, ui.WindowHost } {
+    let wake_opt = std.mem.take(mut watcher.wake)
+    if wake_opt is .Some(fw) {
+        let fw_mut = fw
+        fw_mut.close()
+    }
+    let handle_opt = std.mem.take(mut watcher.handle)
+    if handle_opt is .Some(wh) {
+        MacPlatform.watch_stop(wh)
+    }
+}
+
+/// Replaces the watch when the extensions folder appeared or symlink targets changed.
+/// Returns true when a new watch handle replaced the old one.
+pub fn ExtensionWatcher.retarget(
+    mut watcher: ExtensionWatcher,
+    mut sh: ui.Window,
+    root: str,
+    config_dir: str,
+    event_kind: u32,
+) -> bool needs { std.sys.Fs, MacPlatform, ui.WindowHost } {
+    let next_plan = extension_watch_plan(root, config_dir)
+    if !extension_watch_plan_changed(watcher.plan, next_plan) {
+        return false
+    }
+    let wake_opt = std.mem.take(mut watcher.wake)
+    if wake_opt is .Some(fw) {
+        let fw_mut = fw
+        fw_mut.close()
+    }
+    let handle_opt = std.mem.take(mut watcher.handle)
+    if handle_opt is .Some(wh) {
+        MacPlatform.watch_stop(wh)
+    }
+    let next_handle: Option<WatchHandle> = if next_plan.paths.is_empty() {
+        .None
+    } else {
+        MacPlatform.watch_start(next_plan.paths.view_of())
+    }
+    let next_wake: Option<ui.FdWake> = if next_handle is .Some(h) {
+        sh.watch_fd(h.pipe_fd, event_kind)
+    } else {
+        .None
+    }
+    watcher.plan = next_plan
+    watcher.handle = next_handle
+    watcher.wake = next_wake
+    true
+}
+
+pub fn extension_watcher_drain(watcher: ExtensionWatcher) needs { MacPlatform } {
+    if watcher.handle is .Some(wh) {
+        MacPlatform.watch_drain(wh.pipe_fd)
+    }
+}
+
+pub fn extension_watcher_rearm(watcher: ExtensionWatcher) needs { ui.WindowHost } {
+    if watcher.wake is .Some(fw) {
+        let _ = fw.rearm()
+    }
+}
+
+pub fn extension_root_for(state: LauncherState) -> str needs { std.sys.Env } {
+    let root = state.ext_settings.root
+    if root.is_empty() { extensions_root() } else { root.clone() }
+}
+
+pub fn extension_appearance(state: LauncherState) -> str {
+    if state.effective_theme is .Light { "light" } else { "dark" }
+}
+
+pub fn app_index_apps_only(index: AppIndex) -> AppIndex {
+    let apps: Vec<AppEntry> = Vec.with_capacity(index.apps.len())
+    for i in 0..index.apps.len() {
+        if !(index.apps[i].kind is .Command { .. }) {
+            apps.push(index.apps[i].clone())
+        }
+    }
+    AppIndex { apps }
+}
+
+pub fn extension_open_view_ids(state: LauncherState) -> Vec<str> {
+    let ids: Vec<str> = Vec.with_capacity(state.ext_views.views.len())
+    for i in 0..state.ext_views.views.len() {
+        ids.push(state.ext_views.views[i].ext_id.clone())
+    }
+    move ids
+}
+
+priv fn refresh_config_settings(mut app: LauncherApp) needs { std.sys.Env, std.sys.Fs } {
+    let path = config_path()
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        let loaded = Config.load_from(path)
+        if !loaded.load_failed {
+            app.state.config.extension_settings = loaded.extension_settings
+        }
+    }
+}
+
+pub fn rescan_extensions(
+    mut app: LauncherApp,
+    mut host: ExtensionHost,
+    root: str,
+    appearance: str,
+) needs { std.sys.Env, std.sys.Fs, MacPlatform } {
+    refresh_config_settings(mut app)
+    let scan = scan_extensions(root)
+    rescan_with_scan(mut app, mut host, move scan, root, appearance)
+}
+
+pub fn rescan_with_scan(
+    mut app: LauncherApp,
+    mut host: ExtensionHost,
+    move scan: ExtensionScan,
+    root: str,
+    appearance: str,
+) needs { std.sys.Fs, MacPlatform } {
+    let new_snapshot = snapshot_extensions(scan)
+    let open_ids = extension_open_view_ids(app.state)
+    let plan = plan_extension_reload(app.state.ext_snapshot, new_snapshot, app.state.ext_store, open_ids)
+    let manifests = enabled_extension_manifests(scan.loaded, app.state.ext_store)
+    host.update(manifests, app.state.config.extension_settings, appearance)
+    for i in 0..plan.stop.len() {
+        host.retire_extension(plan.stop[i])
+    }
+    app.state.rescan_extension_settings(scan, app.state.ext_store, root)
+    app.state.apply_reload_plan(plan)
+    app.state.ext_snapshot = new_snapshot
+    app.state.ext_scan = scan
+    let base_apps = app_index_apps_only(app.index)
+    app.index = build_catalog(base_apps, app.state.ext_scan, app.state.ext_store)
+    if app.state.visible && app.state.mode is .Search {
+        app.state.rerank(app.index, mut app.ranker, app.frecency, app.now_s)
+    }
+}
+
+pub fn set_extension_enabled(
+    mut app: LauncherApp,
+    mut host: ExtensionHost,
+    store_path: str,
+    id: str,
+    dir: str,
+    on: bool,
+    root: str,
+    appearance: str,
+) -> bool needs { std.sys.Env, std.sys.Fs, MacPlatform } {
+    app.state.ext_store.set_enabled(id, dir, on)
+    let failure: Option<str> = try {
+        app.state.ext_store.save_to(store_path)?
+        .None
+    } catch {
+        std.sys.IoError { kind, .. } => .Some(kind.message())
+    }
+    let .Some(reason) = failure else {
+        rescan_extensions(mut app, mut host, root, appearance)
+        return true
+    }
+    app.state.ext_store.set_enabled(id, dir, !on)
+    app.state.revert_extension_toggle(id, !on)
+    app.state.set_extension_note("Could not save extensions.json: ${reason}")
+    false
+}
+
+pub fn open_extensions_folder(root: str) -> bool needs { std.sys.Fs, MacPlatform } {
+    if root.is_empty() { return false }
+    try {
+        std.sys.Fs.make_dir_all(root)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    MacPlatform.open_target(root)
+}

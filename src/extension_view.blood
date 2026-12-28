@@ -1202,6 +1202,30 @@ priv fn LauncherState.retry_ext_view(mut state: LauncherState) -> Vec<LauncherAc
     if !(state.ext_views.views[ix].status is .Failed { .. }) && !notice_reload {
         return []
     }
+    if notice_reload {
+        let ext_id = state.ext_views.views[ix].ext_id.clone()
+        let command_id = state.ext_views.views[ix].command_id.clone()
+        let root_ix: u64 = 0u64
+        for i in 0..state.ext_views.views.len() {
+            if state.ext_views.views[i].ext_id == ext_id && state.ext_views.views[i].command_id == command_id {
+                root_ix = i
+                break
+            }
+        }
+        if root_ix + 1u64 < state.ext_views.views.len() {
+            state.ext_views.views.truncate(root_ix + 1u64)
+        }
+        let top = state.ext_views.views.len() - 1u64
+        let token = state.ext_views.alloc_token()
+        let query = state.ext_views.views[top].query.clone()
+        let spec = ExtRequestSpec.Open { query }
+        let req = spec.build(state.ext_views.views[top].command_id.clone())
+        state.ext_views.views[top].notice = ""
+        state.ext_views.views[top].menu = .None
+        state.ext_views.views[top].toast = .None
+        state.ext_views.views[top].begin_request(token, spec)
+        return [.SendExtRequest { token, ext_id, req }]
+    }
     state.ext_views.views[ix].notice = ""
     let spec_opt: Option<ExtRequestSpec> = match state.ext_views.views[ix].pending {
         .Some(spec) => .Some(spec.clone())

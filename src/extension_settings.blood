@@ -37,16 +37,8 @@ pub struct ExtSettingsState {
     pub scroll_accum: f32
     pub count_label: str
     pub root: str
-}
-
-priv fn ext_settings_count_label(rows: Vec<ExtSettingsRow>) -> str {
-    let on = 0u64
-    for i in 0..rows.len() {
-        if rows[i].enabled {
-            on = on + 1u64
-        }
-    }
-    "${on} on"
+    pub note: str
+    pub tab_stop: u64
 }
 
 priv fn ext_settings_build_rows(scan: ExtensionScan, store: ExtensionStore) -> Vec<ExtSettingsRow> {
@@ -111,22 +103,27 @@ pub fn ExtSettingsState.empty(move root: str) -> ExtSettingsState {
         scroll_accum: 0.0
         count_label: "0 on"
         root
+        note: ""
+        tab_stop: 0u64
     }
 }
 
 pub fn ExtSettingsState.from_scan(scan: ExtensionScan, store: ExtensionStore, move root: str) -> ExtSettingsState {
     let rows = ext_settings_build_rows(scan, store)
-    let count_label = ext_settings_count_label(rows)
     let selected_id = if rows.is_empty() { "" } else { rows[0u64].id.clone() }
-    ExtSettingsState {
+    let state = ExtSettingsState {
         rows
         selected: 0u64
         selected_id
         first_visible: 0u64
         scroll_accum: 0.0
-        count_label
+        count_label: ""
         root
+        note: ""
+        tab_stop: 0u64
     }
+    state.recount()
+    move state
 }
 
 priv fn ExtSettingsState.recount(mut state: ExtSettingsState) {
@@ -137,6 +134,32 @@ priv fn ExtSettingsState.recount(mut state: ExtSettingsState) {
         }
     }
     state.count_label = "${on} on"
+}
+
+pub fn ExtSettingsState.select_row(mut state: ExtSettingsState, row: u64) {
+    if row >= state.rows.len() { return }
+    state.selected = row
+    state.selected_id = state.rows[row].id.clone()
+    state.tab_stop = 0u64
+    state.ensure_selected_visible()
+}
+
+pub fn ExtSettingsState.tab(mut state: ExtSettingsState, backward: bool) {
+    let steps = 0u64
+    while steps < 5u64 {
+        if backward {
+            state.tab_stop = if state.tab_stop == 0u64 { 4u64 } else { state.tab_stop - 1u64 }
+        } else {
+            state.tab_stop = (state.tab_stop + 1u64) % 5u64
+        }
+        steps = steps + 1u64
+        let valid = if state.tab_stop == 0u64 || state.tab_stop == 2u64 {
+            !state.rows.is_empty()
+        } else {
+            true
+        }
+        if valid { break }
+    }
 }
 
 pub fn ExtSettingsState.find_row(state: ExtSettingsState, id: str) -> Option<u64> {
@@ -181,9 +204,8 @@ pub fn ExtSettingsState.rebuild(mut state: ExtSettingsState, scan: ExtensionScan
     let old_selected = state.selected
     let old_first = state.first_visible
     let rows = ext_settings_build_rows(scan, store)
-    let count_label = ext_settings_count_label(rows)
     state.rows = move rows
-    state.count_label = move count_label
+    state.recount()
     let n = state.rows.len()
     if n == 0u64 {
         state.selected = 0u64
@@ -224,6 +246,7 @@ pub fn ExtSettingsState.move_selection(mut state: ExtSettingsState, forward: boo
     }
     state.selected = next
     state.selected_id = state.rows[next].id.clone()
+    state.tab_stop = 0u64
     state.ensure_selected_visible()
 }
 
@@ -277,8 +300,6 @@ pub fn ExtSettingsState.set_enabled(mut state: ExtSettingsState, id: str, on: bo
 }
 
 pub struct ExtFingerprint {
-    pub id: str
-    pub dir: str
     pub digest: str
     pub file_count: u64
     pub truncated: bool
@@ -306,7 +327,6 @@ priv fn fp_update(mut h: std.hash.Fnv64, text: str) {
 /// the digest, so adding or removing entries still changes it; edits to files past the limit
 /// are not tracked.
 pub fn fingerprint_extension_folder_limited(
-    id: str,
     dir: str,
     max_files: u64,
 ) -> ExtFingerprint needs { std.sys.Fs } {
@@ -314,13 +334,13 @@ pub fn fingerprint_extension_folder_limited(
         std.sys.IoError { .. } => .None
     }
     let .Some(root) = resolved_opt else {
-        return ExtFingerprint { id: id.clone(), dir: dir.clone(), digest: "missing", file_count: 0u64, truncated: false }
+        return ExtFingerprint { digest: "missing", file_count: 0u64, truncated: false }
     }
     let root_stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch {
         std.sys.IoError { .. } => .None
     }
     if root_stat_opt is .None {
-        return ExtFingerprint { id: id.clone(), dir: dir.clone(), digest: "missing", file_count: 0u64, truncated: false }
+        return ExtFingerprint { digest: "missing", file_count: 0u64, truncated: false }
     }
     let h = std.hash.Fnv64.new()
     let file_count = 0u64
@@ -373,44 +393,55 @@ pub fn fingerprint_extension_folder_limited(
         }
     }
     ExtFingerprint {
-        id: id.clone()
-        dir: dir.clone()
         digest: std.text.show(h.finish())
         file_count
         truncated
     }
 }
 
-pub fn fingerprint_extension_folder(id: str, dir: str) -> ExtFingerprint needs { std.sys.Fs } {
-    fingerprint_extension_folder_limited(id, dir, EXT_FINGERPRINT_MAX_FILES)
+pub fn fingerprint_extension_folder(dir: str) -> ExtFingerprint needs { std.sys.Fs } {
+    fingerprint_extension_folder_limited(dir, EXT_FINGERPRINT_MAX_FILES)
+}
+
+pub struct ExtScanEntry {
+    pub dir: str
+    pub broken: bool
+    pub digest: str
 }
 
 pub struct ExtScanSnapshot {
-    pub scan: ExtensionScan
-    pub fingerprints: Vec<ExtFingerprint>
+    pub entries: Map<str, ExtScanEntry>
 }
 
-pub fn snapshot_extensions(move scan: ExtensionScan) -> ExtScanSnapshot needs { std.sys.Fs } {
-    let fingerprints: Vec<ExtFingerprint> = []
+pub fn ExtScanSnapshot.empty() -> ExtScanSnapshot {
+    ExtScanSnapshot { entries: Map.new<str, ExtScanEntry>() }
+}
+
+pub fn snapshot_extensions(scan: ExtensionScan) -> ExtScanSnapshot needs { std.sys.Fs } {
+    let entries = Map.new<str, ExtScanEntry>()
     for i in 0..scan.loaded.len() {
         let m = scan.loaded[i]
-        fingerprints.push(fingerprint_extension_folder(m.id, m.dir))
+        let fp = fingerprint_extension_folder(m.dir)
+        entries.insert(m.id.clone(), ExtScanEntry {
+            dir: m.dir.clone()
+            broken: false
+            digest: fp.digest
+        })
     }
     for i in 0..scan.failed.len() {
         let e = scan.failed[i]
-        fingerprints.push(fingerprint_extension_folder(e.id, e.dir))
+        let fp = fingerprint_extension_folder(e.dir)
+        entries.insert(e.id.clone(), ExtScanEntry {
+            dir: e.dir.clone()
+            broken: true
+            digest: fp.digest
+        })
     }
-    fingerprints.sort_by { a, b => compare_str_asc(a.id, b.id) }
-    ExtScanSnapshot { scan, fingerprints }
+    ExtScanSnapshot { entries }
 }
 
 pub struct ReloadPlan {
-    pub added: Vec<str>
-    pub removed: Vec<str>
-    pub changed: Vec<str>
-    pub became_broken: Vec<str>
-    pub stop_now: Vec<str>
-    pub stop_deferred: Vec<str>
+    pub stop: Vec<str>
     pub view_notices: Vec<ExtViewNotice>
 }
 
@@ -425,251 +456,71 @@ pub struct ExtViewNotice {
     pub kind: ExtViewNoticeKind
 }
 
-priv fn ext_icon_eq(a: ExtIcon, b: ExtIcon) -> bool {
-    match a {
-        .Symbol(x) => match b { .Symbol(y) => x == y, _ => false }
-        .File(x) => match b { .File(y) => x == y, _ => false }
-        .Emoji(x) => match b { .Emoji(y) => x == y, _ => false }
-    }
-}
-
-priv fn ext_str_vec_eq(a: Vec<str>, b: Vec<str>) -> bool {
-    if a.len() != b.len() { return false }
-    for i in 0..a.len() {
-        if a[i] != b[i] { return false }
-    }
-    true
-}
-
-priv fn ext_command_eq(a: CommandSpec, b: CommandSpec) -> bool {
-    a.id == b.id
-        && a.title == b.title
-        && a.subtitle == b.subtitle
-        && a.keyword == b.keyword
-        && ext_icon_eq(a.icon, b.icon)
-        && a.view == b.view
-        && a.filter == b.filter
-}
-
-priv fn ext_manifest_eq(a: ExtensionManifest, b: ExtensionManifest) -> bool {
-    if a.id != b.id || a.name != b.name || a.description != b.description { return false }
-    if a.dir != b.dir || a.entry != b.entry || a.build != b.build { return false }
-    if !ext_icon_eq(a.icon, b.icon) { return false }
-    if a.runtime != b.runtime || a.engine != b.engine { return false }
-    if !ext_str_vec_eq(a.args, b.args) { return false }
-    if a.commands.len() != b.commands.len() { return false }
-    for i in 0..a.commands.len() {
-        if !ext_command_eq(a.commands[i], b.commands[i]) { return false }
-    }
-    true
-}
-priv fn find_loaded_ix(scan: ExtensionScan, id: str) -> Option<u64> {
-    for i in 0..scan.loaded.len() {
-        if scan.loaded[i].id == id {
-            return .Some(i)
+priv fn snapshot_ids(old: ExtScanSnapshot, new: ExtScanSnapshot) -> Vec<str> {
+    let ids: Vec<str> = []
+    let old_keys = old.entries.keys()
+    for i in 0..old_keys.len() { ids.push(old_keys[i].clone()) }
+    let new_keys = new.entries.keys()
+    for i in 0..new_keys.len() { ids.push(new_keys[i].clone()) }
+    ids.sort_by { a, b => compare_str_asc(a, b) }
+    let unique: Vec<str> = []
+    for i in 0..ids.len() {
+        if i == 0u64 || ids[i] != ids[i - 1u64] {
+            unique.push(ids[i].clone())
         }
     }
-    .None
-}
-
-priv fn find_failed_ix(scan: ExtensionScan, id: str) -> Option<u64> {
-    for i in 0..scan.failed.len() {
-        if scan.failed[i].id == id {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
-priv fn find_fingerprint_ix(fps: Vec<ExtFingerprint>, id: str) -> Option<u64> {
-    for i in 0..fps.len() {
-        if fps[i].id == id {
-            return .Some(i)
-        }
-    }
-    .None
-}
-
-priv fn fingerprint_differs(a: Option<ExtFingerprint>, b: Option<ExtFingerprint>) -> bool {
-    match a {
-        .Some(x) => match b {
-            .Some(y) => x.digest != y.digest || x.truncated != y.truncated
-            .None => true
-        }
-        .None => match b { .Some(_) => true, .None => false }
-    }
-}
-
-priv fn contains_str(items: Vec<str>, wanted: str) -> bool {
-    for i in 0..items.len() {
-        if items[i] == wanted { return true }
-    }
-    false
+    move unique
 }
 
 pub fn plan_extension_reload(
     old: ExtScanSnapshot,
     new: ExtScanSnapshot,
     store: ExtensionStore,
-    busy_ids: Set<str>,
     open_view_ids: Vec<str>,
 ) -> ReloadPlan {
-    let all_ids: Vec<str> = []
-    for i in 0..old.scan.loaded.len() { all_ids.push(old.scan.loaded[i].id.clone()) }
-    for i in 0..old.scan.failed.len() { all_ids.push(old.scan.failed[i].id.clone()) }
-    for i in 0..new.scan.loaded.len() { all_ids.push(new.scan.loaded[i].id.clone()) }
-    for i in 0..new.scan.failed.len() { all_ids.push(new.scan.failed[i].id.clone()) }
-    all_ids.sort_by { a, b => compare_str_asc(a, b) }
-    let ids: Vec<str> = []
-    for i in 0..all_ids.len() {
-        if i == 0u64 || all_ids[i] != all_ids[i - 1u64] {
-            ids.push(all_ids[i].clone())
-        }
-    }
-
-    let added: Vec<str> = []
-    let removed: Vec<str> = []
-    let changed: Vec<str> = []
-    let became_broken: Vec<str> = []
-    let needs_stop: Vec<str> = []
-
+    let ids = snapshot_ids(old, new)
+    let stop: Vec<str> = []
     for i in 0..ids.len() {
         let id = ids[i]
-        let old_loaded_ix = find_loaded_ix(old.scan, id)
-        let old_failed_ix = find_failed_ix(old.scan, id)
-        let new_loaded_ix = find_loaded_ix(new.scan, id)
-        let new_failed_ix = find_failed_ix(new.scan, id)
-        let old_present = old_loaded_ix is .Some(_) || old_failed_ix is .Some(_)
-        let new_present = new_loaded_ix is .Some(_) || new_failed_ix is .Some(_)
-        if !old_present && new_present {
-            added.push(id.clone())
+        let old_entry_opt = old.entries.get_view_str(id)
+        let new_entry_opt = new.entries.get_view_str(id)
+        let .Some(old_entry) = old_entry_opt else { continue }
+        let .Some(entry) = new_entry_opt else {
+            stop.push(id.clone())
             continue
         }
-        if old_present && !new_present {
-            removed.push(id.clone())
-            needs_stop.push(id.clone())
-            continue
-        }
-        let old_dir: str = match old_loaded_ix {
-            .Some(ix) => old.scan.loaded[ix].dir.clone()
-            .None => match old_failed_ix {
-                .Some(ix) => old.scan.failed[ix].dir.clone()
-                .None => ""
-            }
-        }
-        let new_dir: str = match new_loaded_ix {
-            .Some(ix) => new.scan.loaded[ix].dir.clone()
-            .None => match new_failed_ix {
-                .Some(ix) => new.scan.failed[ix].dir.clone()
-                .None => ""
-            }
-        }
-        if old_dir != new_dir {
-            removed.push(id.clone())
-            added.push(id.clone())
-            needs_stop.push(id.clone())
-            continue
-        }
-        let old_fp_ix = find_fingerprint_ix(old.fingerprints, id)
-        let new_fp_ix = find_fingerprint_ix(new.fingerprints, id)
-        let fp_changed = match old_fp_ix {
-            .Some(oi) => match new_fp_ix {
-                .Some(ni) => old.fingerprints[oi].digest != new.fingerprints[ni].digest || old.fingerprints[oi].truncated != new.fingerprints[ni].truncated
-                .None => true
-            }
-            .None => new_fp_ix is .Some(_)
-        }
-        match old_loaded_ix {
-            .Some(oi) => match new_loaded_ix {
-                .Some(ni) => {
-                    if !ext_manifest_eq(old.scan.loaded[oi], new.scan.loaded[ni]) || fp_changed {
-                        changed.push(id.clone())
-                        needs_stop.push(id.clone())
-                    }
-                }
-                .None => {
-                    became_broken.push(id.clone())
-                    needs_stop.push(id.clone())
-                }
-            }
-            .None => match new_loaded_ix {
-                .Some(_) => {
-                    changed.push(id.clone())
-                }
-                .None => {
-                    let old_msg = match old_failed_ix {
-                        .Some(ix) => old.scan.failed[ix].message.clone()
-                        .None => ""
-                    }
-                    let new_msg = match new_failed_ix {
-                        .Some(ix) => new.scan.failed[ix].message.clone()
-                        .None => ""
-                    }
-                    if old_msg != new_msg || fp_changed {
-                        changed.push(id.clone())
-                    }
-                }
-            }
-        }
-    }
-
-    let stop_now: Vec<str> = []
-    let stop_deferred: Vec<str> = []
-    for i in 0..needs_stop.len() {
-        let id = needs_stop[i]
-        if busy_ids.contains(id) {
-            stop_deferred.push(id.clone())
-        } else {
-            stop_now.push(id.clone())
+        let enabled = store.is_enabled(id, entry.dir)
+        let changed = old_entry.dir != entry.dir || old_entry.broken != entry.broken || old_entry.digest != entry.digest
+        if entry.broken || !enabled || changed {
+            stop.push(id.clone())
         }
     }
 
     let view_notices: Vec<ExtViewNotice> = []
-    let seen_views: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
     for i in 0..open_view_ids.len() {
         let id = open_view_ids[i]
-        if seen_views.contains(id) { continue }
-        seen_views.insert(id.clone())
-        let in_removed = contains_str(removed, id)
-        let in_broken = contains_str(became_broken, id)
-        let new_loaded_ix = find_loaded_ix(new.scan, id)
-        let new_failed_ix = find_failed_ix(new.scan, id)
-        let old_loaded_ix = find_loaded_ix(old.scan, id)
-        let old_failed_ix = find_failed_ix(old.scan, id)
-        let dir_opt: Option<str> = match new_loaded_ix {
-            .Some(ix) => .Some(new.scan.loaded[ix].dir.clone())
-            .None => match new_failed_ix {
-                .Some(ix) => .Some(new.scan.failed[ix].dir.clone())
-                .None => match old_loaded_ix {
-                    .Some(ix) => .Some(old.scan.loaded[ix].dir.clone())
-                    .None => match old_failed_ix {
-                        .Some(ix) => .Some(old.scan.failed[ix].dir.clone())
-                        .None => .None
-                    }
-                }
-            }
+        if seen.contains(id) { continue }
+        seen.insert(id.clone())
+        let old_entry_opt = old.entries.get_view_str(id)
+        let new_entry_opt = new.entries.get_view_str(id)
+        let .Some(entry) = new_entry_opt else {
+            view_notices.push(ExtViewNotice { ext_id: id.clone(), kind: .Unavailable })
+            continue
         }
-        let enabled = match dir_opt {
-            .Some(dir) => store.is_enabled(id, dir)
+        if entry.broken || !store.is_enabled(id, entry.dir) {
+            view_notices.push(ExtViewNotice { ext_id: id.clone(), kind: .Unavailable })
+            continue
+        }
+        let changed = match old_entry_opt {
+            .Some(old_entry) => old_entry.dir != entry.dir || old_entry.digest != entry.digest
             .None => false
         }
-        let is_broken_now = new_failed_ix is .Some(_) && new_loaded_ix is .None
-        if in_removed || in_broken || is_broken_now || !enabled {
-            view_notices.push(ExtViewNotice { ext_id: id.clone(), kind: .Unavailable })
-        } else if contains_str(changed, id) {
+        if changed {
             view_notices.push(ExtViewNotice { ext_id: id.clone(), kind: .Changed })
         }
     }
-
-    ReloadPlan {
-        added
-        removed
-        changed
-        became_broken
-        stop_now
-        stop_deferred
-        view_notices
-    }
+    ReloadPlan { stop, view_notices }
 }
 
 pub fn LauncherState.set_extension_settings(
@@ -685,8 +536,25 @@ pub fn LauncherState.rescan_extension_settings(
     mut state: LauncherState,
     scan: ExtensionScan,
     store: ExtensionStore,
+    root: str,
 ) {
+    state.ext_settings.root = root.clone()
+    state.ext_settings.note = ""
     state.ext_settings.rebuild(scan, store)
+}
+
+pub fn LauncherState.set_extension_note(mut state: LauncherState, message: str) {
+    state.ext_settings.note = message.clone()
+}
+
+pub fn LauncherState.revert_extension_toggle(mut state: LauncherState, id: str, on: bool) {
+    if state.ext_settings.set_enabled(id, on) && on {
+        for i in 0..state.ext_views.views.len() {
+            if state.ext_views.views[i].ext_id == id {
+                state.ext_views.views[i].unavailable = false
+            }
+        }
+    }
 }
 
 pub fn LauncherState.reduce_ext_settings_toggle(
@@ -700,6 +568,7 @@ pub fn LauncherState.reduce_ext_settings_toggle(
     let row_id = state.ext_settings.rows[ix].id.clone()
     let row_dir = state.ext_settings.rows[ix].dir.clone()
     if !state.ext_settings.set_enabled(row_id, new_on) { return [] }
+    state.ext_settings.tab_stop = 0u64
     if !new_on {
         for i in 0..state.ext_views.views.len() {
             if state.ext_views.views[i].ext_id == row_id {
