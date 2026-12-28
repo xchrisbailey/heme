@@ -1,0 +1,1019 @@
+namespace heme
+
+priv fn host_manifest_args(id: str, dir: str, entry: str, move args: Vec<str>) -> ExtensionManifest {
+    ExtensionManifest {
+        id: id.clone()
+        name: id.clone()
+        description: ""
+        icon: .Symbol("star")
+        runtime: .Exec
+        engine: .Auto
+        entry: entry.clone()
+        args
+        build: ""
+        commands: []
+        dir: dir.clone()
+    }
+}
+
+priv fn host_manifest(id: str, dir: str, entry: str) -> ExtensionManifest {
+    host_manifest_args(id, dir, entry, Vec.new<str>())
+}
+
+priv fn host_limits(stop_grace_ms: u64) -> SessionLimits {
+    SessionLimits {
+        init_ms: 2_000u64
+        query_ms: 2_000u64
+        action_ms: 2_000u64
+        idle_ms: 5_000u64
+        slice_ms: 5u64
+        stop_grace_ms
+    }
+}
+
+priv fn host_cfg(home: str, manifests: Vec<ExtensionManifest>, limits: SessionLimits) -> HostConfig {
+    let cfg = HostConfig.new(manifests, Map.new<str, str>(), "0.2.1", "dark", home)
+    cfg.limits = limits
+    move cfg
+}
+
+priv fn host_take(mut host: ExtensionHost, want: u64, timeout_ms: u64) -> Vec<HostEvent> needs { std.sys.Clock } {
+    let out: Vec<HostEvent> = Vec.new<HostEvent>()
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while out.len() < want && std.sys.Clock.now() < deadline {
+        let batch = host.drain_events()
+        for ev in move batch {
+            out.push(move ev)
+        }
+        if out.len() < want {
+            std.time.sleep(std.time.millis(2i64))
+        }
+    }
+    move out
+}
+
+priv fn host_take_one(mut host: ExtensionHost, timeout_ms: u64) -> Option<HostEvent> needs { std.sys.Clock } {
+    let items = host_take(mut host, 1u64, timeout_ms)
+    let first = items.try_remove(0u64)
+    move first
+}
+
+test "host starts no process and runs no login shell with no extensions switched on" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HemeMacSys, MacPlatformLive } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-host-idle-")?
+        defer { tmp.close_quiet() }
+        let marker = "${tmp.path()}/started"
+        let _script = sess_write_script(tmp.path(), "idle.sh", r#"echo started > "$1"
+exit 0
+"#)?
+        let args: Vec<str> = [marker.clone()]
+        let manifest = host_manifest_args("idle", tmp.path(), "idle.sh", move args)
+        let cfg = host_cfg(tmp.path(), [manifest], host_limits(100u64))
+        let out = with_extension_host(cfg, |mut host| -> u64 {
+            assert host.wake_fd() >= 0
+            host_pause(40u64)
+            let events = host.drain_events()
+            assert events.is_empty()
+            host.scheduled_count()
+        })
+        assert out == 0u64
+        let exists = std.sys.Fs.exists(marker) catch { std.sys.IoError { .. } => false }
+        assert !exists
+        let paths = extension_paths(tmp.path(), "idle")
+        let data_exists = std.sys.Fs.exists(paths.data) catch { std.sys.IoError { .. } => false }
+        assert !data_exists
+    }
+}
+
+test "host serves two extensions at once and sends replies with their tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HemeMacSys, MacPlatformLive } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-host-two-")?
+        defer { tmp.close_quiet() }
+        let body = r#"sess_init
+while read -r line; do
+  sess_shutdown "$line"
+  id=$(sess_id "$line")
+  sleep 0.03
+  sess_ok '{"view":{"type":"detail","markdown":"ok"}}' "$id"
+done
+"#;
+        let sa = sess_write_script(tmp.path(), "a.sh", body)?
+        let sb = sess_write_script(tmp.path(), "b.sh", body)?
+        let _ = sa
+        let _ = sb
+        let ma = host_manifest("a", tmp.path(), "a.sh")
+        let mb = host_manifest("b", tmp.path(), "b.sh")
+        let cfg = host_cfg(tmp.path(), [ma, mb], host_limits(100u64))
+        let out = with_extension_host(cfg, |mut host| -> u64 {
+            host.submit(1u64, "a", .Open { command: "search", query: "" })
+            host.submit(2u64, "b", .Open { command: "search", query: "" })
+            let events = host_take(mut host, 2u64, 2_000u64)
+            assert events.len() == 2u64
+            let saw_a = false
+            let saw_b = false
+            for ev in move events {
+                match move ev {
+                    .Replied { token, reply } => {
+                        if token == 1u64 { saw_a = true }
+                        if token == 2u64 { saw_b = true }
+                        match reply.view {
+                            .Some(.Detail { markdown, .. }) => assert markdown == "ok"
+                            _ => assert false
+                        }
+                    }
+                    .Failed { .. } => assert false
+                }
+            }
+            assert saw_a && saw_b
+            0u64
+        })
+        assert out == 0u64
+    }
+}
+priv fn host_expect_send(decisions: Vec<SlotDecision>) -> (u64, u64) {
+    if decisions.len() != 1u64 {
+        assert false
+        return (99u64, 99u64)
+    }
+    match decisions[0u64] {
+        .Send { slot, token, .. } => (slot, token)
+        _ => {
+            assert false
+            (99u64, 99u64)
+        }
+    }
+}
+
+priv fn host_expect_stop_start(decisions: Vec<SlotDecision>) -> u64 {
+    if decisions.len() != 1u64 {
+        assert false
+        return 99u64
+    }
+    match decisions[0u64] {
+        .StopThenStart { slot } => slot
+        _ => {
+            assert false
+            99u64
+        }
+    }
+}
+
+priv fn host_expect_wait(decisions: Vec<SlotDecision>) -> bool {
+    if decisions.len() != 1u64 {
+        return false
+    }
+    decisions[0u64] is .Wait
+}
+
+priv fn host_query(text: str) -> ExtRequest {
+    .Query { command: "search", text: text.clone() }
+}
+
+priv fn host_open() -> ExtRequest {
+    .Open { command: "search", query: "" }
+}
+
+test "slot table reuses a live slot and never gives one extension two slots" {
+    let t = SlotTable.new()
+    assert t.slot_count() == 4u64
+    let d1 = t.arrive(1u64, "a", host_open(), 1u64)
+    let (slot1, tok1) = host_expect_send(d1)
+    assert slot1 == 0u64 && tok1 == 1u64
+    assert t.ext_id(0u64) == "a"
+    let d2 = t.arrive(2u64, "a", host_query("two"), 2u64)
+    let (slot2, tok2) = host_expect_send(d2)
+    assert slot2 == 0u64 && tok2 == 2u64
+    assert t.in_flight(0u64) == 2u64
+    assert t.state(1u64) is .Empty
+    let _ = t.finish_token(1u64, 3u64)
+    assert t.state(0u64) is .Busy { in_flight: 1u64 }
+    let _ = t.finish_token(2u64, 4u64)
+    assert t.state(0u64) is .Idle { .. }
+    let d3 = t.arrive(3u64, "a", host_open(), 5u64)
+    let (slot3, _) = host_expect_send(d3)
+    assert slot3 == 0u64
+}
+
+test "slot table evicts the least recently used idle slot and never a busy one" {
+    let t = SlotTable.new()
+    let names: Vec<str> = ["a", "b", "c", "d"]
+    for i in 0..4u64 {
+        let d = t.arrive(i + 1u64, names[i], host_open(), i)
+        let (slot, tok) = host_expect_send(d)
+        assert slot == i && tok == i + 1u64
+    }
+    // a stays busy; b, c, d become idle in that order.
+    let _ = t.finish_token(2u64, 20u64)
+    let _ = t.finish_token(3u64, 30u64)
+    let _ = t.finish_token(4u64, 40u64)
+    let de = t.arrive(10u64, "e", host_open(), 50u64)
+    let slot_e = host_expect_stop_start(de)
+    assert slot_e == 1u64
+    assert t.state(1u64) is .Stopping
+    assert t.state(0u64) is .Busy { in_flight: 1u64 }
+    // While b is stopping, another request waits and causes no extra eviction.
+    let df = t.arrive(11u64, "f", host_open(), 51u64)
+    assert host_expect_wait(df)
+    assert t.waiting_len() == 2u64
+    let stop_e = t.slot_life_stopped(1u64, 52u64)
+    assert stop_e.failed_tokens.is_empty()
+    assert stop_e.decisions.len() == 2u64
+    match stop_e.decisions[0u64] {
+        .Send { slot, token, .. } => assert slot == 1u64 && token == 10u64
+        _ => assert false
+    }
+    // f is next and evicts c (last used 30), never the busy a.
+    match stop_e.decisions[1u64] {
+        .StopThenStart { slot } => assert slot == 2u64
+        _ => assert false
+    }
+    assert t.ext_id(1u64) == "e"
+    let stop_c = t.slot_life_stopped(2u64, 53u64)
+    let (slot_f, tok_f) = host_expect_send(stop_c.decisions)
+    assert slot_f == 2u64 && tok_f == 11u64
+    assert t.ext_id(2u64) == "f"
+    assert t.state(0u64) is .Busy { in_flight: 1u64 }
+}
+
+test "slot table evicts only idle slots when all four are occupied" {
+    let t = SlotTable.new()
+    let names: Vec<str> = ["a", "b", "c", "d"]
+    for i in 0..4u64 {
+        let _ = host_expect_send(t.arrive(i + 1u64, names[i], host_open(), i))
+    }
+    // a stays busy; b, c, d idle with c oldest.
+    let _ = t.finish_token(3u64, 10u64)
+    let _ = t.finish_token(2u64, 20u64)
+    let _ = t.finish_token(4u64, 30u64)
+    let de = t.arrive(10u64, "e", host_open(), 40u64)
+    let slot_e = host_expect_stop_start(de)
+    assert slot_e == 2u64
+    assert t.state(0u64) is .Busy { in_flight: 1u64 }
+    let stop_e = t.slot_life_stopped(2u64, 41u64)
+    let (slot_e2, tok_e2) = host_expect_send(stop_e.decisions)
+    assert slot_e2 == 2u64 && tok_e2 == 10u64
+    // b is now the oldest idle; another eviction touches b, never a.
+    let _ = t.finish_token(10u64, 50u64)
+    let df = t.arrive(11u64, "f", host_open(), 51u64)
+    let slot_f = host_expect_stop_start(df)
+    assert slot_f == 1u64
+}
+
+test "slot table serves waiting requests in FIFO order when slots free up" {
+    let t = SlotTable.new()
+    let names: Vec<str> = ["a", "b", "c", "d"]
+    for i in 0..4u64 {
+        let _ = host_expect_send(t.arrive(i + 1u64, names[i], host_open(), i))
+    }
+    let de = t.arrive(5u64, "e", host_open(), 5u64)
+    assert host_expect_wait(de)
+    let df = t.arrive(6u64, "f", host_open(), 6u64)
+    assert host_expect_wait(df)
+    assert t.waiting_len() == 2u64
+    let d_free = t.finish_token(1u64, 10u64)
+    let slot_free = host_expect_stop_start(d_free)
+    assert slot_free == 0u64
+    let s1 = t.slot_life_stopped(0u64, 11u64)
+    let (s1_slot, s1_tok) = host_expect_send(s1.decisions)
+    assert s1_slot == 0u64 && s1_tok == 5u64
+    assert t.ext_id(0u64) == "e"
+    let d_free_e = t.finish_token(5u64, 12u64)
+    let slot_free_e = host_expect_stop_start(d_free_e)
+    assert slot_free_e == 0u64
+    let s2 = t.slot_life_stopped(0u64, 13u64)
+    let (s2_slot, s2_tok) = host_expect_send(s2.decisions)
+    assert s2_slot == 0u64 && s2_tok == 6u64
+    assert t.ext_id(0u64) == "f"
+    assert t.waiting_len() == 0u64
+}
+
+test "slot table coalesces only consecutive waiting queries of one extension" {
+    let t = SlotTable.new()
+    let names: Vec<str> = ["a", "b", "c", "d"]
+    for i in 0..4u64 {
+        let _ = host_expect_send(t.arrive(i + 1u64, names[i], host_open(), i))
+    }
+    assert host_expect_wait(t.arrive(5u64, "e", host_query("one"), 5u64))
+    assert host_expect_wait(t.arrive(6u64, "e", host_query("two"), 6u64))
+    assert t.waiting_len() == 1u64
+    assert t.waiting[0u64].token == 6u64
+    assert host_expect_wait(t.arrive(7u64, "e", host_open(), 7u64))
+    assert t.waiting_len() == 2u64
+    assert host_expect_wait(t.arrive(8u64, "e", host_query("three"), 8u64))
+    assert t.waiting_len() == 3u64
+    assert host_expect_wait(t.arrive(9u64, "f", host_query("f1"), 9u64))
+    assert host_expect_wait(t.arrive(10u64, "f", host_query("f2"), 10u64))
+    assert t.waiting_len() == 4u64
+    assert t.waiting[2u64].token == 8u64
+    assert t.waiting[3u64].token == 10u64
+}
+
+test "slot table fast typing of fifty queries returns the slot to idle and evictable" {
+    let t = SlotTable.new()
+    let d1 = t.arrive(1u64, "a", host_query("q1"), 1u64)
+    let (slot1, _) = host_expect_send(d1)
+    assert slot1 == 0u64
+    for i in 2..=50u64 {
+        let text = "q${i}"
+        let di = t.arrive(i, "a", host_query(text), i)
+        let (slot_i, tok_i) = host_expect_send(di)
+        assert slot_i == 0u64 && tok_i == i
+    }
+    assert t.in_flight(0u64) == 50u64
+    let d_done = t.finish_token(50u64, 20u64)
+    assert d_done.is_empty()
+    assert t.state(0u64) is .Idle { last_used: 20u64 }
+    assert t.in_flight(0u64) == 0u64
+    // Late duplicate completion for an older query does not disturb the idle slot.
+    let late = t.finish_token(49u64, 21u64)
+    assert late.is_empty()
+    assert t.state(0u64) is .Idle { .. }
+    let _ = host_expect_send(t.arrive(51u64, "b", host_open(), 30u64))
+    let _ = host_expect_send(t.arrive(52u64, "c", host_open(), 31u64))
+    let _ = host_expect_send(t.arrive(53u64, "d", host_open(), 32u64))
+    let _ = t.finish_token(51u64, 40u64)
+    let _ = t.finish_token(52u64, 50u64)
+    let _ = t.finish_token(53u64, 60u64)
+    let de = t.arrive(54u64, "e", host_open(), 70u64)
+    let slot_e = host_expect_stop_start(de)
+    assert slot_e == 0u64
+}
+
+test "slot table stop extension fails waiting requests and stops its live slot" {
+    let t = SlotTable.new()
+    let names: Vec<str> = ["a", "b", "c", "d"]
+    for i in 0..4u64 {
+        let _ = host_expect_send(t.arrive(i + 1u64, names[i], host_open(), i))
+    }
+    assert host_expect_wait(t.arrive(9u64, "e", host_open(), 5u64))
+    let stop_e = t.stop_extension("e", 6u64)
+    assert stop_e.failed_tokens.len() == 1u64 && stop_e.failed_tokens[0u64] == 9u64
+    assert stop_e.decisions.is_empty()
+    let stop_a = t.stop_extension("a", 7u64)
+    assert stop_a.failed_tokens.is_empty()
+    let item = stop_a.decisions.try_remove(0u64)
+    let .Some(decision) = move item else { assert false; return }
+    match move decision {
+        .Stop { slot } => assert slot == 0u64
+        _ => assert false
+    }
+    assert t.state(0u64) is .Stopping
+    let stopped = t.slot_life_stopped(0u64, 8u64)
+    assert stopped.failed_tokens.len() == 1u64 && stopped.failed_tokens[0u64] == 1u64
+    assert t.state(0u64) is .Empty
+}
+priv fn host_count(text: str, needle: str) -> u64 {
+    if needle.is_empty() {
+        return 0u64
+    }
+    let count = 0u64
+    let i = 0u64
+    while i + needle.len() <= text.len() {
+        if std.text.matches_at(text, i, needle) {
+            count += 1u64
+            i += needle.len()
+        } else {
+            i += 1u64
+        }
+    }
+    count
+}
+
+priv fn host_wait_marker(path: str, needle: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if sess_file_text(path).contains(needle) {
+            return true
+        }
+        std.time.sleep(std.time.millis(2i64))
+    }
+    sess_file_text(path).contains(needle)
+}
+
+priv fn host_pause(ms: u64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms.to_i64()))
+}
+
+priv fn host_event_token(events: Vec<HostEvent>, index: u64) -> u64 {
+    match events[index] {
+        .Replied { token, .. } => token
+        .Failed { token, .. } => token
+    }
+}
+
+test "host rejects an unknown extension without starting a process" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HemeMacSys, MacPlatformLive } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-host-unknown-")?
+        defer { tmp.close_quiet() }
+        let cfg = host_cfg(tmp.path(), Vec.new<ExtensionManifest>(), host_limits(100u64))
+        let out = with_extension_host(cfg, |mut host| -> u64 {
+            host.submit(1u64, "ghost", host_open())
+            let events = host_take(mut host, 1u64, 1_000u64)
+            assert events.len() == 1u64
+            match events[0u64] {
+                .Failed { token, reason, .. } => {
+                    assert token == 1u64
+                    assert reason.contains("not available")
+                }
+                .Replied { .. } => assert false
+            }
+            0u64
+        })
+        assert out == 0u64
+    }
+}
+
+test "host initialize carries api version settings paths and appearance" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HemeMacSys, MacPlatformLive } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-host-init-")?
+        defer { tmp.close_quiet() }
+        let init_file = "${tmp.path()}/init.json"
+        let script = sess_write_script(tmp.path(), "init.sh", r#"read -r init_line || exit 0
+printf '%s\n' "$init_line" > "$1"
+init_id=$(sess_id "$init_line")
+printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$init_id"
+while read -r line; do
+  sess_shutdown "$line"
+  id=$(sess_id "$line")
+  sess_ok '{"view":{"type":"detail","markdown":"ok"}}' "$id"
+done
+"#)?
+        let _ = script
+        let args: Vec<str> = [init_file.clone()]
+        let manifest = host_manifest_args("demo", tmp.path(), "init.sh", move args)
+        let settings = Map.new<str, str>()
+        settings.insert("demo", r#"{"token":"abc"}"#)
+        let cfg = HostConfig.new([manifest], settings, "9.9.9", "light", tmp.path())
+        cfg.limits = host_limits(100u64)
+        let out = with_extension_host(cfg, |mut host| -> u64 {
+            host.submit(1u64, "demo", host_open())
+            let events = host_take(mut host, 1u64, 2_000u64)
+            assert events.len() == 1u64
+            0u64
+        })
+        assert out == 0u64
+        let text = sess_file_text(init_file)
+        assert text.contains("\"api\":1")
+        assert text.contains("\"heme_version\":\"9.9.9\"")
+        assert text.contains("\"extension_id\":\"demo\"")
+        assert text.contains("\"settings\":{\"token\":\"abc\"}")
+        assert text.contains("\"appearance\":\"light\"")
+        let paths = extension_paths(tmp.path(), "demo")
+        assert text.contains("\"data_dir\":\"${paths.data}\"")
+        assert text.contains("\"cache_dir\":\"${paths.cache}\"")
+        let data_ok = std.sys.Fs.exists(paths.data) catch { std.sys.IoError { .. } => false }
+        let cache_ok = std.sys.Fs.exists(paths.cache) catch { std.sys.IoError { .. } => false }
+        let log_ok = std.sys.Fs.exists(paths.log) catch { std.sys.IoError { .. } => false }
+        assert data_ok && cache_ok && log_ok
+        let missing = settings_for(Map.new<str, str>(), "demo")
+        assert missing.is_object()
+        assert std.json.encode(missing) == "{}"
+    }
+}
+
+test "host drops a reply for a closed view" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HemeMacSys, MacPlatformLive } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-host-closed-")?
+        defer { tmp.close_quiet() }
+        let script = sess_write_script(tmp.path(), "closed.sh", r#"sess_init
+while read -r line; do
+  sess_shutdown "$line"
+  id=$(sess_id "$line")
+  sess_ok '{"view":{"type":"detail","markdown":"late"}}' "$id"
+done
+"#)?
+        let _ = script
+        let manifest = host_manifest("demo", tmp.path(), "closed.sh")
+        let cfg = host_cfg(tmp.path(), [manifest], host_limits(100u64))
+        let out = with_extension_host(cfg, |mut host| -> u64 {
+            let state = LauncherState.new(Config.default(), true, .Disabled)
+            let acts = state.start_extension_command("demo", "search", "Search", .List, .Extension, "")
+            let token = 0u64
+            let req_opt: Option<ExtRequest> = .None
+            for act in move acts {
+                match move act {
+                    .SendExtRequest { token: t, req, .. } => {
+                        token = t
+                        req_opt = .Some(req)
+                    }
+                    _ => {}
+                }
+            }
+            let .Some(req) = move req_opt else {
+                assert false
+                return 0u64
+            }
+            host.submit(token, "demo", move req)
+            state.clear_extension_on_hide()
+            let events = host_take(mut host, 1u64, 2_000u64)
+            assert events.len() == 1u64
+            let ev_opt = events.try_remove(0u64)
+            let .Some(ev) = move ev_opt else {
+                assert false
+                return 0u64
+            }
+            match move ev {
+                .Replied { token: got, reply } => {
+                    assert got == token
+                    let after = state.reduce_ext_replied(got, move reply)
+                    assert after.is_empty()
+                    assert state.mode is .Search
+                }
+                .Failed { .. } => assert false
+            }
+            0u64
+        })
+        assert out == 0u64
+    }
+}
+
+test "host debounces scheduled queries per view and cancel drops them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HemeMacSys, MacPlatformLive } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-host-debounce-")?
+        defer { tmp.close_quiet() }
+        let log = "${tmp.path()}/queries.log"
+        let script = sess_write_script(tmp.path(), "debounce.sh", r#"sess_init
+while read -r line; do
+  sess_shutdown "$line"
+  id=$(sess_id "$line")
+  case "$line" in
+    *'"method":"query"'*) printf '%s\n' "$line" >> "$1" ;;
+  esac
+  sess_ok '{"view":{"type":"detail","markdown":"ok"}}' "$id"
+done
+"#)?
+        let _ = script
+        let args: Vec<str> = [log.clone()]
+        let manifest = host_manifest_args("demo", tmp.path(), "debounce.sh", move args)
+        let cfg = host_cfg(tmp.path(), [manifest], host_limits(100u64))
+        let out = with_extension_host(cfg, |mut host| -> u64 {
+            let base = 1_000_000_000u64
+            host.schedule_query(1u64, "demo", "search", "first", base)
+            host.schedule_query(2u64, "demo", "search", "second", base + 10_000_000u64)
+            assert host.scheduled_count() == 1u64
+            assert host.next_deadline_ns() == .Some(base + 90_000_000u64)
+            assert host.next_wait_ms(base + 10_000_000u64) == .Some(80u64)
+            host.flush_due(base + 89_999_999u64)
+            assert host.scheduled_count() == 1u64
+            host.flush_due(base + 90_000_000u64)
+            assert host.scheduled_count() == 0u64
+            let events = host_take(mut host, 1u64, 2_000u64)
+            assert events.len() == 1u64
+            assert host_event_token(events, 0u64) == 2u64
+            let text = sess_file_text(log)
+            assert host_count(text, "\"text\":\"second\"") == 1u64
+            assert host_count(text, "\"text\":\"first\"") == 0u64
+            host.schedule_query(3u64, "demo", "search", "third", base + 200_000_000u64)
+            assert host.scheduled_count() == 1u64
+            host.cancel_scheduled()
+            assert host.scheduled_count() == 0u64
+            host.flush_due(base + 300_000_000u64)
+            host_pause(20u64)
+            let extra = host.drain_events()
+            assert extra.is_empty()
+            0u64
+        })
+        assert out == 0u64
+    }
+}
+
+test "host shutdown stops four busy extensions in parallel within one second" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HemeMacSys, MacPlatformLive } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-host-four-busy-")?
+        defer { tmp.close_quiet() }
+        let busy = r#"echo $$ > "$1"
+sess_init
+while read -r line; do
+  sess_shutdown "$line"
+  id=$(sess_id "$line")
+  echo started > "$2"
+  while [ ! -f "$3" ]; do sleep 0.02; done
+  sess_ok '{"view":{"type":"detail","markdown":"late"}}' "$id"
+done
+"#;
+        let names: Vec<str> = ["a", "b", "c", "d"]
+        let manifests: Vec<ExtensionManifest> = Vec.new<ExtensionManifest>()
+        let pids: Vec<str> = Vec.new<str>()
+        let started: Vec<str> = Vec.new<str>()
+        for i in 0..4u64 {
+            let id = names[i].clone()
+            let script_name = "${id}.sh"
+            let written = sess_write_script(tmp.path(), script_name, busy)?
+            let _ = written
+            let pidfile = "${tmp.path()}/pid-${id}"
+            let startfile = "${tmp.path()}/started-${id}"
+            let release = "${tmp.path()}/release-${id}"
+            pids.push(pidfile.clone())
+            started.push(startfile.clone())
+            let args: Vec<str> = [pidfile.clone(), startfile.clone(), release.clone()]
+            manifests.push(host_manifest_args(id, tmp.path(), script_name, move args))
+        }
+        let cfg = host_cfg(tmp.path(), manifests, host_limits(500u64))
+        let shutdown_start = 0u64
+        let out = with_extension_host(cfg, |mut host| -> u64 {
+            for i in 0..4u64 {
+                host.submit(i + 1u64, names[i], host_open())
+            }
+            for i in 0..4u64 {
+                assert host_wait_marker(started[i], "started", 2_000u64)
+            }
+            shutdown_start = std.sys.Clock.now()
+            host.shutdown()
+            0u64
+        })
+        let elapsed = std.sys.Clock.now() - shutdown_start
+        assert out == 0u64
+        assert elapsed < 1_000_000_000u64
+        for i in 0..4u64 {
+            let pid = sess_wait_pid(pids[i], 500u64)
+            assert pid > 0u64
+            assert sess_is_gone(pid)
+        }
+    }
+}
+
+test "host fifth extension waits while all four are busy and is served when one frees" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HemeMacSys, MacPlatformLive } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-host-wait-")?
+        defer { tmp.close_quiet() }
+        let busy = r#"echo $$ > "$1"
+sess_init
+while read -r line; do
+  sess_shutdown "$line"
+  id=$(sess_id "$line")
+  echo started > "$2"
+  while [ ! -f "$3" ]; do sleep 0.02; done
+  sess_ok '{"view":{"type":"detail","markdown":"late"}}' "$id"
+done
+"#;
+        let names: Vec<str> = ["a", "b", "c", "d"]
+        let manifests: Vec<ExtensionManifest> = Vec.new<ExtensionManifest>()
+        let pids: Vec<str> = Vec.new<str>()
+        let started: Vec<str> = Vec.new<str>()
+        let releases: Vec<str> = Vec.new<str>()
+        for i in 0..4u64 {
+            let id = names[i].clone()
+            let script_name = "${id}.sh"
+            let _written = sess_write_script(tmp.path(), script_name, busy)?
+            let pidfile = "${tmp.path()}/pid-${id}"
+            let startfile = "${tmp.path()}/started-${id}"
+            let release = "${tmp.path()}/release-${id}"
+            pids.push(pidfile.clone())
+            started.push(startfile.clone())
+            releases.push(release.clone())
+            let args: Vec<str> = [pidfile.clone(), startfile.clone(), release.clone()]
+            manifests.push(host_manifest_args(id, tmp.path(), script_name, move args))
+        }
+        let quick_marker = "${tmp.path()}/started-e5"
+        let quick = sess_write_script(tmp.path(), "e5.sh", r#"echo started > "$1"
+sess_init
+while read -r line; do
+  sess_shutdown "$line"
+  id=$(sess_id "$line")
+  sess_ok '{"view":{"type":"detail","markdown":"e5"}}' "$id"
+done
+"#)?
+        let _ = quick
+        let e5_args: Vec<str> = [quick_marker.clone()]
+        manifests.push(host_manifest_args("e5", tmp.path(), "e5.sh", move e5_args))
+        let cfg = host_cfg(tmp.path(), manifests, host_limits(100u64))
+        let out = with_extension_host(cfg, |mut host| -> u64 {
+            for i in 0..4u64 {
+                host.submit(i + 1u64, names[i], host_open())
+            }
+            for i in 0..4u64 {
+                assert host_wait_marker(started[i], "started", 2_000u64)
+            }
+            host.submit(5u64, "e5", host_open())
+            host_pause(60u64)
+            let early = host.drain_events()
+            assert early.is_empty()
+            let e5_started = std.sys.Fs.exists(quick_marker) catch { std.sys.IoError { .. } => false }
+            assert !e5_started
+            let wrote = try { std.sys.write_text(releases[0u64], "go")?; true } catch { std.sys.IoError { .. } => false }
+            assert wrote
+            let events = host_take(mut host, 2u64, 3_000u64)
+            assert events.len() == 2u64
+            let saw_one = false
+            let saw_five = false
+            for ev in move events {
+                match move ev {
+                    .Replied { token, .. } => {
+                        if token == 1u64 { saw_one = true }
+                        if token == 5u64 { saw_five = true }
+                    }
+                    .Failed { .. } => assert false
+                }
+            }
+            assert saw_one && saw_five
+            let started5 = std.sys.Fs.exists(quick_marker) catch { std.sys.IoError { .. } => false }
+            assert started5
+            0u64
+        })
+        assert out == 0u64
+        for i in 0..4u64 {
+            let pid = sess_wait_pid(pids[i], 500u64)
+            assert pid > 0u64
+            assert sess_is_gone(pid)
+        }
+    }
+}
+
+test "host fifth extension evicts the least recently used idle slot" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HemeMacSys, MacPlatformLive } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-host-lru-")?
+        defer { tmp.close_quiet() }
+        let script = r#"printf 'start\n' >> "$1"
+sess_init
+while read -r line; do
+  sess_shutdown "$line"
+  id=$(sess_id "$line")
+  sess_ok '{"view":{"type":"detail","markdown":"ok"}}' "$id"
+done
+"#;
+        let names: Vec<str> = ["a", "b", "c", "d", "e"]
+        let manifests: Vec<ExtensionManifest> = Vec.new<ExtensionManifest>()
+        let markers: Vec<str> = Vec.new<str>()
+        for i in 0..5u64 {
+            let id = names[i].clone()
+            let script_name = "${id}.sh"
+            let _written = sess_write_script(tmp.path(), script_name, script)?
+            let marker = "${tmp.path()}/starts-${id}"
+            markers.push(marker.clone())
+            let args: Vec<str> = [marker.clone()]
+            manifests.push(host_manifest_args(id, tmp.path(), script_name, move args))
+        }
+        let cfg = host_cfg(tmp.path(), manifests, host_limits(100u64))
+        let out = with_extension_host(cfg, |mut host| -> u64 {
+            for i in 0..4u64 {
+                host.submit(i + 1u64, names[i], host_open())
+                let events = host_take(mut host, 1u64, 2_000u64)
+                assert events.len() == 1u64
+                assert host_event_token(events, 0u64) == i + 1u64
+            }
+            assert host_count(sess_file_text(markers[0u64]), "start") == 1u64
+            host.submit(5u64, "e", host_open())
+            let ev5 = host_take(mut host, 1u64, 2_000u64)
+            assert ev5.len() == 1u64
+            assert host_event_token(ev5, 0u64) == 5u64
+            host.submit(6u64, "a", host_open())
+            let ev6 = host_take(mut host, 1u64, 2_000u64)
+            assert ev6.len() == 1u64
+            assert host_event_token(ev6, 0u64) == 6u64
+            assert host_count(sess_file_text(markers[0u64]), "start") == 2u64
+            0u64
+        })
+        assert out == 0u64
+    }
+}
+
+test "host fast typing fifty queries leaves the slot idle and evictable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HemeMacSys, MacPlatformLive } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-host-typing-")?
+        defer { tmp.close_quiet() }
+        let pidfile = "${tmp.path()}/pid-a"
+        let startlog = "${tmp.path()}/starts-a"
+        let typing = r#"echo $$ > "$1"
+printf 'start\n' >> "$2"
+read -r init_line || exit 0
+sleep 0.04
+init_id=$(sess_id "$init_line")
+printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$init_id"
+while read -r line; do
+  sess_shutdown "$line"
+  id=$(sess_id "$line")
+  sess_ok '{"view":{"type":"detail","markdown":"newest"}}' "$id"
+done
+"#;
+        let _ = sess_write_script(tmp.path(), "a.sh", typing)?
+        let quick = r#"sess_init
+while read -r line; do
+  sess_shutdown "$line"
+  id=$(sess_id "$line")
+  sess_ok '{"view":{"type":"detail","markdown":"ok"}}' "$id"
+done
+"#;
+        let _ = sess_write_script(tmp.path(), "q.sh", quick)?
+        let a_args: Vec<str> = [pidfile.clone(), startlog.clone()]
+        let manifests: Vec<ExtensionManifest> = [
+            host_manifest_args("a", tmp.path(), "a.sh", move a_args)
+            host_manifest("b", tmp.path(), "q.sh")
+            host_manifest("c", tmp.path(), "q.sh")
+            host_manifest("d", tmp.path(), "q.sh")
+            host_manifest("e", tmp.path(), "q.sh")
+        ]
+        let cfg = host_cfg(tmp.path(), manifests, host_limits(100u64))
+        let out = with_extension_host(cfg, |mut host| -> u64 {
+            for i in 1..=50u64 {
+                let text = "q${i}"
+                host.submit(i, "a", host_query(text))
+            }
+            let events = host_take(mut host, 1u64, 3_000u64)
+            assert events.len() == 1u64
+            assert host_event_token(events, 0u64) == 50u64
+            let names: Vec<str> = ["b", "c", "d"]
+            for i in 0..3u64 {
+                host.submit(51u64 + i, names[i], host_open())
+                let ev = host_take(mut host, 1u64, 2_000u64)
+                assert ev.len() == 1u64
+                assert host_event_token(ev, 0u64) == 51u64 + i
+            }
+            host.submit(54u64, "e", host_open())
+            let eve = host_take(mut host, 1u64, 2_000u64)
+            assert eve.len() == 1u64
+            assert host_event_token(eve, 0u64) == 54u64
+            let pid = sess_wait_pid(pidfile, 1_000u64)
+            assert pid > 0u64
+            assert sess_wait_gone(pid, 1_000u64)
+            0u64
+        })
+        assert out == 0u64
+    }
+}
+
+test "host extension that dies instantly ten times does not hot loop" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HemeMacSys, MacPlatformLive } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-host-dies-")?
+        defer { tmp.close_quiet() }
+        let count_file = "${tmp.path()}/runs.log"
+        let _ = sess_write_script(tmp.path(), "dead.sh", r#"printf 'run\n' >> "$1"
+exit 1
+"#)?
+        let args: Vec<str> = [count_file.clone()]
+        let manifest = host_manifest_args("dead", tmp.path(), "dead.sh", move args)
+        let cfg = host_cfg(tmp.path(), [manifest], host_limits(100u64))
+        let out = with_extension_host(cfg, |mut host| -> u64 {
+            for i in 1..=10u64 {
+                host.submit(i, "dead", host_open())
+                let events = host_take(mut host, 1u64, 2_000u64)
+                assert events.len() == 1u64
+                match events[0u64] {
+                    .Failed { token, reason, .. } => {
+                        assert token == i
+                        assert !reason.is_empty()
+                    }
+                    .Replied { .. } => assert false
+                }
+            }
+            host_pause(150u64)
+            let extra = host.drain_events()
+            assert extra.is_empty()
+            0u64
+        })
+        assert out == 0u64
+        assert host_count(sess_file_text(count_file), "run") == 10u64
+    }
+}
+
+test "host stop extension fails its outstanding request and frees the child" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HemeMacSys, MacPlatformLive } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-host-stop-")?
+        defer { tmp.close_quiet() }
+        let pidfile = "${tmp.path()}/pid"
+        let startfile = "${tmp.path()}/started"
+        let release = "${tmp.path()}/release"
+        let script = r#"echo $$ > "$1"
+sess_init
+while read -r line; do
+  sess_shutdown "$line"
+  id=$(sess_id "$line")
+  echo started > "$2"
+  while [ ! -f "$3" ]; do sleep 0.02; done
+  sess_ok '{"view":{"type":"detail","markdown":"late"}}' "$id"
+done
+"#;
+        let _ = sess_write_script(tmp.path(), "demo.sh", script)?
+        let args: Vec<str> = [pidfile.clone(), startfile.clone(), release.clone()]
+        let manifest = host_manifest_args("demo", tmp.path(), "demo.sh", move args)
+        let cfg = host_cfg(tmp.path(), [manifest], host_limits(100u64))
+        let out = with_extension_host(cfg, |mut host| -> u64 {
+            host.submit(1u64, "demo", host_open())
+            assert host_wait_marker(startfile, "started", 2_000u64)
+            let pid = sess_wait_pid(pidfile, 1_000u64)
+            assert pid > 0u64
+            host.stop_extension("demo")
+            let events = host_take(mut host, 1u64, 2_000u64)
+            assert events.len() == 1u64
+            match events[0u64] {
+                .Failed { token, reason, .. } => {
+                    assert token == 1u64
+                    assert reason == EXTENSION_STOPPED_REASON
+                }
+                .Replied { .. } => assert false
+            }
+            assert sess_wait_gone(pid, 1_000u64)
+            let wrote = try { std.sys.write_text(release, "go")?; true } catch { std.sys.IoError { .. } => false }
+            assert wrote
+            host.submit(2u64, "demo", host_open())
+            let again = host_take(mut host, 1u64, 2_000u64)
+            assert again.len() == 1u64
+            assert host_event_token(again, 0u64) == 2u64
+            0u64
+        })
+        assert out == 0u64
+    }
+}
+
+test "wake pipe survives many signals without being drained" {
+    provide { HemeMacSys, MacPlatformLive } {
+        let pipe_opt = MacPlatform.pipe_create()
+        assert pipe_opt is .Some(_)
+        let .Some((rd, wr)) = pipe_opt else {
+            return
+        }
+        for _ in 0..20_000u64 {
+            MacPlatform.pipe_notify(wr)
+        }
+        MacPlatform.pipe_drain(rd)
+        MacPlatform.pipe_notify(wr)
+        MacPlatform.pipe_drain(rd)
+        provide { SessionWake.Pipe(wr) } {
+            for _ in 0..20_000u64 {
+                SessionWake.wake()
+            }
+        }
+        MacPlatform.pipe_drain(rd)
+        MacPlatform.pipe_close(rd)
+        MacPlatform.pipe_close(wr)
+    }
+}
+test "host runs no login shell until needed and discovers path once across slots" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, MacPlatformLive } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-host-path-")?
+        defer { tmp.close_quiet() }
+        let shell_hits = "${tmp.path()}/shell-hits"
+        let shell_body = "printf 'hit\\n' >> '${shell_hits}'\nprintf '__heme_path_begin_5d8c1a__/usr/bin:/bin__heme_path_end_5d8c1a__'\n"
+        let shell = sess_write_script(tmp.path(), "fake-shell", shell_body)?
+        std.sys.Env.Test.set("SHELL", shell)
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        std.sys.Env.Test.set("HOME", tmp.path())
+        std.sys.Env.Test.set("USER", "tester")
+        let quick = r#"sess_init
+while read -r line; do
+  sess_shutdown "$line"
+  id=$(sess_id "$line")
+  sess_ok '{"view":{"type":"detail","markdown":"ok"}}' "$id"
+done
+"#;
+        let _ = sess_write_script(tmp.path(), "a.sh", quick)?
+        let _ = sess_write_script(tmp.path(), "b.sh", quick)?
+        let ma = host_manifest("a", tmp.path(), "a.sh")
+        let mb = host_manifest("b", tmp.path(), "b.sh")
+        let cfg = host_cfg(tmp.path(), [ma, mb], host_limits(100u64))
+        let out = with_extension_host(cfg, |mut host| -> u64 {
+            host_pause(30u64)
+            let hit = std.sys.Fs.exists(shell_hits) catch { std.sys.IoError { .. } => false }
+            assert !hit
+            host.submit(1u64, "a", host_open())
+            host.submit(2u64, "b", host_open())
+            let events = host_take(mut host, 2u64, 2_000u64)
+            assert events.len() == 2u64
+            0u64
+        })
+        assert out == 0u64
+        assert host_count(sess_file_text(shell_hits), "hit") == 1u64
+    }
+}
+
+test "host launch error becomes a failed event with its message" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, MacPlatformLive } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-host-launch-err-")?
+        defer { tmp.close_quiet() }
+        let shell_hits = "${tmp.path()}/shell-hits"
+        let shell_body = "printf 'hit\\n' >> '${shell_hits}'\nprintf '__heme_path_begin_5d8c1a__/nonexistent__heme_path_end_5d8c1a__'\n"
+        let shell = sess_write_script(tmp.path(), "fake-shell", shell_body)?
+        std.sys.Env.Test.set("SHELL", shell)
+        std.sys.Env.Test.set("PATH", "/nonexistent")
+        std.sys.Env.Test.set("HOME", tmp.path())
+        std.sys.Env.Test.set("USER", "tester")
+        let manifest = ExtensionManifest {
+            id: "ts"
+            name: "TS"
+            description: ""
+            icon: .Symbol("star")
+            runtime: .TypeScript
+            engine: .Bun
+            entry: "main.ts"
+            args: []
+            build: ""
+            commands: []
+            dir: tmp.path()
+        }
+        let cfg = host_cfg(tmp.path(), [manifest], host_limits(100u64))
+        let out = with_extension_host(cfg, |mut host| -> u64 {
+            host.submit(1u64, "ts", host_open())
+            let events = host_take(mut host, 1u64, 2_000u64)
+            assert events.len() == 1u64
+            match events[0u64] {
+                .Failed { token, reason, .. } => {
+                    assert token == 1u64
+                    assert reason.contains("needs Bun")
+                }
+                .Replied { .. } => assert false
+            }
+            0u64
+        })
+        assert out == 0u64
+        assert host_count(sess_file_text(shell_hits), "hit") == 1u64
+    }
+}

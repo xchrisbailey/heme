@@ -190,7 +190,10 @@ priv fn engine_order(choice: EngineChoice) -> Vec<EngineKind> {
 }
 
 pub fn child_env(path: str) -> Vec<str> needs { std.sys.Env } {
-    let pairs = std.sys.Env.vars()
+    child_env_with(std.sys.Env.vars(), path)
+}
+
+pub fn child_env_with(pairs: Vec<(str, str)>, path: str) -> Vec<str> {
     let out: Vec<str> = Vec.with_capacity(pairs.len() + 1u64)
     let replaced = false
     for pair in pairs {
@@ -360,12 +363,18 @@ pub fn resolve_launch(manifest: ExtensionManifest, path: str) -> LaunchSpec need
     resolve_launch_within(manifest, path, ENGINE_PROBE_TIMEOUT_NS)?
 }
 
-pub fn discover_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    discover_path_within(ENGINE_PROBE_TIMEOUT_NS)
+pub fn discover_path_with(shell: Option<str>, env_path: Option<str>, home: str, user: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    discover_path_with_timeout(ENGINE_PROBE_TIMEOUT_NS, shell, env_path, home, user)
 }
 
-priv fn discover_path_within(timeout_ns: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    let shell = choose_shell(std.sys.Env.var("SHELL"))
+priv fn discover_path_with_timeout(
+    timeout_ns: u64,
+    shell_in: Option<str>,
+    env_path_in: Option<str>,
+    home: str,
+    user: str,
+) -> str needs { std.sys.Fs, std.sys.Process } {
+    let shell = choose_shell(shell_in)
     let shell_exists_opt: Option<bool> = try {
         .Some(std.sys.Fs.exists(shell)?)
     } catch {
@@ -383,15 +392,27 @@ priv fn discover_path_within(timeout_ns: u64) -> str needs { std.sys.Env, std.sy
         .Some(out) => extract_between_markers(out.stdout, RUNTIME_PATH_BEGIN, RUNTIME_PATH_END)
         .None => .None
     }
-    let raw_path: str = match discovered {
+    let fallback: str = match env_path_in {
+        .Some(p) => p.clone()
+        .None => ""
+    }
+    let raw_path: str = match move discovered {
         .Some(found) => if found.is_empty() {
-            std.sys.Env.var("PATH") ?? ""
+            fallback
         } else {
             found
         }
-        .None => std.sys.Env.var("PATH") ?? ""
+        .None => fallback
     }
-    let home = std.sys.Env.var("HOME") ?? ""
-    let user = std.sys.Env.var("USER") ?? ""
     merge_path(raw_path, home, user)
+}
+
+priv fn discover_path_within(timeout_ns: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    discover_path_with_timeout(
+        timeout_ns,
+        std.sys.Env.var("SHELL"),
+        std.sys.Env.var("PATH"),
+        std.sys.Env.var("HOME") ?? "",
+        std.sys.Env.var("USER") ?? "",
+    )
 }

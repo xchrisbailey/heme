@@ -54,4 +54,10 @@ size_t   heme_mac_app_version(uint8_t *out_buf, size_t out_cap);
 size_t   heme_mac_info_string(const uint8_t *key, size_t key_len,
                               uint8_t *out_buf, size_t out_cap);
 
+// Self-pipe wakeup helpers: both ends are non-blocking and close-on-exec.
+int32_t  heme_mac_pipe_create(int32_t *out_rd, int32_t *out_wr);
+void     heme_mac_pipe_notify(int32_t wr_fd);
+void     heme_mac_pipe_drain(int32_t rd_fd);
+void     heme_mac_pipe_close(int32_t fd);
+
 #endif

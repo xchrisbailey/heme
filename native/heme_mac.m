@@ -415,6 +415,70 @@ static bool set_nonblock_cloexec(int fd) {
     return true;
 }
 
+int32_t heme_mac_pipe_create(int32_t *out_rd, int32_t *out_wr) {
+    if (out_rd) {
+        *out_rd = -1;
+    }
+    if (out_wr) {
+        *out_wr = -1;
+    }
+    if (!out_rd || !out_wr) {
+        return -1;
+    }
+    int fds[2] = { -1, -1 };
+    if (pipe(fds) != 0) {
+        return -1;
+    }
+    if (!set_nonblock_cloexec(fds[0]) || !set_nonblock_cloexec(fds[1])) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    *out_rd = fds[0];
+    *out_wr = fds[1];
+    return 0;
+}
+
+void heme_mac_pipe_notify(int32_t wr_fd) {
+    if (wr_fd < 0) {
+        return;
+    }
+    uint8_t byte = 1u;
+    for (;;) {
+        ssize_t rc = write(wr_fd, &byte, 1u);
+        if (rc >= 0) {
+            return;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        // EAGAIN means the pipe is already readable; one pending wake is enough.
+        return;
+    }
+}
+
+void heme_mac_pipe_drain(int32_t rd_fd) {
+    if (rd_fd < 0) {
+        return;
+    }
+    uint8_t buf[256];
+    for (;;) {
+        ssize_t n = read(rd_fd, buf, sizeof(buf));
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+    }
+}
+
+void heme_mac_pipe_close(int32_t fd) {
+    if (fd >= 0) {
+        close(fd);
+    }
+}
+
 uint64_t heme_mac_watch_start(const uint8_t *paths_nul, size_t len, int32_t *out_pipe_fd) {
     if (out_pipe_fd) {
         *out_pipe_fd = -1;

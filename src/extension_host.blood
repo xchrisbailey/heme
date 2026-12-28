@@ -1,0 +1,1188 @@
+namespace heme
+
+pub const EXTENSION_SLOTS: u64 = 4u64;
+pub const EXTENSION_STOPPED_REASON: str = "The extension was stopped";
+pub const EXTENSION_QUERY_DEBOUNCE_NS: u64 = 80_000_000u64;
+
+/// Wakes the host's event loop by writing a byte to its self-pipe.
+pub layer SessionWake.Pipe(wr_fd: i32): SessionWake needs { MacPlatform } {
+    fn wake() {
+        if wr_fd >= 0 {
+            MacPlatform.pipe_notify(wr_fd)
+        }
+    }
+}
+
+pub struct HostConfig {
+    pub manifests: Vec<ExtensionManifest>
+    pub settings: Map<str, str>
+    pub heme_version: str
+    pub appearance: str
+    pub home: str
+    pub limits: SessionLimits
+}
+
+pub fn HostConfig.new(
+    manifests: Vec<ExtensionManifest>,
+    settings: Map<str, str>,
+    heme_version: str,
+    appearance: str,
+    home: str,
+) -> HostConfig {
+    HostConfig {
+        manifests: duplicate_extension_manifests(manifests)
+        settings: duplicate_settings(settings)
+        heme_version: heme_version.clone()
+        appearance: appearance.clone()
+        home: home.clone()
+        limits: SessionLimits.standard()
+    }
+}
+
+pub fn duplicate_extension_manifests(manifests: Vec<ExtensionManifest>) -> Vec<ExtensionManifest> {
+    let out: Vec<ExtensionManifest> = Vec.with_capacity(manifests.len())
+    for i in 0..manifests.len() {
+        out.push(duplicate_extension_manifest(manifests[i]))
+    }
+    move out
+}
+
+priv fn duplicate_icon(icon: ExtIcon) -> ExtIcon {
+    match icon {
+        .Symbol(name) => .Symbol(name.clone())
+        .File(path) => .File(path.clone())
+        .Emoji(text) => .Emoji(text.clone())
+    }
+}
+
+priv fn duplicate_command(cmd: CommandSpec) -> CommandSpec {
+    CommandSpec {
+        id: cmd.id.clone()
+        title: cmd.title.clone()
+        subtitle: cmd.subtitle.clone()
+        keyword: cmd.keyword.clone()
+        icon: duplicate_icon(cmd.icon)
+        view: cmd.view
+        filter: cmd.filter
+    }
+}
+
+pub fn duplicate_extension_manifest(m: ExtensionManifest) -> ExtensionManifest {
+    let commands: Vec<CommandSpec> = Vec.with_capacity(m.commands.len())
+    for i in 0..m.commands.len() {
+        commands.push(duplicate_command(m.commands[i]))
+    }
+    ExtensionManifest {
+        id: m.id.clone()
+        name: m.name.clone()
+        description: m.description.clone()
+        icon: duplicate_icon(m.icon)
+        runtime: m.runtime
+        engine: m.engine
+        entry: m.entry.clone()
+        args: m.args.clone()
+        build: m.build.clone()
+        commands: move commands
+        dir: m.dir.clone()
+    }
+}
+
+priv fn duplicate_settings(settings: Map<str, str>) -> Map<str, str> {
+    let out = Map.new<str, str>()
+    for key in settings.keys() {
+        match settings.get_view(key) {
+            .Some(value) => out.insert(key.clone(), value.to_owned())
+            .None => {}
+        }
+    }
+    move out
+}
+
+pub enum HostEvent {
+    Replied { pub token: u64, pub reply: ExtReply }
+    Failed { pub token: u64, pub reason: str, pub log_tail: str }
+}
+
+@derive(Copy, Eq)
+pub enum SlotState {
+    Empty
+    Idle { pub last_used: u64 }
+    Busy { pub in_flight: u64 }
+    Stopping
+}
+
+@derive(Copy)
+priv struct SlotToken {
+    token: u64
+    is_query: bool
+    seq: u64
+}
+
+pub struct HostSlot {
+    pub ext_id: str
+    pub state: SlotState
+    priv tokens: Vec<SlotToken>
+}
+
+pub struct WaitingRequest {
+    pub token: u64
+    pub ext_id: str
+    pub req: ExtRequest
+    priv seq: u64
+}
+
+pub enum SlotDecision {
+    Send { pub slot: u64, pub token: u64, pub ext_id: str, pub req: ExtRequest }
+    StopThenStart { pub slot: u64 }
+    Stop { pub slot: u64 }
+    Wait
+}
+
+pub struct SlotStopOutcome {
+    pub failed_tokens: Vec<u64>
+    pub decisions: Vec<SlotDecision>
+}
+
+pub struct StopExtensionOutcome {
+    pub failed_tokens: Vec<u64>
+    pub decisions: Vec<SlotDecision>
+}
+
+pub struct SlotTable {
+    pub slots: Vec<HostSlot>
+    pub waiting: Vec<WaitingRequest>
+    priv next_seq: u64
+}
+
+pub fn SlotTable.new() -> SlotTable {
+    let slots: Vec<HostSlot> = Vec.with_capacity(EXTENSION_SLOTS)
+    for _ in 0..EXTENSION_SLOTS {
+        slots.push(HostSlot {
+            ext_id: ""
+            state: .Empty
+            tokens: Vec.new<SlotToken>()
+        })
+    }
+    SlotTable {
+        slots: move slots
+        waiting: Vec.new<WaitingRequest>()
+        next_seq: 0u64
+    }
+}
+
+pub fn SlotTable.slot_count(t: SlotTable) -> u64 {
+    t.slots.len()
+}
+
+pub fn SlotTable.state(t: SlotTable, ix: u64) -> SlotState {
+    t.slots[ix].state
+}
+
+pub fn SlotTable.ext_id(t: SlotTable, ix: u64) -> str {
+    t.slots[ix].ext_id.clone()
+}
+
+pub fn SlotTable.waiting_len(t: SlotTable) -> u64 {
+    t.waiting.len()
+}
+
+pub fn SlotTable.in_flight(t: SlotTable, ix: u64) -> u64 {
+    t.slots[ix].tokens.len()
+}
+
+priv fn host_req_is_query(req: ExtRequest) -> bool {
+    match req {
+        .Query { .. } => true
+        _ => false
+    }
+}
+
+priv fn SlotTable.find_live(t: SlotTable, ext_id: str) -> Option<u64> {
+    for i in 0..t.slots.len() {
+        let slot = t.slots[i]
+        if slot.ext_id == ext_id && (slot.state is .Idle { .. } || slot.state is .Busy { .. }) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn SlotTable.has_waiting_for(t: SlotTable, ext_id: str) -> bool {
+    for i in 0..t.waiting.len() {
+        if t.waiting[i].ext_id == ext_id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn SlotTable.find_empty(t: SlotTable) -> Option<u64> {
+    for i in 0..t.slots.len() {
+        if t.slots[i].state is .Empty {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn SlotTable.has_stopping(t: SlotTable) -> bool {
+    for i in 0..t.slots.len() {
+        if t.slots[i].state is .Stopping {
+            return true
+        }
+    }
+    false
+}
+
+priv fn SlotTable.find_lru_idle(t: SlotTable) -> Option<u64> {
+    let found: Option<u64> = .None
+    let best: u64 = 0u64
+    for i in 0..t.slots.len() {
+        if t.slots[i].state is .Idle { last_used } {
+            match found {
+                .Some(_) => {
+                    if last_used < best {
+                        found = .Some(i)
+                        best = last_used
+                    }
+                }
+                .None => {
+                    found = .Some(i)
+                    best = last_used
+                }
+            }
+        }
+    }
+    move found
+}
+
+priv fn SlotTable.add_token(mut t: SlotTable, slot_ix: u64, token: u64, is_query: bool, seq: u64) {
+    t.slots[slot_ix].tokens.push(SlotToken { token, is_query, seq })
+    let count = t.slots[slot_ix].tokens.len()
+    t.slots[slot_ix].state = .Busy { in_flight: count }
+}
+
+priv fn SlotTable.enqueue_waiting(mut t: SlotTable, token: u64, ext_id: str, move req: ExtRequest, seq: u64) {
+    let is_query = host_req_is_query(req)
+    let last_ix: Option<u64> = .None
+    for i in 0..t.waiting.len() {
+        if t.waiting[i].ext_id == ext_id {
+            last_ix = .Some(i)
+        }
+    }
+    if is_query {
+        if last_ix is .Some(ix) && host_req_is_query(t.waiting[ix].req) {
+            t.waiting[ix].token = token
+            t.waiting[ix].req = move req
+            t.waiting[ix].seq = seq
+            return
+        }
+    }
+    t.waiting.push(WaitingRequest { token, ext_id: ext_id.clone(), req, seq })
+}
+
+priv fn SlotTable.pop_waiting(mut t: SlotTable) -> Option<WaitingRequest> {
+    let got = t.waiting.try_remove(0u64)
+    let .Some(w) = move got else { return .None }
+    .Some(move w)
+}
+
+priv fn SlotTable.drain(mut t: SlotTable, now: u64) -> Vec<SlotDecision> {
+    let out: Vec<SlotDecision> = []
+    while !t.waiting.is_empty() {
+        let front_ext = t.waiting[0u64].ext_id.clone()
+        let live_opt = t.find_live(front_ext)
+        if live_opt is .Some(ix) {
+            let w_opt = t.pop_waiting()
+            let .Some(w) = move w_opt else { break }
+            let WaitingRequest { token, ext_id: w_ext, req, seq } = move w
+            let is_query = host_req_is_query(req)
+            t.add_token(ix, token, is_query, seq)
+            out.push(.Send { slot: ix, token, ext_id: w_ext.clone(), req })
+            continue
+        }
+        let empty_opt = t.find_empty()
+        if empty_opt is .Some(ix) {
+            let w_opt = t.pop_waiting()
+            let .Some(w) = move w_opt else { break }
+            let WaitingRequest { token, ext_id: w_ext, req, seq } = move w
+            let is_query = host_req_is_query(req)
+            t.slots[ix].ext_id = w_ext.clone()
+            t.slots[ix].tokens.clear()
+            t.add_token(ix, token, is_query, seq)
+            out.push(.Send { slot: ix, token, ext_id: w_ext.clone(), req })
+            continue
+        }
+        if t.has_stopping() {
+            break
+        }
+        let lru_opt = t.find_lru_idle()
+        if lru_opt is .Some(ix) {
+            t.slots[ix].state = .Stopping
+            out.push(.StopThenStart { slot: ix })
+            break
+        }
+        break
+    }
+    if out.is_empty() && !t.waiting.is_empty() {
+        out.push(.Wait)
+    }
+    move out
+}
+
+pub fn SlotTable.arrive(mut t: SlotTable, token: u64, ext_id: str, move req: ExtRequest, now: u64) -> Vec<SlotDecision> {
+    t.next_seq += 1u64
+    let seq = t.next_seq
+    let is_query = host_req_is_query(req)
+    let live_opt = t.find_live(ext_id)
+    if live_opt is .Some(ix) && !t.has_waiting_for(ext_id) {
+        t.add_token(ix, token, is_query, seq)
+        let out: Vec<SlotDecision> = [.Send {
+            slot: ix
+            token
+            ext_id: ext_id.clone()
+            req
+        }]
+        return move out
+    }
+    t.enqueue_waiting(token, ext_id, move req, seq)
+    t.drain(now)
+}
+
+pub fn SlotTable.finish_token(mut t: SlotTable, token: u64, now: u64) -> Vec<SlotDecision> {
+    let slot_ix_opt: Option<u64> = .None
+    let token_seq = 0u64
+    let token_is_query = false
+    for i in 0..t.slots.len() {
+        for j in 0..t.slots[i].tokens.len() {
+            if t.slots[i].tokens[j].token == token {
+                slot_ix_opt = .Some(i)
+                token_seq = t.slots[i].tokens[j].seq
+                token_is_query = t.slots[i].tokens[j].is_query
+                break
+            }
+        }
+        if slot_ix_opt is .Some(_) {
+            break
+        }
+    }
+    let .Some(ix) = slot_ix_opt else {
+        return []
+    }
+    // Session cancels superseded queries without an event; a newer query's answer retires them too.
+    let kept: Vec<SlotToken> = Vec.new<SlotToken>()
+    for j in 0..t.slots[ix].tokens.len() {
+        let item = t.slots[ix].tokens[j]
+        if item.token == token {
+            continue
+        }
+        if token_is_query && item.is_query && item.seq < token_seq {
+            continue
+        }
+        kept.push(item)
+    }
+    let _old = std.mem.replace(mut t.slots[ix].tokens, move kept)
+    if t.slots[ix].state is .Stopping {
+        return []
+    }
+    let remaining = t.slots[ix].tokens.len()
+    if remaining == 0u64 {
+        t.slots[ix].state = .Idle { last_used: now }
+    } else {
+        t.slots[ix].state = .Busy { in_flight: remaining }
+    }
+    t.drain(now)
+}
+
+pub fn SlotTable.slot_life_stopped(mut t: SlotTable, slot_ix: u64, now: u64) -> SlotStopOutcome {
+    let failed: Vec<u64> = Vec.new<u64>()
+    let slot_state = t.slots[slot_ix].state
+    if slot_state is .Stopping {
+        for j in 0..t.slots[slot_ix].tokens.len() {
+            failed.push(t.slots[slot_ix].tokens[j].token)
+        }
+        t.slots[slot_ix].tokens.clear()
+        t.slots[slot_ix].ext_id = ""
+        t.slots[slot_ix].state = .Empty
+    } else if slot_state is .Busy { .. } {
+        if t.slots[slot_ix].tokens.is_empty() {
+            t.slots[slot_ix].ext_id = ""
+            t.slots[slot_ix].state = .Empty
+        } else {
+            return SlotStopOutcome { failed_tokens: move failed, decisions: [] }
+        }
+    } else if slot_state is .Idle { .. } {
+        t.slots[slot_ix].ext_id = ""
+        t.slots[slot_ix].state = .Empty
+    }
+    let decisions = t.drain(now)
+    SlotStopOutcome { failed_tokens: move failed, decisions }
+}
+
+pub fn SlotTable.stop_extension(mut t: SlotTable, ext_id: str, now: u64) -> StopExtensionOutcome {
+    let _ = now
+    let failed: Vec<u64> = Vec.new<u64>()
+    let kept: Vec<WaitingRequest> = Vec.new<WaitingRequest>()
+    while !t.waiting.is_empty() {
+        let item = t.waiting.try_remove(0u64)
+        let .Some(w) = move item else { break }
+        if w.ext_id == ext_id {
+            failed.push(w.token)
+        } else {
+            kept.push(move w)
+        }
+    }
+    let _old = std.mem.replace(mut t.waiting, move kept)
+    let decisions: Vec<SlotDecision> = []
+    for i in 0..t.slots.len() {
+        let slot = t.slots[i]
+        if slot.ext_id == ext_id && (slot.state is .Idle { .. } || slot.state is .Busy { .. }) {
+            t.slots[i].state = .Stopping
+            decisions.push(.Stop { slot: i })
+        }
+    }
+    StopExtensionOutcome { failed_tokens: move failed, decisions }
+}
+
+priv struct SlotAssignment {
+    ext_id: str
+    manifest: Option<ExtensionManifest>
+}
+
+priv struct HostWorkerEvent {
+    slot: u64
+    event: SessionEvent
+}
+
+pub struct ScheduledQuery {
+    pub token: u64
+    pub ext_id: str
+    pub command_id: str
+    pub text: str
+    pub deadline_ns: u64
+}
+
+pub linear struct ExtensionHost {
+    priv cmd0: std.sync.Sink<SessionCmd>
+    priv cmd1: std.sync.Sink<SessionCmd>
+    priv cmd2: std.sync.Sink<SessionCmd>
+    priv cmd3: std.sync.Sink<SessionCmd>
+    priv events: std.sync.Channel<HostWorkerEvent>
+    priv assignments: std.sync.Shared<std.sync.Mutex<Vec<SlotAssignment>>>
+    priv shutdown_flag: std.sync.Shared<std.sync.Atomic<u64>>
+    priv table: SlotTable
+    priv manifests: Vec<ExtensionManifest>
+    priv queued: Vec<HostEvent>
+    priv scheduled: Vec<ScheduledQuery>
+    priv tick: u64
+    priv wake_rd: i32
+    priv wake_wr: i32
+    priv closed: bool
+}
+
+pub fn ExtensionHost.wake_fd(h: ExtensionHost) -> i32 {
+    h.wake_rd
+}
+
+pub fn ExtensionHost.ack_wake(h: ExtensionHost) needs { MacPlatform } {
+    if h.wake_rd >= 0 {
+        MacPlatform.pipe_drain(h.wake_rd)
+    }
+}
+
+pub fn ExtensionHost.scheduled_count(h: ExtensionHost) -> u64 {
+    h.scheduled.len()
+}
+
+pub fn ExtensionHost.cancel_scheduled(mut h: ExtensionHost) {
+    h.scheduled.clear()
+}
+
+pub fn ExtensionHost.schedule_query(
+    mut h: ExtensionHost,
+    token: u64,
+    ext_id: str,
+    command_id: str,
+    text: str,
+    now_ns: u64,
+) {
+    let deadline = now_ns + EXTENSION_QUERY_DEBOUNCE_NS
+    for i in 0..h.scheduled.len() {
+        if h.scheduled[i].ext_id == ext_id && h.scheduled[i].command_id == command_id {
+            h.scheduled[i].token = token
+            h.scheduled[i].text = text.clone()
+            h.scheduled[i].deadline_ns = deadline
+            return
+        }
+    }
+    h.scheduled.push(ScheduledQuery {
+        token
+        ext_id: ext_id.clone()
+        command_id: command_id.clone()
+        text: text.clone()
+        deadline_ns: deadline
+    })
+}
+
+pub fn ExtensionHost.next_deadline_ns(h: ExtensionHost) -> Option<u64> {
+    let earliest: Option<u64> = .None
+    for i in 0..h.scheduled.len() {
+        let d = h.scheduled[i].deadline_ns
+        match earliest {
+            .Some(cur) => {
+                if d < cur {
+                    earliest = .Some(d)
+                }
+            }
+            .None => earliest = .Some(d)
+        }
+    }
+    move earliest
+}
+
+pub fn ExtensionHost.next_wait_ms(h: ExtensionHost, now_ns: u64) -> Option<u64> {
+    let deadline_opt = h.next_deadline_ns()
+    let .Some(deadline) = deadline_opt else { return .None }
+    if deadline <= now_ns {
+        return .Some(0u64)
+    }
+    let rem = deadline - now_ns
+    let ms = (rem - 1u64) / 1_000_000u64 + 1u64
+    .Some(ms)
+}
+
+pub fn ExtensionHost.flush_due(mut h: ExtensionHost, now_ns: u64) needs { MacPlatform } {
+    if h.scheduled.is_empty() {
+        return
+    }
+    let due: Vec<ScheduledQuery> = Vec.new<ScheduledQuery>()
+    let keep: Vec<ScheduledQuery> = Vec.new<ScheduledQuery>()
+    while !h.scheduled.is_empty() {
+        let item = h.scheduled.try_remove(0u64)
+        let .Some(q) = move item else { break }
+        if q.deadline_ns <= now_ns {
+            due.push(move q)
+        } else {
+            keep.push(move q)
+        }
+    }
+    let _old = std.mem.replace(mut h.scheduled, move keep)
+    while !due.is_empty() {
+        let item = due.try_remove(0u64)
+        let .Some(q) = move item else { break }
+        let token = q.token
+        let ext_id = q.ext_id.clone()
+        let command = q.command_id.clone()
+        let text = q.text.clone()
+        h.submit(token, ext_id, .Query { command, text })
+    }
+}
+
+pub fn ExtensionHost.set_extensions(mut h: ExtensionHost, manifests: Vec<ExtensionManifest>) {
+    let _old = std.mem.replace(mut h.manifests, duplicate_extension_manifests(manifests))
+}
+
+priv fn host_wake(h: ExtensionHost) needs { MacPlatform } {
+    if h.wake_wr >= 0 {
+        MacPlatform.pipe_notify(h.wake_wr)
+    }
+}
+
+priv fn find_manifest_ix(manifests: Vec<ExtensionManifest>, ext_id: str) -> Option<u64> {
+    for i in 0..manifests.len() {
+        if manifests[i].id == ext_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ExtensionHost.submit(
+    mut h: ExtensionHost,
+    token: u64,
+    ext_id: str,
+    move req: ExtRequest,
+) needs { MacPlatform } {
+    if h.closed {
+        return
+    }
+    let manifest_ix = find_manifest_ix(h.manifests, ext_id)
+    if manifest_ix is .None {
+        h.queued.push(.Failed {
+            token
+            reason: "Extension '${ext_id}' is not available"
+            log_tail: ""
+        })
+        host_wake(h)
+        return
+    }
+    h.tick += 1u64
+    let now = h.tick
+    let decisions = h.table.arrive(token, ext_id, move req, now)
+    let before = h.queued.len()
+    let extra = apply_decisions(mut h, move decisions)
+    for ev in move extra {
+        h.queued.push(move ev)
+    }
+    if h.queued.len() > before {
+        host_wake(h)
+    }
+}
+
+pub fn ExtensionHost.stop_extension(mut h: ExtensionHost, ext_id: str) needs { MacPlatform } {
+    if h.closed {
+        return
+    }
+    h.tick += 1u64
+    let now = h.tick
+    let before = h.queued.len()
+    let outcome = h.table.stop_extension(ext_id, now)
+    for tok in move outcome.failed_tokens {
+        h.queued.push(.Failed { token: tok, reason: EXTENSION_STOPPED_REASON.clone(), log_tail: "" })
+    }
+    let extra = apply_decisions(mut h, move outcome.decisions)
+    for ev in move extra {
+        h.queued.push(move ev)
+    }
+    if h.queued.len() > before {
+        host_wake(h)
+    }
+}
+
+priv fn send_slot_cmd(mut h: ExtensionHost, slot: u64, move cmd: SessionCmd) {
+    match slot {
+        0u64 => { let _ = h.cmd0.send(move cmd) }
+        1u64 => { let _ = h.cmd1.send(move cmd) }
+        2u64 => { let _ = h.cmd2.send(move cmd) }
+        _ => { let _ = h.cmd3.send(move cmd) }
+    }
+}
+
+priv fn set_assignment(mut h: ExtensionHost, slot: u64, ext_id: str, move manifest: ExtensionManifest) {
+    let snap = SlotAssignment { ext_id: ext_id.clone(), manifest: .Some(manifest) }
+    h.assignments.with_mutex(|mut list| -> () {
+        let need = slot + 1u64
+        if list.len() < need {
+            list.reserve(need - list.len())
+            while list.len() < need {
+                list.push(SlotAssignment { ext_id: "", manifest: .None })
+            }
+        }
+        list[slot] = move snap
+    })
+}
+
+priv fn apply_decisions(mut h: ExtensionHost, move decisions: Vec<SlotDecision>) -> Vec<HostEvent> {
+    let out: Vec<HostEvent> = []
+    let work = decisions
+    while !work.is_empty() {
+        let item = work.try_remove(0u64)
+        let .Some(decision) = move item else { break }
+        match move decision {
+            .Send { slot, token, ext_id, req } => {
+                let manifest_ix = find_manifest_ix(h.manifests, ext_id)
+                if manifest_ix is .None {
+                    h.tick += 1u64
+                    let now = h.tick
+                    let next = h.table.finish_token(token, now)
+                    out.push(.Failed {
+                        token
+                        reason: "Extension '${ext_id}' is not available"
+                        log_tail: ""
+                    })
+                    for d in move next {
+                        work.push(move d)
+                    }
+                    continue
+                }
+                let .Some(ix) = manifest_ix else { continue }
+                let snap = duplicate_extension_manifest(h.manifests[ix])
+                set_assignment(mut h, slot, ext_id, move snap)
+                send_slot_cmd(mut h, slot, .Request { token, req })
+            }
+            .StopThenStart { slot } => {
+                send_slot_cmd(mut h, slot, .Stop)
+            }
+            .Stop { slot } => {
+                send_slot_cmd(mut h, slot, .Stop)
+            }
+            .Wait => {}
+        }
+    }
+    move out
+}
+
+pub fn ExtensionHost.drain_events(mut h: ExtensionHost) -> Vec<HostEvent> {
+    let out: Vec<HostEvent> = []
+    while !h.queued.is_empty() {
+        let item = h.queued.try_remove(0u64)
+        let .Some(ev) = move item else { break }
+        out.push(move ev)
+    }
+    loop {
+        let got = h.events.try_recv()
+        match move got {
+            .Ok(wev) => {
+                match wev.event {
+                    .Ready => {}
+                    .Replied { token, reply } => {
+                        h.tick += 1u64
+                        let now = h.tick
+                        let decisions = h.table.finish_token(token, now)
+                        out.push(.Replied { token, reply })
+                        let extra = apply_decisions(mut h, move decisions)
+                        for ev in move extra {
+                            out.push(move ev)
+                        }
+                    }
+                    .Failed { token, reason, log_tail } => {
+                        h.tick += 1u64
+                        let now = h.tick
+                        let decisions = h.table.finish_token(token, now)
+                        out.push(.Failed { token, reason, log_tail })
+                        let extra = apply_decisions(mut h, move decisions)
+                        for ev in move extra {
+                            out.push(move ev)
+                        }
+                    }
+                    .Stopped => {
+                        h.tick += 1u64
+                        let now = h.tick
+                        let res = h.table.slot_life_stopped(wev.slot, now)
+                        for tok in move res.failed_tokens {
+                            out.push(.Failed {
+                                token: tok
+                                reason: EXTENSION_STOPPED_REASON.clone()
+                                log_tail: ""
+                            })
+                        }
+                        let extra = apply_decisions(mut h, move res.decisions)
+                        for ev in move extra {
+                            out.push(move ev)
+                        }
+                    }
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    move out
+}
+
+pub fn ExtensionHost.shutdown(mut h: ExtensionHost) {
+    if h.closed {
+        return
+    }
+    h.closed = true
+    h.shutdown_flag.with(|a| -> () { a.store(1u64, .SeqCst) })
+    send_slot_cmd(mut h, 0u64, .Stop)
+    send_slot_cmd(mut h, 1u64, .Stop)
+    send_slot_cmd(mut h, 2u64, .Stop)
+    send_slot_cmd(mut h, 3u64, .Stop)
+}
+
+priv fn host_shutting_down(flag: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    flag.with(|a| -> u64 { a.load(.SeqCst) }) != 0u64
+}
+
+priv fn read_assignment(
+    assignments: std.sync.Shared<std.sync.Mutex<Vec<SlotAssignment>>>,
+    slot: u64,
+) -> SlotAssignment {
+    assignments.with_mutex(|mut list| -> SlotAssignment {
+        if slot >= list.len() {
+            return SlotAssignment { ext_id: "", manifest: .None }
+        }
+        let item = list[slot]
+        let manifest: Option<ExtensionManifest> = match item.manifest {
+            .Some(m) => .Some(duplicate_extension_manifest(m))
+            .None => .None
+        }
+        SlotAssignment { ext_id: item.ext_id.clone(), manifest }
+    })
+}
+
+priv fn json_empty_object() -> std.json.Value {
+    let obj = std.json.object()
+    std.json.ObjectBuilder.finish(move obj)
+}
+
+priv fn settings_for(settings: Map<str, str>, ext_id: str) -> std.json.Value {
+    let raw_opt: Option<str> = match settings.get_view(ext_id) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+    let .Some(raw) = raw_opt else {
+        return json_empty_object()
+    }
+    let parsed: std.json.Value = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => return json_empty_object()
+    }
+    if parsed.is_object() {
+        return parsed
+    }
+    json_empty_object()
+}
+
+priv struct WorkerEnv {
+    shell: Option<str>
+    env_path: Option<str>
+    home: str
+    user: str
+    vars: Vec<(str, str)>
+}
+
+priv fn cached_discover_path(cache: std.sync.Shared<std.sync.Mutex<Option<str>>>, env: WorkerEnv) -> str needs { std.sys.Fs, std.sys.Process } {
+    cache.with_mutex(|mut cell| -> str {
+        let existing: Option<str> = match cell {
+            .Some(p) => .Some(p.clone())
+            .None => .None
+        }
+        if existing is .Some(found) {
+            return found
+        }
+        let discovered = discover_path_with(env.shell.clone(), env.env_path.clone(), env.home.clone(), env.user.clone())
+        cell = .Some(discovered.clone())
+        discovered
+    })
+}
+
+priv fn worker_emit_failed(events_tx: std.sync.Sink<SessionEvent>, token: u64, reason: str) {
+    let _ = events_tx.send(.Failed { token, reason: reason.clone(), log_tail: "" })
+}
+
+priv fn worker_fail_pending(mut pending: Vec<PendingRequest>, reason: str, events_tx: std.sync.Sink<SessionEvent>) {
+    while !pending.is_empty() {
+        let item = pending.try_remove(0u64)
+        let .Some(p) = move item else { break }
+        worker_emit_failed(events_tx, p.token, reason)
+    }
+}
+
+priv fn worker_gather_channel(mut pending: Vec<PendingRequest>, cmds: std.sync.Channel<SessionCmd>) -> bool {
+    let stop_seen = false
+    loop {
+        let got = cmds.try_recv()
+        if got is .Err(.Closed) {
+            break
+        }
+        let .Ok(cmd) = move got else {
+            break
+        }
+        match cmd {
+            .Stop => {
+                stop_seen = true
+            }
+            .Request { token, req } => {
+                pending.push(PendingRequest { token, req })
+            }
+        }
+    }
+    stop_seen
+}
+
+priv struct LaunchOutcome {
+    spec: Option<LaunchSpec>
+    message: str
+}
+
+priv fn worker_resolve_launch(
+    manifest: ExtensionManifest,
+    path: str,
+) -> LaunchOutcome needs { std.sys.Fs, std.sys.Process } {
+    let message = ""
+    let spec_opt: Option<LaunchSpec> = try {
+        let spec = resolve_launch(manifest, path)?
+        .Some(move spec)
+    } catch {
+        LaunchError { message: err_message } => {
+            message = err_message
+            .None
+        }
+    }
+    LaunchOutcome { spec: move spec_opt, message }
+}
+
+priv fn slot_worker_loop(
+    slot: u64,
+    host_cfg: HostConfig,
+    worker_env: WorkerEnv,
+    assignments: std.sync.Shared<std.sync.Mutex<Vec<SlotAssignment>>>,
+    shutdown_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+    path_cache: std.sync.Shared<std.sync.Mutex<Option<str>>>,
+    cmds: std.sync.Channel<SessionCmd>,
+    events_tx: std.sync.Sink<SessionEvent>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, SessionWake } {
+    let pending: Vec<PendingRequest> = Vec.new<PendingRequest>()
+    loop {
+        if pending.is_empty() {
+            let first_opt: Option<SessionCmd> = try {
+                .Some(cmds.recv()?)
+            } catch {
+                std.sync.ChannelClosed { .. } => .None
+            }
+            let .Some(cmd) = move first_opt else { break }
+            match cmd {
+                .Stop => {
+                    if host_shutting_down(shutdown_flag) { break }
+                    continue
+                }
+                .Request { token, req } => {
+                    pending.push(PendingRequest { token, req })
+                }
+            }
+        }
+        if host_shutting_down(shutdown_flag) {
+            break
+        }
+        let assignment = read_assignment(assignments, slot)
+        let .Some(manifest) = assignment.manifest else {
+            worker_fail_pending(mut pending, "The extension is not available", events_tx)
+            let _ = events_tx.send(.Stopped)
+            continue
+        }
+        let ext_id = assignment.ext_id.clone()
+        let paths = extension_paths(host_cfg.home, ext_id)
+        let ensure_error: Option<str> = try {
+            paths.ensure()?
+            .None
+        } catch {
+            e => .Some("Could not create extension folders: ${e.kind.message()}")
+        }
+        if ensure_error is .Some(reason) {
+            let _ = worker_gather_channel(mut pending, cmds)
+            worker_fail_pending(mut pending, reason, events_tx)
+            let _ = events_tx.send(.Stopped)
+            continue
+        }
+        let path = cached_discover_path(path_cache, worker_env)
+        if host_shutting_down(shutdown_flag) { break }
+        let launch = worker_resolve_launch(manifest, path)
+        if launch.spec is .None {
+            // Consume queued work with the failure so a bad launch cannot spin without input.
+            let _ = worker_gather_channel(mut pending, cmds)
+            worker_fail_pending(mut pending, launch.message, events_tx)
+            let _ = events_tx.send(.Stopped)
+            continue
+        }
+        let .Some(spec) = move launch.spec else { continue }
+        if host_shutting_down(shutdown_flag) { break }
+        let settings = settings_for(host_cfg.settings, ext_id)
+        let init = ExtRequest.Initialize {
+            api: PROTOCOL_API
+            heme_version: host_cfg.heme_version.clone()
+            extension_id: ext_id.clone()
+            settings
+            data_dir: paths.data.clone()
+            cache_dir: paths.cache.clone()
+            appearance: host_cfg.appearance.clone()
+        }
+        let env = child_env_with(worker_env.vars, spec.path)
+        let session_cfg = SessionConfig {
+            ext_id: ext_id.clone()
+            program: spec.program.clone()
+            args: spec.args.clone()
+            cwd: spec.cwd.clone()
+            env: .Some(env)
+            log_path: paths.log.clone()
+            init
+            limits: host_cfg.limits
+        }
+        let waiting = std.mem.take(mut pending)
+        run_session(session_cfg, mut waiting, cmds, events_tx)
+        let _old = std.mem.replace(mut pending, move waiting)
+        if host_shutting_down(shutdown_flag) {
+            break
+        }
+        let stop_seen = worker_gather_channel(mut pending, cmds)
+        if stop_seen && !pending.is_empty() {
+            worker_fail_pending(mut pending, EXTENSION_STOPPED_REASON, events_tx)
+            let _ = events_tx.send(.Stopped)
+        }
+    }
+}
+
+priv fn event_forwarder(
+    slot: u64,
+    local_events: std.sync.Channel<SessionEvent>,
+    shared_tx: std.sync.Sink<HostWorkerEvent>,
+) needs { SessionWake } {
+    loop {
+        let got: Option<SessionEvent> = try {
+            .Some(local_events.recv()?)
+        } catch {
+            std.sync.ChannelClosed { .. } => .None
+        }
+        let .Some(ev) = move got else { break }
+        let _ = shared_tx.send(HostWorkerEvent { slot, event: ev })
+        SessionWake.wake()
+    }
+}
+
+@inline
+pub fn with_extension_host<R>(
+    cfg: HostConfig,
+    body: |mut ExtensionHost| -> R from { body },
+) -> R needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    MacPlatform,
+} {
+    let pipe_opt = MacPlatform.pipe_create()
+    let wake_rd = if pipe_opt is .Some((rd, _)) { rd } else { -1 }
+    let wake_wr = if pipe_opt is .Some((_, wr)) { wr } else { -1 }
+    defer {
+        if wake_rd >= 0 { MacPlatform.pipe_close(wake_rd) }
+        if wake_wr >= 0 { MacPlatform.pipe_close(wake_wr) }
+    }
+
+    let assign_base: std.sync.Shared<std.sync.Mutex<Vec<SlotAssignment>>> = std.sync.Shared.new_mutex(Vec.new<SlotAssignment>())
+    let flag_base: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+    let assign_host = std.sync.Shared.share<std.sync.Mutex<Vec<SlotAssignment>>>(assign_base)
+    let flag_host = std.sync.Shared.share<std.sync.Atomic<u64>>(flag_base)
+    let path_cache: std.sync.Shared<std.sync.Mutex<Option<str>>> = std.sync.Shared.new_mutex(Option<str>.None)
+
+    let slot_cmds0 = std.sync.Channel.unbounded<SessionCmd>()
+    let slot_cmds1 = std.sync.Channel.unbounded<SessionCmd>()
+    let slot_cmds2 = std.sync.Channel.unbounded<SessionCmd>()
+    let slot_cmds3 = std.sync.Channel.unbounded<SessionCmd>()
+    let cmd_tx0 = slot_cmds0.sink()
+    let cmd_tx1 = slot_cmds1.sink()
+    let cmd_tx2 = slot_cmds2.sink()
+    let cmd_tx3 = slot_cmds3.sink()
+
+    let local0 = std.sync.Channel.unbounded<SessionEvent>()
+    let local1 = std.sync.Channel.unbounded<SessionEvent>()
+    let local2 = std.sync.Channel.unbounded<SessionEvent>()
+    let local3 = std.sync.Channel.unbounded<SessionEvent>()
+    let local_tx0 = local0.sink()
+    let local_tx1 = local1.sink()
+    let local_tx2 = local2.sink()
+    let local_tx3 = local3.sink()
+
+    let worker_env = WorkerEnv {
+        shell: std.sys.Env.var("SHELL")
+        env_path: std.sys.Env.var("PATH")
+        home: std.sys.Env.var("HOME") ?? ""
+        user: std.sys.Env.var("USER") ?? ""
+        vars: std.sys.Env.vars()
+    }
+
+    let worker_events = std.sync.Channel.unbounded<HostWorkerEvent>()
+    let wev_base = worker_events.sink()
+    let wev_tx0 = std.sync.Sink.share(wev_base)
+    let wev_tx1 = std.sync.Sink.share(wev_base)
+    let wev_tx2 = std.sync.Sink.share(wev_base)
+    let wev_tx3 = std.sync.Sink.share(wev_base)
+
+    let host = ExtensionHost {
+        cmd0: move cmd_tx0
+        cmd1: move cmd_tx1
+        cmd2: move cmd_tx2
+        cmd3: move cmd_tx3
+        events: move worker_events
+        assignments: assign_host
+        shutdown_flag: flag_host
+        table: SlotTable.new()
+        manifests: duplicate_extension_manifests(cfg.manifests)
+        queued: Vec.new<HostEvent>()
+        scheduled: Vec.new<ScheduledQuery>()
+        tick: 0u64
+        wake_rd
+        wake_wr
+        closed: false
+    }
+
+    provide { SessionWake.Pipe(wake_wr) } {
+        scope {
+            let worker0 = fork {
+                slot_worker_loop(0u64, cfg, worker_env, assign_base, flag_base, path_cache, slot_cmds0, local_tx0)
+            }
+            let worker1 = fork {
+                slot_worker_loop(1u64, cfg, worker_env, assign_base, flag_base, path_cache, slot_cmds1, local_tx1)
+            }
+            let worker2 = fork {
+                slot_worker_loop(2u64, cfg, worker_env, assign_base, flag_base, path_cache, slot_cmds2, local_tx2)
+            }
+            let worker3 = fork {
+                slot_worker_loop(3u64, cfg, worker_env, assign_base, flag_base, path_cache, slot_cmds3, local_tx3)
+            }
+            let forwarder0 = fork {
+                event_forwarder(0u64, local0, wev_tx0)
+            }
+            let forwarder1 = fork {
+                event_forwarder(1u64, local1, wev_tx1)
+            }
+            let forwarder2 = fork {
+                event_forwarder(2u64, local2, wev_tx2)
+            }
+            let forwarder3 = fork {
+                event_forwarder(3u64, local3, wev_tx3)
+            }
+
+            let out = body(mut host)
+            host.shutdown()
+            std.tasks.Task.join_ok(move worker0)
+            std.tasks.Task.join_ok(move worker1)
+            std.tasks.Task.join_ok(move worker2)
+            std.tasks.Task.join_ok(move worker3)
+            local0.close()
+            local1.close()
+            local2.close()
+            local3.close()
+            std.tasks.Task.join_ok(move forwarder0)
+            std.tasks.Task.join_ok(move forwarder1)
+            std.tasks.Task.join_ok(move forwarder2)
+            std.tasks.Task.join_ok(move forwarder3)
+
+            let ExtensionHost {
+                cmd0: cmd0_done
+                cmd1: cmd1_done
+                cmd2: cmd2_done
+                cmd3: cmd3_done
+                events: events_done
+                assignments: assign_done
+                shutdown_flag: flag_done
+                ..
+            } = move host
+            std.sync.Sink.release(move cmd0_done)
+            std.sync.Sink.release(move cmd1_done)
+            std.sync.Sink.release(move cmd2_done)
+            std.sync.Sink.release(move cmd3_done)
+            std.sync.Channel.release(move events_done)
+            std.sync.Shared.release_mutex<Vec<SlotAssignment>>(move assign_done)
+            std.sync.Shared.release_atomic<u64>(move flag_done)
+            std.sync.Shared.release_mutex<Vec<SlotAssignment>>(move assign_base)
+            std.sync.Shared.release_atomic<u64>(move flag_base)
+            std.sync.Sink.release(move local_tx0)
+            std.sync.Sink.release(move local_tx1)
+            std.sync.Sink.release(move local_tx2)
+            std.sync.Sink.release(move local_tx3)
+            std.sync.Channel.release(move local0)
+            std.sync.Channel.release(move local1)
+            std.sync.Channel.release(move local2)
+            std.sync.Channel.release(move local3)
+            std.sync.Channel.release(move slot_cmds0)
+            std.sync.Channel.release(move slot_cmds1)
+            std.sync.Channel.release(move slot_cmds2)
+            std.sync.Channel.release(move slot_cmds3)
+            std.sync.Sink.release(move wev_base)
+            std.sync.Sink.release(move wev_tx0)
+            std.sync.Sink.release(move wev_tx1)
+            std.sync.Sink.release(move wev_tx2)
+            std.sync.Sink.release(move wev_tx3)
+            std.sync.Shared.release_mutex_with<Option<str>>(move path_cache, |move cell| {
+                match move cell {
+                    .Some(text) => { let _ = text }
+                    .None => {}
+                }
+            })
+            move out
+        }
+    }
+}
