@@ -294,8 +294,8 @@ priv fn fp_resolved_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs }
 }
 
 priv fn fp_update(mut h: std.hash.Fnv64, text: str) {
-    let bytes = std.bytes.of_str(text)
-    h.update(bytes.view_of())
+    let bytes: [u8] = text
+    h.update(bytes)
 }
 
 /// Walks an extension folder and hashes relative file path, byte size and modified time.
@@ -321,12 +321,12 @@ pub fn fingerprint_extension_folder_limited(
         return ExtFingerprint { digest: "missing", file_count: 0u64, truncated: false }
     }
     let h = std.hash.Fnv64.new()
+    let meta_buf = std.bytes.Bytes.with_capacity(64u64)
     let file_count = 0u64
     let truncated = false
     let stack: Vec<str> = [""]
     while stack.len() > 0u64 && !truncated {
-        let last = stack.len() - 1u64
-        let rel_opt: Option<str> = try { .Some(stack.remove(last)?) } catch {
+        let rel_opt: Option<str> = try { .Some(stack.pop()?) } catch {
             std.NotFound { .. } => .None
         }
         let .Some(rel) = rel_opt else { break }
@@ -348,7 +348,14 @@ pub fn fingerprint_extension_folder_limited(
                 stack.push(rel_path)
                 continue
             }
-            let st_opt = fp_resolved_stat(full)
+            // Regular files under the already-resolved root don't need realpath per file.
+            let st_opt: Option<std.sys.Stat> = if entry.kind is .File {
+                try { .Some(std.sys.Fs.stat(full)?) } catch {
+                    std.sys.IoError { .. } => .None
+                }
+            } else {
+                fp_resolved_stat(full)
+            }
             let .Some(st) = st_opt else { continue }
             if !(st.kind is .File) { continue }
             if file_count >= max_files {
@@ -356,7 +363,13 @@ pub fn fingerprint_extension_folder_limited(
                 break
             }
             fp_update(mut h, rel_path)
-            fp_update(mut h, "\t${st.len}\t${st.modified.ns}\n")
+            meta_buf.clear()
+            meta_buf.push_byte(9u8)
+            meta_buf.push_u64(st.len)
+            meta_buf.push_byte(9u8)
+            meta_buf.push_i64(st.modified.ns)
+            meta_buf.push_byte(10u8)
+            h.update(meta_buf.view_of())
             file_count = file_count + 1u64
             if file_count >= max_files {
                 truncated = true
@@ -367,7 +380,9 @@ pub fn fingerprint_extension_folder_limited(
     if truncated {
         fp_update(mut h, "\ttruncated\t")
         if root_stat_opt is .Some(rs) {
-            fp_update(mut h, "${rs.modified.ns}")
+            meta_buf.clear()
+            meta_buf.push_i64(rs.modified.ns)
+            h.update(meta_buf.view_of())
         }
     }
     ExtFingerprint {

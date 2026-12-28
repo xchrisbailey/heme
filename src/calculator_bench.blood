@@ -1,0 +1,31 @@
+namespace heme
+
+pub fn bench_calc_reject_non_math(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        if calculate("Visual Studio Code") is .Some(_) {
+            acc += 1u64
+        }
+    }
+    acc
+}
+
+pub fn bench_calc_arithmetic(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        if calculate("20% of 50 + sqrt(16) * 3") is .Some(ans) {
+            acc += ans.answer.len()
+        }
+    }
+    acc
+}
+
+pub fn bench_calc_unit_convert(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0u64
+    while b.step() {
+        if calculate("5 km to mi") is .Some(ans) {
+            acc += ans.answer.len()
+        }
+    }
+    acc
+}

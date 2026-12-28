@@ -21,10 +21,10 @@ pub struct ExtFilterIndex {
     pub kw_ranges: Vec<ExtFilterRange>
 }
 
-@derive(Copy)
+@derive(Copy, Eq, Ord)
 pub struct ExtFilterMatch {
+    pub neg_score: i64
     pub item_ix: u64
-    pub score: i64
 }
 
 pub struct ExtFilterScratch {
@@ -104,32 +104,36 @@ priv fn ext_filter_is_sep(b: u8) -> bool {
 }
 
 priv fn ext_filter_slice_eq_fold(hay: [u8], at: u64, needle: [u8], folding: bool) -> bool {
-    if at > hay.len() || needle.len() > hay.len() - at {
+    let nlen = needle.len()
+    if at > hay.len() || nlen > hay.len() - at {
         return false
     }
-    for i in 0..needle.len() {
-        let a = hay[at + i]
-        let b = needle[i]
-        let af = if folding { ext_filter_fold(a) } else { a }
-        let bf = if folding { ext_filter_fold(b) } else { b }
-        if af != bf {
-            return false
+    if folding {
+        for i in 0..nlen {
+            if ext_filter_fold(hay[at + i]) != ext_filter_fold(needle[i]) {
+                return false
+            }
+        }
+    } else {
+        for i in 0..nlen {
+            if hay[at + i] != needle[i] {
+                return false
+            }
         }
     }
     true
 }
 
 priv fn ext_filter_tier_bonus(hay: [u8], needle: [u8], folding: bool) -> i64 {
-    if needle.len() == 0u64 || hay.len() < needle.len() {
+    let nlen = needle.len()
+    let hlen = hay.len()
+    if nlen == 0u64 || hlen < nlen {
         return 0i64
     }
-    if hay.len() == needle.len() && ext_filter_slice_eq_fold(hay, 0u64, needle, folding) {
-        return 500i64
-    }
     if ext_filter_slice_eq_fold(hay, 0u64, needle, folding) {
-        return 200i64
+        return if hlen == nlen { 500i64 } else { 200i64 }
     }
-    let lim = hay.len() - needle.len() + 1u64
+    let lim = hlen - nlen + 1u64
     let i: u64 = 1u64
     while i < lim {
         if ext_filter_is_sep(hay[i - 1u64]) && ext_filter_slice_eq_fold(hay, i, needle, folding) {
@@ -144,16 +148,7 @@ pub fn ext_filter_eq_fold(hay: [u8], needle: [u8], folding: bool) -> bool {
     if hay.len() != needle.len() {
         return false
     }
-    for i in 0..hay.len() {
-        let a = hay[i]
-        let b = needle[i]
-        let af = if folding { ext_filter_fold(a) } else { a }
-        let bf = if folding { ext_filter_fold(b) } else { b }
-        if af != bf {
-            return false
-        }
-    }
-    true
+    ext_filter_slice_eq_fold(hay, 0u64, needle, folding)
 }
 
 /// Keywords longer than this are text to search in rather than names. Almost any query is a fuzzy match for a

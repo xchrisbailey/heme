@@ -63,15 +63,30 @@ priv fn evaluate(text: str, needs_work: bool) -> Option<f64> {
 }
 
 priv fn ascii_operators(text: str) -> str {
-    let out = std.text.ascii_lower_str(text).replace("×", "*").replace("÷", "/").replace("−", "-").replace("**", "^").replace("π", "pi").replace("√", "sqrt ")
+    let raw: [u8] = text
+    let has_non_ascii = false
+    let has_double_star = false
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b >= 128u8 { has_non_ascii = true }
+        if b == '*' && i + 1u64 < raw.len() && raw[i + 1u64] == '*' { has_double_star = true }
+    }
+    let out = std.text.ascii_lower_str(text)
+    if has_non_ascii {
+        out = out.replace("×", "*").replace("÷", "/").replace("−", "-").replace("π", "pi").replace("√", "sqrt ")
+    }
+    if has_double_star {
+        out = out.replace("**", "^")
+    }
     // "12 + 3 *" is an answer still being typed; show the part that is complete.
-    let end = out.len()
+    let ob: [u8] = out
+    let end = ob.len()
     while end > 0u64 {
-        let b = out.byte(end - 1u64)
+        let b = ob[end - 1u64]
         if b != ' ' && b != '+' && b != '-' && b != '*' && b != '/' && b != '^' && b != '(' && b != '=' { break }
         end -= 1u64
     }
-    out[0u64..end].clone()
+    if end == ob.len() { move out } else { out[0u64..end].clone() }
 }
 
 priv fn CalcParser.skip_space(mut p: CalcParser) {
