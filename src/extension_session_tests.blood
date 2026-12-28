@@ -1,5 +1,51 @@
 namespace heme
 
+priv const SESS_PRELUDE: str = r#"#!/bin/sh
+sess_id() {
+  printf '%s\n' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1
+}
+sess_shutdown() {
+  case "$1" in
+    *'"method":"shutdown"'*) exit 0 ;;
+  esac
+}
+sess_init() {
+  read -r sess_line || exit 0
+  sess_init_id=$(sess_id "$sess_line")
+  printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$sess_init_id"
+}
+sess_ok() {
+  printf '{"jsonrpc":"2.0","result":%s,"id":%s}\n' "$1" "$2"
+}
+"#;
+
+priv struct SessChannels {
+    cmds: std.sync.Channel<SessionCmd>
+    cmds_tx: std.sync.Sink<SessionCmd>
+    events: std.sync.Channel<SessionEvent>
+    ev_tx: std.sync.Sink<SessionEvent>
+}
+
+priv fn sess_channels() -> SessChannels {
+    let cmds = std.sync.Channel.unbounded<SessionCmd>()
+    let cmds_tx = cmds.sink()
+    let events = std.sync.Channel.unbounded<SessionEvent>()
+    let ev_tx = events.sink()
+    SessChannels { cmds, cmds_tx, events, ev_tx }
+}
+
+priv fn sess_close_channels(
+    move cmds: std.sync.Channel<SessionCmd>,
+    move cmds_tx: std.sync.Sink<SessionCmd>,
+    move events: std.sync.Channel<SessionEvent>,
+    move ev_tx: std.sync.Sink<SessionEvent>,
+) {
+    std.sync.Sink.release(move ev_tx)
+    std.sync.Channel.release(move events)
+    std.sync.Sink.release(move cmds_tx)
+    std.sync.Channel.release(move cmds)
+}
+
 priv struct SessFailure {
     token: u64
     reason: str
@@ -61,9 +107,22 @@ priv fn sess_submit() -> ExtRequest {
     }
 }
 
+priv fn sess_big_submit(bytes: u64) -> ExtRequest {
+    .Submit {
+        command: "form"
+        form: "issue"
+        values: [ExtFormValue { id: "body", value: .Text(std.text.repeat("x", bytes)) }]
+    }
+}
+
+priv fn sess_pending(token: u64, move req: ExtRequest) -> PendingRequest {
+    PendingRequest { token, req }
+}
+
 priv fn sess_write_script(dir: str, name: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let path = "${dir}/${name}"
-    let data = std.bytes.of_str(body)
+    let full = std.text.concat(SESS_PRELUDE, body)
+    let data = std.bytes.of_str(full)
     std.sys.Fs.write_atomic(path, data.view_of())?
     let c = std.sys.command("/bin/chmod")
     c.args.push("+x")
@@ -194,6 +253,17 @@ priv fn sess_is_gone(pid: u64) -> bool needs { std.sys.Process } {
     !alive
 }
 
+priv fn sess_wait_gone(pid: u64, timeout_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if sess_is_gone(pid) {
+            return true
+        }
+        std.time.sleep(std.time.millis(2i64))
+    }
+    sess_is_gone(pid)
+}
+
 priv fn sess_wait_zombie(pid: u64, timeout_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
     let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
     while std.sys.Clock.now() < deadline {
@@ -219,15 +289,33 @@ priv fn sess_wait_zombie(pid: u64, timeout_ms: u64) -> bool needs { std.sys.Proc
     false
 }
 
-priv fn sess_wait_gone(pid: u64, timeout_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
-    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
-    while std.sys.Clock.now() < deadline {
-        if sess_is_gone(pid) {
-            return true
+priv fn sess_kill(pid: u64) needs { std.sys.Process } {
+    try {
+        std.sys.Process.kill(pid, 9i32)?
+    } catch {
+        e => {
+            let _ = std.os.Errno.name(e)
         }
-        std.time.sleep(std.time.millis(2i64))
     }
-    sess_is_gone(pid)
+}
+
+priv fn sess_kill_and_send(
+    pidfile: str,
+    marker: str,
+    tx: std.sync.Sink<SessionCmd>,
+    token: u64,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let pid = sess_wait_pid(pidfile, 2_000u64)
+    assert pid > 0u64
+    assert sess_wait_file_contains(marker, "idle", 2_000u64)
+    sess_kill(pid)
+    assert sess_wait_zombie(pid, 2_000u64)
+    let _ = tx.send(.Request { token, req: sess_query("second") })
+}
+
+priv fn sess_stop_when_file(marker: str, tx: std.sync.Sink<SessionCmd>) needs { std.sys.Fs, std.sys.Clock } {
+    assert sess_wait_file_contains(marker, "first", 2_000u64)
+    let _ = tx.send(.Stop)
 }
 
 test "session standard limits match the epic" {
@@ -244,19 +332,15 @@ test "session serves a query with split reads and logs stray lines" {
     provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
         let tmp = std.r#test.TempDir.with_prefix("heme-sess-split-")?
         defer { tmp.close_quiet() }
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-read -r line || exit 0
-id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"sess_init
 while read -r line; do
+  sess_shutdown "$line"
+  id=$(sess_id "$line")
   case "$line" in
-    *'"method":"shutdown"'*) exit 0 ;;
     *'"text":"batch"'*)
-      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
       printf 'stray one\nstray two\n{"jsonrpc":"2.0","result":{"view":{"type":"detail","markdown":"batch reply"}},"id":%s}\n' "$id"
       ;;
     *)
-      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
       printf 'not json at all\n'
       printf '{"jsonrpc":"2.0","result":{"view":{"type":"detail",'
       sleep 0.02
@@ -270,17 +354,14 @@ done
         let log_path = "${tmp.path()}/logs/ext.log"
         let limits = sess_limits(1_000u64, 2_000u64, 2_000u64, 5_000u64, 5u64, 100u64)
         let cfg = sess_cfg("demo", script, Vec.new<str>(), log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 1u64, req: sess_query("hiddenquery") })
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
         scope {
-            let task = fork { run_session(cfg, cmds, ev_tx) }
+            let task = fork {
+                let waiting: Vec<PendingRequest> = [sess_pending(1u64, sess_query("hiddenquery"))]
+                run_session(cfg, mut waiting, cmds, ev_tx)
+            }
             defer std.tasks.Task.join_ok(move task)
             sess_expect_ready(events)?
             let reply1 = sess_expect_replied(events, 1u64)?
@@ -311,13 +392,10 @@ test "session serves open query action and submit in order around in-flight wait
         let tmp = std.r#test.TempDir.with_prefix("heme-sess-order-")?
         defer { tmp.close_quiet() }
         let marker = "${tmp.path()}/seen.txt"
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-read -r line || exit 0
-id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"sess_init
 while read -r line; do
+  sess_shutdown "$line"
   case "$line" in
-    *'"method":"shutdown"'*) exit 0 ;;
     *'"method":"open"'*)
       echo open >> "$1"
       sleep 0.05
@@ -327,7 +405,7 @@ while read -r line; do
       sleep 0.05
       ;;
   esac
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
+  id=$(sess_id "$line")
   printf '{"jsonrpc":"2.0","result":{"view":{"type":"detail","markdown":"ok"}},"id":%s}\n' "$id"
 done
 "#)?
@@ -335,17 +413,14 @@ done
         let limits = sess_limits(1_000u64, 2_000u64, 2_000u64, 5_000u64, 5u64, 100u64)
         let args: Vec<str> = [marker.clone()]
         let cfg = sess_cfg("demo", script, move args, log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 1u64, req: sess_open("first") })
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
         scope {
-            let task = fork { run_session(cfg, cmds, ev_tx) }
+            let task = fork {
+                let waiting: Vec<PendingRequest> = [sess_pending(1u64, sess_open("first"))]
+                run_session(cfg, mut waiting, cmds, ev_tx)
+            }
             defer std.tasks.Task.join_ok(move task)
             sess_expect_ready(events)?
             assert sess_wait_file_contains(marker, "open", 2_000u64)
@@ -369,44 +444,33 @@ test "session coalesces queued queries while starting without dropping opens" {
     provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
         let tmp = std.r#test.TempDir.with_prefix("heme-sess-coalesce-")?
         defer { tmp.close_quiet() }
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-read -r line || exit 0
-id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"sess_init
 while read -r line; do
-  case "$line" in
-    *'"method":"shutdown"'*) exit 0 ;;
-  esac
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-  printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+  sess_shutdown "$line"
+  id=$(sess_id "$line")
+  sess_ok '{}' "$id"
 done
 "#)?
         let log_path = "${tmp.path()}/ext.log"
-        let limits = sess_limits(1_000u64, 2_000u64, 2_000u64, 5_000u64, 5u64, 100u64)
+        let limits = sess_limits(1_000u64, 2_000u64, 2_000u64, 100u64, 5u64, 100u64)
         let cfg = sess_cfg("demo", script, Vec.new<str>(), log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 1u64, req: sess_query("one") })
-        let _ = cmds_tx.send(.Request { token: 2u64, req: sess_query("two") })
-        let _ = cmds_tx.send(.Request { token: 3u64, req: sess_open("open") })
-        let _ = cmds_tx.send(.Request { token: 4u64, req: sess_query("three") })
-        let _ = cmds_tx.send(.Request { token: 5u64, req: sess_query("four") })
-        scope {
-            let task = fork { run_session(cfg, cmds, ev_tx) }
-            defer std.tasks.Task.join_ok(move task)
-            sess_expect_ready(events)?
-            let _ = sess_expect_replied(events, 2u64)?
-            let _ = sess_expect_replied(events, 3u64)?
-            let _ = sess_expect_replied(events, 5u64)?
-            let _ = cmds_tx.send(.Stop)
-            sess_expect_stopped(events)?
-        }
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        let waiting: Vec<PendingRequest> = [
+            sess_pending(1u64, sess_query("one"))
+            sess_pending(2u64, sess_query("two"))
+            sess_pending(3u64, sess_open("open"))
+            sess_pending(4u64, sess_query("three"))
+            sess_pending(5u64, sess_query("four"))
+        ]
+        run_session(cfg, mut waiting, cmds, ev_tx)
+        assert waiting.is_empty()
+        sess_expect_ready(events)?
+        let _ = sess_expect_replied(events, 2u64)?
+        let _ = sess_expect_replied(events, 3u64)?
+        let _ = sess_expect_replied(events, 5u64)?
+        sess_expect_stopped(events)?
     }
 }
 
@@ -417,17 +481,14 @@ test "session cancels older in-flight query and delivers only newest" {
         let queries = "${tmp.path()}/queries.txt"
         let cancels = "${tmp.path()}/cancels.txt"
         let pidfile = "${tmp.path()}/pid.txt"
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-echo $$ > "$3"
-read -r line || exit 0
-id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$3"
+sess_init
 pending=""
 while read -r line; do
+  sess_shutdown "$line"
   case "$line" in
-    *'"method":"shutdown"'*) exit 0 ;;
     *'"method":"cancel"'*)
-      cid=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
+      cid=$(sess_id "$line")
       echo "$cid" >> "$2"
       if [ -n "$pending" ]; then
         printf '{"jsonrpc":"2.0","result":{"view":{"type":"detail","markdown":"stale"}},"id":%s}\n' "$pending"
@@ -435,7 +496,7 @@ while read -r line; do
       fi
       ;;
     *'"method":"query"'*)
-      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
+      id=$(sess_id "$line")
       echo "$id" >> "$1"
       case "$line" in
         *'"text":"last"'*)
@@ -453,17 +514,14 @@ done
         let limits = sess_limits(1_000u64, 2_000u64, 2_000u64, 5_000u64, 5u64, 100u64)
         let args: Vec<str> = [queries.clone(), cancels.clone(), pidfile.clone()]
         let cfg = sess_cfg("demo", script, move args, log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 1u64, req: sess_query("first") })
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
         scope {
-            let task = fork { run_session(cfg, cmds, ev_tx) }
+            let task = fork {
+                let waiting: Vec<PendingRequest> = [sess_pending(1u64, sess_query("first"))]
+                run_session(cfg, mut waiting, cmds, ev_tx)
+            }
             defer std.tasks.Task.join_ok(move task)
             sess_expect_ready(events)?
             let pid = sess_wait_pid(pidfile, 2_000u64)
@@ -492,14 +550,11 @@ test "session cancelled query still hits its original deadline" {
         defer { tmp.close_quiet() }
         let marker = "${tmp.path()}/marker.txt"
         let pidfile = "${tmp.path()}/pid.txt"
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-echo $$ > "$2"
-read -r line || exit 0
-id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$2"
+sess_init
 while read -r line; do
+  sess_shutdown "$line"
   case "$line" in
-    *'"method":"shutdown"'*) exit 0 ;;
     *'"method":"cancel"'*) echo cancel >> "$1" ;;
     *) echo request >> "$1" ;;
   esac
@@ -509,17 +564,14 @@ done
         let limits = sess_limits(1_000u64, 150u64, 1_000u64, 5_000u64, 5u64, 50u64)
         let args: Vec<str> = [marker.clone(), pidfile.clone()]
         let cfg = sess_cfg("demo", script, move args, log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 1u64, req: sess_query("first") })
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
         scope {
-            let task = fork { run_session(cfg, cmds, ev_tx) }
+            let task = fork {
+                let waiting: Vec<PendingRequest> = [sess_pending(1u64, sess_query("first"))]
+                run_session(cfg, mut waiting, cmds, ev_tx)
+            }
             defer std.tasks.Task.join_ok(move task)
             sess_expect_ready(events)?
             let pid = sess_wait_pid(pidfile, 2_000u64)
@@ -540,15 +592,10 @@ test "session timeout carries friendly reason and log tail without request secre
         let tmp = std.r#test.TempDir.with_prefix("heme-sess-timeout-")?
         defer { tmp.close_quiet() }
         let pidfile = "${tmp.path()}/pid.txt"
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-echo $$ > "$1"
-read -r line || exit 0
-id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$1"
+sess_init
 while read -r line; do
-  case "$line" in
-    *'"method":"shutdown"'*) exit 0 ;;
-  esac
+  sess_shutdown "$line"
   i=1
   while [ $i -le 25 ]; do
     echo "err-$i" >&2
@@ -561,16 +608,12 @@ done
         let limits = sess_limits(1_000u64, 150u64, 1_000u64, 5_000u64, 5u64, 50u64)
         let args: Vec<str> = [pidfile.clone()]
         let cfg = sess_cfg("demo", script, move args, log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 7u64, req: sess_query("supersecretpassword") })
-        run_session(cfg, cmds, ev_tx)
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        let waiting: Vec<PendingRequest> = [sess_pending(7u64, sess_query("supersecretpassword"))]
+        run_session(cfg, mut waiting, cmds, ev_tx)
+        assert waiting.is_empty()
         sess_expect_ready(events)?
         let failed = sess_expect_failed(events, 7u64)?
         assert failed.reason == "The extension did not answer within 150 milliseconds"
@@ -598,16 +641,12 @@ test "session reports missing program with friendly reason and creates log" {
         let log_path = "${tmp.path()}/logs/ext.log"
         let limits = sess_limits(500u64, 500u64, 500u64, 1_000u64, 5u64, 50u64)
         let cfg = sess_cfg("demo", missing, Vec.new<str>(), log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 9u64, req: sess_query("hi") })
-        run_session(cfg, cmds, ev_tx)
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        let waiting: Vec<PendingRequest> = [sess_pending(9u64, sess_query("hi"))]
+        run_session(cfg, mut waiting, cmds, ev_tx)
+        assert waiting.is_empty()
         let failed = sess_expect_failed(events, 9u64)?
         assert failed.reason == "Could not start ${missing}: not found"
         sess_expect_stopped(events)?
@@ -622,8 +661,7 @@ test "session init timeout reports friendly reason and kills child" {
         let tmp = std.r#test.TempDir.with_prefix("heme-sess-init-timeout-")?
         defer { tmp.close_quiet() }
         let pidfile = "${tmp.path()}/pid.txt"
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-echo $$ > "$1"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$1"
 read -r line || exit 0
 sleep 60
 "#)?
@@ -631,16 +669,12 @@ sleep 60
         let limits = sess_limits(120u64, 500u64, 500u64, 1_000u64, 5u64, 50u64)
         let args: Vec<str> = [pidfile.clone()]
         let cfg = sess_cfg("demo", script, move args, log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 7u64, req: sess_query("hi") })
-        run_session(cfg, cmds, ev_tx)
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        let waiting: Vec<PendingRequest> = [sess_pending(7u64, sess_query("hi"))]
+        run_session(cfg, mut waiting, cmds, ev_tx)
+        assert waiting.is_empty()
         let failed = sess_expect_failed(events, 7u64)?
         assert failed.reason == "The extension did not start within 120 milliseconds"
         sess_expect_stopped(events)?
@@ -655,24 +689,19 @@ test "session init exit reports exit code for waiting request" {
         let tmp = std.r#test.TempDir.with_prefix("heme-sess-init-exit-")?
         defer { tmp.close_quiet() }
         let pidfile = "${tmp.path()}/pid.txt"
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-echo $$ > "$1"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$1"
 exit 3
 "#)?
         let log_path = "${tmp.path()}/ext.log"
         let limits = sess_limits(500u64, 500u64, 500u64, 1_000u64, 5u64, 50u64)
         let args: Vec<str> = [pidfile.clone()]
         let cfg = sess_cfg("demo", script, move args, log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 7u64, req: sess_query("hi") })
-        run_session(cfg, cmds, ev_tx)
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        let waiting: Vec<PendingRequest> = [sess_pending(7u64, sess_query("hi"))]
+        run_session(cfg, mut waiting, cmds, ev_tx)
+        assert waiting.is_empty()
         let failed = sess_expect_failed(events, 7u64)?
         assert failed.reason == "The extension stopped unexpectedly (exit code 3)"
         sess_expect_stopped(events)?
@@ -687,10 +716,9 @@ test "session init remote error reports extension message" {
         let tmp = std.r#test.TempDir.with_prefix("heme-sess-init-error-")?
         defer { tmp.close_quiet() }
         let pidfile = "${tmp.path()}/pid.txt"
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-echo $$ > "$1"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$1"
 read -r line || exit 0
-id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
+id=$(sess_id "$line")
 printf '{"jsonrpc":"2.0","error":{"code":-32000,"message":"bad settings"},"id":%s}\n' "$id"
 sleep 60
 "#)?
@@ -698,16 +726,12 @@ sleep 60
         let limits = sess_limits(500u64, 500u64, 500u64, 1_000u64, 5u64, 50u64)
         let args: Vec<str> = [pidfile.clone()]
         let cfg = sess_cfg("demo", script, move args, log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 7u64, req: sess_query("hi") })
-        run_session(cfg, cmds, ev_tx)
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        let waiting: Vec<PendingRequest> = [sess_pending(7u64, sess_query("hi"))]
+        run_session(cfg, mut waiting, cmds, ev_tx)
+        assert waiting.is_empty()
         let failed = sess_expect_failed(events, 7u64)?
         assert failed.reason == "bad settings"
         sess_expect_stopped(events)?
@@ -722,29 +746,24 @@ test "session keeps running after remote error unknown id and bad reply" {
         let tmp = std.r#test.TempDir.with_prefix("heme-sess-errors-")?
         defer { tmp.close_quiet() }
         let pidfile = "${tmp.path()}/pid.txt"
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-echo $$ > "$1"
-read -r line || exit 0
-id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$1"
+sess_init
 while read -r line; do
-  case "$line" in
-    *'"method":"shutdown"'*) exit 0 ;;
-  esac
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
+  sess_shutdown "$line"
+  id=$(sess_id "$line")
   case "$line" in
     *'"text":"remote"'*)
       printf '{"jsonrpc":"2.0","error":{"code":-32602,"message":"Unknown command"},"id":%s}\n' "$id"
       ;;
     *'"text":"unknown"'*)
       printf '{"jsonrpc":"2.0","result":{},"id":999999}\n'
-      printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+      sess_ok '{}' "$id"
       ;;
     *'"text":"badreply"'*)
       printf '{"jsonrpc":"2.0","result":{"view":{"type":"zap"}},"id":%s}\n' "$id"
       ;;
     *)
-      printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+      sess_ok '{}' "$id"
       ;;
   esac
 done
@@ -753,17 +772,14 @@ done
         let limits = sess_limits(1_000u64, 2_000u64, 2_000u64, 5_000u64, 5u64, 100u64)
         let args: Vec<str> = [pidfile.clone()]
         let cfg = sess_cfg("demo", script, move args, log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 1u64, req: sess_query("remote") })
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
         scope {
-            let task = fork { run_session(cfg, cmds, ev_tx) }
+            let task = fork {
+                let waiting: Vec<PendingRequest> = [sess_pending(1u64, sess_query("remote"))]
+                run_session(cfg, mut waiting, cmds, ev_tx)
+            }
             defer std.tasks.Task.join_ok(move task)
             sess_expect_ready(events)?
             let pid = sess_wait_pid(pidfile, 2_000u64)
@@ -790,15 +806,10 @@ test "session malformed line fails request aborts child and fails queued request
         let tmp = std.r#test.TempDir.with_prefix("heme-sess-malformed-")?
         defer { tmp.close_quiet() }
         let pidfile = "${tmp.path()}/pid.txt"
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-echo $$ > "$1"
-read -r line || exit 0
-id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$1"
+sess_init
 while read -r line; do
-  case "$line" in
-    *'"method":"shutdown"'*) exit 0 ;;
-  esac
+  sess_shutdown "$line"
   printf '{"jsonrpc":"2.0","id":\n'
   sleep 60
 done
@@ -807,17 +818,15 @@ done
         let limits = sess_limits(1_000u64, 2_000u64, 2_000u64, 1_000u64, 5u64, 50u64)
         let args: Vec<str> = [pidfile.clone()]
         let cfg = sess_cfg("demo", script, move args, log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 1u64, req: sess_query("bad") })
-        let _ = cmds_tx.send(.Request { token: 2u64, req: sess_open("queued") })
-        run_session(cfg, cmds, ev_tx)
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        let waiting: Vec<PendingRequest> = [
+            sess_pending(1u64, sess_query("bad"))
+            sess_pending(2u64, sess_open("queued"))
+        ]
+        run_session(cfg, mut waiting, cmds, ev_tx)
+        assert waiting.is_empty()
         sess_expect_ready(events)?
         let f1 = sess_expect_failed(events, 1u64)?
         assert f1.reason == "invalid JSON"
@@ -835,11 +844,8 @@ test "session crash during request reports exit code" {
         let tmp = std.r#test.TempDir.with_prefix("heme-sess-crash-")?
         defer { tmp.close_quiet() }
         let pidfile = "${tmp.path()}/pid.txt"
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-echo $$ > "$1"
-read -r line || exit 0
-id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$1"
+sess_init
 read -r line || exit 0
 exit 4
 "#)?
@@ -847,16 +853,12 @@ exit 4
         let limits = sess_limits(1_000u64, 2_000u64, 2_000u64, 1_000u64, 5u64, 50u64)
         let args: Vec<str> = [pidfile.clone()]
         let cfg = sess_cfg("demo", script, move args, log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 1u64, req: sess_query("crash") })
-        run_session(cfg, cmds, ev_tx)
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        let waiting: Vec<PendingRequest> = [sess_pending(1u64, sess_query("crash"))]
+        run_session(cfg, mut waiting, cmds, ev_tx)
+        assert waiting.is_empty()
         sess_expect_ready(events)?
         let failed = sess_expect_failed(events, 1u64)?
         assert failed.reason == "The extension stopped unexpectedly (exit code 4)"
@@ -874,17 +876,12 @@ test "session stops on stop command within grace and kills process group" {
         let main_pid = "${tmp.path()}/main.pid"
         let child_pid = "${tmp.path()}/child.pid"
         let query_marker = "${tmp.path()}/query.txt"
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-echo $$ > "$1"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$1"
 sleep 60 &
 echo $! > "$2"
-read -r line || exit 0
-id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+sess_init
 while read -r line; do
-  case "$line" in
-    *'"method":"shutdown"'*) exit 0 ;;
-  esac
+  sess_shutdown "$line"
   echo query >> "$3"
   sleep 60
 done
@@ -893,17 +890,14 @@ done
         let limits = sess_limits(1_000u64, 2_000u64, 2_000u64, 5_000u64, 5u64, 50u64)
         let args: Vec<str> = [main_pid.clone(), child_pid.clone(), query_marker.clone()]
         let cfg = sess_cfg("demo", script, move args, log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 1u64, req: sess_query("busy") })
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
         scope {
-            let task = fork { run_session(cfg, cmds, ev_tx) }
+            let task = fork {
+                let waiting: Vec<PendingRequest> = [sess_pending(1u64, sess_query("busy"))]
+                run_session(cfg, mut waiting, cmds, ev_tx)
+            }
             defer std.tasks.Task.join_ok(move task)
             sess_expect_ready(events)?
             let pid = sess_wait_pid(main_pid, 2_000u64)
@@ -913,6 +907,8 @@ done
             assert sess_wait_file_contains(query_marker, "query", 2_000u64)
             let started = std.sys.Clock.now()
             let _ = cmds_tx.send(.Stop)
+            let failed = sess_expect_failed(events, 1u64)?
+            assert failed.reason == "The extension was stopped"
             sess_expect_stopped(events)?
             let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000u64
             assert elapsed_ms < 700u64
@@ -928,15 +924,10 @@ test "session stops when command channel closes during a request" {
         defer { tmp.close_quiet() }
         let pidfile = "${tmp.path()}/pid.txt"
         let marker = "${tmp.path()}/query.txt"
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-echo $$ > "$1"
-read -r line || exit 0
-id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$1"
+sess_init
 while read -r line; do
-  case "$line" in
-    *'"method":"shutdown"'*) exit 0 ;;
-  esac
+  sess_shutdown "$line"
   echo query >> "$2"
   sleep 60
 done
@@ -945,17 +936,14 @@ done
         let limits = sess_limits(1_000u64, 2_000u64, 2_000u64, 5_000u64, 5u64, 50u64)
         let args: Vec<str> = [pidfile.clone(), marker.clone()]
         let cfg = sess_cfg("demo", script, move args, log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 1u64, req: sess_query("busy") })
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
         scope {
-            let task = fork { run_session(cfg, cmds, ev_tx) }
+            let task = fork {
+                let waiting: Vec<PendingRequest> = [sess_pending(1u64, sess_query("busy"))]
+                run_session(cfg, mut waiting, cmds, ev_tx)
+            }
             defer std.tasks.Task.join_ok(move task)
             sess_expect_ready(events)?
             let pid = sess_wait_pid(pidfile, 2_000u64)
@@ -976,63 +964,42 @@ test "session notices idle child death and leaves next request for next life" {
         let tmp = std.r#test.TempDir.with_prefix("heme-sess-idle-dead-")?
         defer { tmp.close_quiet() }
         let pidfile = "${tmp.path()}/pid.txt"
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-echo $$ > "$1"
-read -r line || exit 0
-id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+        let marker = "${tmp.path()}/idle.txt"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$1"
+sess_init
 while read -r line; do
-  case "$line" in
-    *'"method":"shutdown"'*) exit 0 ;;
-  esac
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-  printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+  sess_shutdown "$line"
+  id=$(sess_id "$line")
+  sess_ok '{}' "$id"
+  echo idle >> "$2"
 done
 "#)?
         let log_path = "${tmp.path()}/ext.log"
         let limits = sess_limits(1_000u64, 2_000u64, 2_000u64, 5_000u64, 5u64, 100u64)
-        let args: Vec<str> = [pidfile.clone()]
-        let cfg = sess_cfg("demo", script, move args, log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 1u64, req: sess_query("first") })
-        let first_pid = 0u64
+        let args1: Vec<str> = [pidfile.clone(), marker.clone()]
+        let args2: Vec<str> = [pidfile.clone(), marker.clone()]
+        let cfg = sess_cfg("demo", script, move args1, log_path, limits)
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        let waiting: Vec<PendingRequest> = [sess_pending(1u64, sess_query("first"))]
         scope {
-            let task = fork { run_session(cfg, cmds, ev_tx) }
-            defer std.tasks.Task.join_ok(move task)
-            sess_expect_ready(events)?
-            first_pid = sess_wait_pid(pidfile, 2_000u64)
-            assert first_pid > 0u64
-            let _ = sess_expect_replied(events, 1u64)?
-            let _ = try {
-                std.sys.Process.kill(first_pid, 9i32)?
-                true
-            } catch {
-                e => {
-                    let _ = std.os.Errno.name(e)
-                    false
-                }
-            }
-            assert sess_wait_zombie(first_pid, 2_000u64)
-            let _ = cmds_tx.send(.Request { token: 2u64, req: sess_query("second") })
-            sess_expect_stopped(events)?
+            let helper = fork { sess_kill_and_send(pidfile.clone(), marker.clone(), cmds_tx, 2u64) }
+            defer std.tasks.Task.join_ok(move helper)
+            run_session(cfg, mut waiting, cmds, ev_tx)
         }
-        assert sess_wait_gone(first_pid, 2_000u64)
-        scope {
-            let task = fork { run_session(cfg, cmds, ev_tx) }
-            defer std.tasks.Task.join_ok(move task)
-            sess_expect_ready(events)?
-            let reply = sess_expect_replied(events, 2u64)?
-            assert reply.effects.is_empty()
-            let _ = cmds_tx.send(.Stop)
-            sess_expect_stopped(events)?
-        }
+        assert waiting.len() == 1u64
+        assert waiting[0].token == 2u64
+        sess_expect_ready(events)?
+        let _ = sess_expect_replied(events, 1u64)?
+        sess_expect_stopped(events)?
+        let second_limits = sess_limits(1_000u64, 2_000u64, 2_000u64, 100u64, 5u64, 100u64)
+        let cfg2 = sess_cfg("demo", script, move args2, log_path, second_limits)
+        run_session(cfg2, mut waiting, cmds, ev_tx)
+        assert waiting.is_empty()
+        sess_expect_ready(events)?
+        let _ = sess_expect_replied(events, 2u64)?
+        sess_expect_stopped(events)?
     }
 }
 
@@ -1041,15 +1008,10 @@ test "session aborts over 4 MiB line and kills child" {
         let tmp = std.r#test.TempDir.with_prefix("heme-sess-big-")?
         defer { tmp.close_quiet() }
         let pidfile = "${tmp.path()}/pid.txt"
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-echo $$ > "$1"
-read -r line || exit 0
-id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$1"
+sess_init
 while read -r line; do
-  case "$line" in
-    *'"method":"shutdown"'*) exit 0 ;;
-  esac
+  sess_shutdown "$line"
   dd if=/dev/zero bs=1024 count=4200 2>/dev/null | tr '\000' 'a'
   sleep 60
 done
@@ -1058,18 +1020,14 @@ done
         let limits = sess_limits(1_000u64, 3_000u64, 1_000u64, 1_000u64, 5u64, 50u64)
         let args: Vec<str> = [pidfile.clone()]
         let cfg = sess_cfg("demo", script, move args, log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 1u64, req: sess_query("huge") })
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        let waiting: Vec<PendingRequest> = [sess_pending(1u64, sess_query("huge"))]
         let started = std.sys.Clock.now()
-        run_session(cfg, cmds, ev_tx)
+        run_session(cfg, mut waiting, cmds, ev_tx)
         let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000u64
+        assert waiting.is_empty()
         sess_expect_ready(events)?
         let failed = sess_expect_failed(events, 1u64)?
         assert failed.reason.contains("4 MiB")
@@ -1086,35 +1044,27 @@ test "session survives over 1 MiB stderr and trims log on next start" {
         let tmp = std.r#test.TempDir.with_prefix("heme-sess-stderr-")?
         defer { tmp.close_quiet() }
         let pidfile = "${tmp.path()}/pid.txt"
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-echo $$ > "$1"
-read -r line || exit 0
-id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$1"
+sess_init
 while read -r line; do
-  case "$line" in
-    *'"method":"shutdown"'*) exit 0 ;;
-  esac
+  sess_shutdown "$line"
   dd if=/dev/zero bs=1024 count=1200 2>/dev/null | tr '\000' 'e' >&2
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-  printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+  id=$(sess_id "$line")
+  sess_ok '{}' "$id"
 done
 "#)?
         let log_path = "${tmp.path()}/ext.log"
         let limits = sess_limits(1_000u64, 3_000u64, 1_000u64, 5_000u64, 5u64, 100u64)
         let args: Vec<str> = [pidfile.clone()]
         let cfg = sess_cfg("demo", script, move args, log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 1u64, req: sess_query("flood") })
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
         scope {
-            let task = fork { run_session(cfg, cmds, ev_tx) }
+            let task = fork {
+                let waiting: Vec<PendingRequest> = [sess_pending(1u64, sess_query("flood"))]
+                run_session(cfg, mut waiting, cmds, ev_tx)
+            }
             defer std.tasks.Task.join_ok(move task)
             sess_expect_ready(events)?
             let _ = sess_expect_replied(events, 1u64)?
@@ -1130,7 +1080,10 @@ done
         let big_bytes = std.bytes.of_str(big)
         std.sys.Fs.write_atomic(log_path, big_bytes.view_of())?
         scope {
-            let task = fork { run_session(cfg, cmds, ev_tx) }
+            let task = fork {
+                let waiting: Vec<PendingRequest> = Vec.new<PendingRequest>()
+                run_session(cfg, mut waiting, cmds, ev_tx)
+            }
             defer std.tasks.Task.join_ok(move task)
             sess_expect_ready(events)?
             let _ = cmds_tx.send(.Stop)
@@ -1147,13 +1100,10 @@ test "session failure log tail keeps last 20 lines and at most 4 KiB" {
     provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
         let tmp = std.r#test.TempDir.with_prefix("heme-sess-tail-")?
         defer { tmp.close_quiet() }
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-read -r line || exit 0
-id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"sess_init
 while read -r line; do
+  sess_shutdown "$line"
   case "$line" in
-    *'"method":"shutdown"'*) exit 0 ;;
     *'"short"'*)
       i=1
       while [ $i -le 25 ]; do
@@ -1171,24 +1121,21 @@ while read -r line; do
       done
       ;;
   esac
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
+  id=$(sess_id "$line")
   printf '{"jsonrpc":"2.0","error":{"code":-32000,"message":"boom"},"id":%s}\n' "$id"
 done
 "#)?
         let log_path = "${tmp.path()}/ext.log"
         let limits = sess_limits(1_000u64, 2_000u64, 2_000u64, 80u64, 5u64, 30u64)
         let cfg = sess_cfg("demo", script, Vec.new<str>(), log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 1u64, req: sess_open("short") })
-        let _ = cmds_tx.send(.Request { token: 2u64, req: sess_query("long") })
-        run_session(cfg, cmds, ev_tx)
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        let waiting: Vec<PendingRequest> = [
+            sess_pending(1u64, sess_open("short"))
+            sess_pending(2u64, sess_query("long"))
+        ]
+        run_session(cfg, mut waiting, cmds, ev_tx)
         sess_expect_ready(events)?
         let f1 = sess_expect_failed(events, 1u64)?
         assert f1.log_tail.contains("short-6")
@@ -1209,60 +1156,58 @@ test "session endless stray lines hit deadline and stop is checked while floodin
         defer { tmp.close_quiet() }
         let pidfile = "${tmp.path()}/pid.txt"
         let marker = "${tmp.path()}/marker.txt"
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-echo $$ > "$1"
-read -r line || exit 0
-id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$1"
+sess_init
 while read -r line; do
-  case "$line" in
-    *'"method":"shutdown"'*) exit 0 ;;
-  esac
+  sess_shutdown "$line"
   echo flood >> "$2"
+  yes "noise line" | dd bs=1024 count=1600 2>/dev/null
   while true; do
     printf 'noise\n'
   done
 done
 "#)?
         let log_path = "${tmp.path()}/ext.log"
-        let limits = sess_limits(1_000u64, 120u64, 1_000u64, 1_000u64, 5u64, 30u64)
+        let limits = sess_limits(1_000u64, 400u64, 1_000u64, 1_000u64, 5u64, 30u64)
         let args: Vec<str> = [pidfile.clone(), marker.clone()]
         let cfg = sess_cfg("demo", script, move args, log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 5u64, req: sess_query("flood") })
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        let waiting: Vec<PendingRequest> = [sess_pending(5u64, sess_query("flood"))]
         let started = std.sys.Clock.now()
-        run_session(cfg, cmds, ev_tx)
+        run_session(cfg, mut waiting, cmds, ev_tx)
         let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000u64
         sess_expect_ready(events)?
         let failed = sess_expect_failed(events, 5u64)?
-        assert failed.reason == "The extension did not answer within 120 milliseconds"
+        assert failed.reason == "The extension did not answer within 400 milliseconds"
         sess_expect_stopped(events)?
         assert elapsed_ms < 2_000u64
         let pid = sess_wait_pid(pidfile, 2_000u64)
         assert pid > 0u64
         assert sess_wait_gone(pid, 2_000u64)
-        assert sess_file_text(log_path).contains("[stdout] noise")
+        let log_text = sess_file_text(log_path)
+        assert log_text.contains("[stdout] noise line")
+        assert log_text.contains("further output on stdout is not logged")
+        assert std.text.count(log_text, "further output on stdout is not logged") == 1u64
+        assert log_text.len <= 1_048_576u64 + 300u64
 
         let log_path2 = "${tmp.path()}/ext2.log"
         let limits2 = sess_limits(1_000u64, 5_000u64, 1_000u64, 5_000u64, 5u64, 30u64)
         let args2: Vec<str> = [pidfile.clone(), marker.clone()]
         let cfg2 = sess_cfg("demo", script, move args2, log_path2, limits2)
         let _ = std.sys.Fs.remove(marker)?
-        let _ = cmds_tx.send(.Request { token: 6u64, req: sess_query("flood") })
         scope {
-            let task = fork { run_session(cfg2, cmds, ev_tx) }
+            let task = fork {
+                let waiting2: Vec<PendingRequest> = [sess_pending(6u64, sess_query("flood"))]
+                run_session(cfg2, mut waiting2, cmds, ev_tx)
+            }
             defer std.tasks.Task.join_ok(move task)
             sess_expect_ready(events)?
             assert sess_wait_file_contains(marker, "flood", 2_000u64)
             let stop_started = std.sys.Clock.now()
             let _ = cmds_tx.send(.Stop)
+            let _ = sess_expect_failed(events, 6u64)?
             sess_expect_stopped(events)?
             let stop_ms = (std.sys.Clock.now() - stop_started) / 1_000_000u64
             assert stop_ms < 700u64
@@ -1278,11 +1223,8 @@ test "session handles broken pipe when child closes stdin" {
         let tmp = std.r#test.TempDir.with_prefix("heme-sess-epipe-")?
         defer { tmp.close_quiet() }
         let pidfile = "${tmp.path()}/pid.txt"
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-echo $$ > "$1"
-read -r line || exit 0
-id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$1"
+sess_init
 exec 0<&-
 sleep 60
 "#)?
@@ -1290,16 +1232,12 @@ sleep 60
         let limits = sess_limits(1_000u64, 1_000u64, 1_000u64, 1_000u64, 5u64, 30u64)
         let args: Vec<str> = [pidfile.clone()]
         let cfg = sess_cfg("demo", script, move args, log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 1u64, req: sess_query("after-close") })
-        run_session(cfg, cmds, ev_tx)
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        let waiting: Vec<PendingRequest> = [sess_pending(1u64, sess_query("after-close"))]
+        run_session(cfg, mut waiting, cmds, ev_tx)
+        assert waiting.is_empty()
         sess_expect_ready(events)?
         let failed = sess_expect_failed(events, 1u64)?
         assert failed.reason.contains("stopped unexpectedly")
@@ -1314,39 +1252,268 @@ test "session action and submit use the action time limit" {
     provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
         let tmp = std.r#test.TempDir.with_prefix("heme-sess-action-")?
         defer { tmp.close_quiet() }
-        let script = sess_write_script(tmp.path(), "ext.sh", r#"#!/bin/sh
-read -r line || exit 0
-id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
-printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"sess_init
 while read -r line; do
-  case "$line" in
-    *'"method":"shutdown"'*) exit 0 ;;
-  esac
-  id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
+  sess_shutdown "$line"
+  id=$(sess_id "$line")
   case "$line" in
     *'"method":"action"'*) sleep 0.08 ;;
     *'"method":"submit"'*) sleep 0.08 ;;
   esac
-  printf '{"jsonrpc":"2.0","result":{},"id":%s}\n' "$id"
+  sess_ok '{}' "$id"
 done
 "#)?
         let log_path = "${tmp.path()}/ext.log"
         let limits = sess_limits(1_000u64, 40u64, 300u64, 100u64, 5u64, 50u64)
         let cfg = sess_cfg("demo", script, Vec.new<str>(), log_path, limits)
-        let cmds = std.sync.Channel.unbounded<SessionCmd>()
-        defer std.sync.Channel.release(move cmds)
-        let cmds_tx = cmds.sink()
-        defer std.sync.Sink.release(move cmds_tx)
-        let events = std.sync.Channel.unbounded<SessionEvent>()
-        defer std.sync.Channel.release(move events)
-        let ev_tx = events.sink()
-        defer std.sync.Sink.release(move ev_tx)
-        let _ = cmds_tx.send(.Request { token: 1u64, req: sess_action("item-1") })
-        let _ = cmds_tx.send(.Request { token: 2u64, req: sess_submit() })
-        run_session(cfg, cmds, ev_tx)
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        let waiting: Vec<PendingRequest> = [
+            sess_pending(1u64, sess_action("item-1"))
+            sess_pending(2u64, sess_submit())
+        ]
+        run_session(cfg, mut waiting, cmds, ev_tx)
         sess_expect_ready(events)?
         let _ = sess_expect_replied(events, 1u64)?
         let _ = sess_expect_replied(events, 2u64)?
         sess_expect_stopped(events)?
+    }
+}
+
+test "session stop fails active and waiting requests" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-sess-stop-both-")?
+        defer { tmp.close_quiet() }
+        let pidfile = "${tmp.path()}/pid.txt"
+        let marker = "${tmp.path()}/first.txt"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$1"
+sess_init
+read -r line || exit 0
+echo first >> "$2"
+sleep 60
+"#)?
+        let log_path = "${tmp.path()}/ext.log"
+        let limits = sess_limits(1_000u64, 2_000u64, 2_000u64, 5_000u64, 5u64, 50u64)
+        let args: Vec<str> = [pidfile.clone(), marker.clone()]
+        let cfg = sess_cfg("demo", script, move args, log_path, limits)
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        let waiting: Vec<PendingRequest> = [
+            sess_pending(1u64, sess_open("one"))
+            sess_pending(2u64, sess_action("two"))
+        ]
+        scope {
+            let helper = fork { sess_stop_when_file(marker.clone(), cmds_tx) }
+            defer std.tasks.Task.join_ok(move helper)
+            run_session(cfg, mut waiting, cmds, ev_tx)
+        }
+        assert waiting.is_empty()
+        sess_expect_ready(events)?
+        let f1 = sess_expect_failed(events, 1u64)?
+        assert f1.reason == "The extension was stopped"
+        let f2 = sess_expect_failed(events, 2u64)?
+        assert f2.reason == "The extension was stopped"
+        sess_expect_stopped(events)?
+        let pid = sess_wait_pid(pidfile, 2_000u64)
+        assert pid > 0u64
+        assert sess_wait_gone(pid, 2_000u64)
+    }
+}
+
+test "session stop fails active and waiting and leaves later channel commands" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-sess-stop-work-")?
+        defer { tmp.close_quiet() }
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"sess_init
+while read -r line; do
+  sess_shutdown "$line"
+  sleep 60
+done
+"#)?
+        let log_path = "${tmp.path()}/ext.log"
+        let limits = sess_limits(1_000u64, 2_000u64, 2_000u64, 5_000u64, 5u64, 50u64)
+        let cfg = sess_cfg("demo", script, Vec.new<str>(), log_path, limits)
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        let _ = cmds_tx.send(.Stop)
+        let _ = cmds_tx.send(.Request { token: 4u64, req: sess_query("next-life") })
+        let waiting: Vec<PendingRequest> = [
+            sess_pending(1u64, sess_open("one"))
+            sess_pending(2u64, sess_action("two"))
+        ]
+        run_session(cfg, mut waiting, cmds, ev_tx)
+        assert waiting.is_empty()
+        let f1 = sess_expect_failed(events, 1u64)?
+        assert f1.reason == "The extension was stopped"
+        let f2 = sess_expect_failed(events, 2u64)?
+        assert f2.reason == "The extension was stopped"
+        sess_expect_stopped(events)?
+        let got = cmds.try_recv()
+        let .Ok(cmd) = move got else { fail ProtocolError { message: "expected queued request" } }
+        match cmd {
+            .Request { token, .. } => assert token == 4u64,
+            .Stop => assert false
+        }
+    }
+}
+
+test "session large submit fails at action deadline when child never reads stdin" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-sess-noread-")?
+        defer { tmp.close_quiet() }
+        let pidfile = "${tmp.path()}/pid.txt"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$1"
+sess_init
+sleep 60
+"#)?
+        let log_path = "${tmp.path()}/ext.log"
+        let limits = sess_limits(1_000u64, 500u64, 150u64, 1_000u64, 5u64, 50u64)
+        let args: Vec<str> = [pidfile.clone()]
+        let cfg = sess_cfg("demo", script, move args, log_path, limits)
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        let waiting: Vec<PendingRequest> = [sess_pending(1u64, sess_big_submit(1_500_000u64))]
+        let started = std.sys.Clock.now()
+        run_session(cfg, mut waiting, cmds, ev_tx)
+        let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000u64
+        assert waiting.is_empty()
+        sess_expect_ready(events)?
+        let failed = sess_expect_failed(events, 1u64)?
+        assert failed.reason == "The extension did not answer within 150 milliseconds"
+        sess_expect_stopped(events)?
+        assert elapsed_ms < 1_500u64
+        let pid = sess_wait_pid(pidfile, 2_000u64)
+        assert pid > 0u64
+        assert sess_wait_gone(pid, 2_000u64)
+    }
+}
+
+test "session stop during large submit returns within grace and leaves no child" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-sess-noread-stop-")?
+        defer { tmp.close_quiet() }
+        let pidfile = "${tmp.path()}/pid.txt"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$1"
+sess_init
+sleep 60
+"#)?
+        let log_path = "${tmp.path()}/ext.log"
+        let limits = sess_limits(1_000u64, 5_000u64, 5_000u64, 5_000u64, 5u64, 60u64)
+        let args: Vec<str> = [pidfile.clone()]
+        let cfg = sess_cfg("demo", script, move args, log_path, limits)
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        scope {
+            let task = fork {
+                let waiting: Vec<PendingRequest> = [sess_pending(1u64, sess_big_submit(1_500_000u64))]
+                run_session(cfg, mut waiting, cmds, ev_tx)
+            }
+            defer std.tasks.Task.join_ok(move task)
+            sess_expect_ready(events)?
+            let pid = sess_wait_pid(pidfile, 2_000u64)
+            assert pid > 0u64
+            let started = std.sys.Clock.now()
+            let _ = cmds_tx.send(.Stop)
+            let failed = sess_expect_failed(events, 1u64)?
+            assert failed.reason == "The extension was stopped"
+            sess_expect_stopped(events)?
+            let elapsed_ms = (std.sys.Clock.now() - started) / 1_000_000u64
+            assert elapsed_ms < 700u64
+            assert sess_wait_gone(pid, 2_000u64)
+        }
+    }
+}
+
+test "session slow reader receives 3 MiB submit intact" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-sess-slow-")?
+        defer { tmp.close_quiet() }
+        let pidfile = "${tmp.path()}/pid.txt"
+        let reqfile = "${tmp.path()}/req.txt"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$1"
+sess_init
+: > "$2"
+got=0
+while true; do
+  dd bs=32768 count=1 2>/dev/null >> "$2"
+  now=$(wc -c < "$2" | tr -d ' ')
+  if [ "$now" -eq "$got" ]; then exit 1; fi
+  got=$now
+  if [ "$(tail -c 1 "$2" | wc -l | tr -d ' ')" = "1" ]; then break; fi
+  sleep 0.002
+done
+size=$(wc -c < "$2" | tr -d ' ')
+id=$(tail -c 64 "$2" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
+printf '{"jsonrpc":"2.0","result":{"view":{"type":"detail","markdown":"%s"}},"id":%s}\n' "$size" "$id"
+sleep 60
+"#)?
+        let log_path = "${tmp.path()}/ext.log"
+        let limits = sess_limits(1_000u64, 5_000u64, 5_000u64, 100u64, 5u64, 100u64)
+        let args: Vec<str> = [pidfile.clone(), reqfile.clone()]
+        let cfg = sess_cfg("demo", script, move args, log_path, limits)
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        let expected_req = sess_big_submit(3_000_000u64)
+        let expected_len = 0u64
+        let encoded = encode_request(2i64, expected_req)?
+        expected_len = encoded.len()
+        let waiting: Vec<PendingRequest> = [sess_pending(1u64, sess_big_submit(3_000_000u64))]
+        run_session(cfg, mut waiting, cmds, ev_tx)
+        assert waiting.is_empty()
+        sess_expect_ready(events)?
+        let reply = sess_expect_replied(events, 1u64)?
+        match reply.view {
+            .Some(.Detail { markdown, .. }) => {
+                let got_len = std.text.parse_u64(markdown) catch {
+                    std.Malformed { .. } => 0u64
+                    std.Overflow { .. } => 0u64
+                }
+                assert got_len == expected_len
+            }
+            _ => assert false
+        }
+        sess_expect_stopped(events)?
+        let pid = sess_wait_pid(pidfile, 2_000u64)
+        assert pid > 0u64
+        assert sess_wait_gone(pid, 2_000u64)
+    }
+}
+
+test "session stray output during large submit does not deadlock" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-sess-stray-write-")?
+        defer { tmp.close_quiet() }
+        let pidfile = "${tmp.path()}/pid.txt"
+        let script = sess_write_script(tmp.path(), "ext.sh", r#"echo $$ > "$1"
+sess_init
+yes "noise line" | dd bs=1024 count=500 2>/dev/null
+printf '\n'
+read -r line || exit 0
+id=$(printf '%s\n' "$line" | tail -c 80 | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1)
+sess_ok '{}' "$id"
+sleep 60
+"#)?
+        let log_path = "${tmp.path()}/ext.log"
+        let limits = sess_limits(1_000u64, 3_000u64, 3_000u64, 100u64, 5u64, 100u64)
+        let args: Vec<str> = [pidfile.clone()]
+        let cfg = sess_cfg("demo", script, move args, log_path, limits)
+        let ch = sess_channels()
+        let SessChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer sess_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        let waiting: Vec<PendingRequest> = [sess_pending(1u64, sess_big_submit(1_400_000u64))]
+        run_session(cfg, mut waiting, cmds, ev_tx)
+        assert waiting.is_empty()
+        sess_expect_ready(events)?
+        let _ = sess_expect_replied(events, 1u64)?
+        sess_expect_stopped(events)?
+        let pid = sess_wait_pid(pidfile, 2_000u64)
+        assert pid > 0u64
+        assert sess_wait_gone(pid, 2_000u64)
     }
 }

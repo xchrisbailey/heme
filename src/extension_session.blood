@@ -42,6 +42,13 @@ pub struct SessionConfig {
     pub limits: SessionLimits
 }
 
+/// A request waiting to be written to the extension. The caller owns the queue so a life that
+/// ends before serving it can hand it back without racing the command channel.
+pub struct PendingRequest {
+    pub token: u64
+    pub req: ExtRequest
+}
+
 pub enum SessionCmd {
     Request { token: u64, req: ExtRequest }
     Stop
@@ -55,13 +62,18 @@ pub enum SessionEvent {
 }
 
 const NANOS_PER_MS: u64 = 1_000_000u64
+const OUTPUT_PENDING_WAIT_NANOS: u64 = 1_000_000u64
 const MAX_LOG_FILE_BYTES: u64 = 1_048_576u64
+const MAX_LOG_GROWTH_BYTES: u64 = 67_108_864u64
+const LOG_TAIL_WINDOW_BYTES: u64 = 8_192u64
+const MAX_STRAY_LOG_BYTES: u64 = 1_048_576u64
 const MAX_TAIL_LINES: u64 = 20u64
 const EXIT_PROBE_NANOS: u64 = 50_000_000u64
+const STOP_REASON: str = "The extension was stopped"
+const STRAY_CAP_NOTICE: str = "further output on stdout is not logged\n"
 
 @derive(Copy, Eq)
 priv enum ActiveKind {
-    None
     Initialize
     Open
     Query
@@ -78,17 +90,46 @@ priv struct Active {
     deadline_ns: u64
 }
 
-priv struct Pending {
-    token: u64
-    req: ExtRequest
-}
-
 @derive(Copy, Eq)
 priv enum PumpOutcome {
     Ok
     Stop
     Closed
-    WriteFailed
+}
+
+@derive(Copy, Eq)
+priv enum FlushOutcome {
+    Empty
+    Pending
+    Failed
+}
+
+@derive(Copy, Eq)
+priv enum ReadOutcome {
+    Data
+    Timeout
+    Eof
+    Failed
+}
+
+priv struct Session {
+    active: Option<Active>
+    waiting: Vec<PendingRequest>
+    outgoing: std.bytes.Bytes
+    out_offset: u64
+    incoming: std.bytes.Bytes
+    scan_pos: u64
+    next_id: i64
+    stray_logged: u64
+    stray_notice_sent: bool
+    ready: bool
+    last_active_ns: u64
+}
+
+priv struct FileTail {
+    data: Vec<u8>
+    total: u64
+    ok: bool
 }
 
 priv fn is_query_req(req: ExtRequest) -> bool {
@@ -115,7 +156,6 @@ priv fn limit_ms(kind: ActiveKind, limits: SessionLimits) -> u64 {
         .Query => limits.query_ms
         .Action => limits.action_ms
         .Submit => limits.action_ms
-        .None => limits.query_ms
     }
 }
 
@@ -155,17 +195,88 @@ priv fn emit_event(emit: std.sync.Sink<SessionEvent>, move ev: SessionEvent) nee
     SessionWake.wake()
 }
 
+priv fn answer_failed(
+    emit: std.sync.Sink<SessionEvent>,
+    token: u64,
+    reason: str,
+    log_tail: str,
+) needs { SessionWake } {
+    emit_event(emit, .Failed { token, reason: reason.clone(), log_tail: log_tail.clone() })
+}
+
+priv fn ignore_io(e: std.sys.IoError) {
+    let _ = e.kind.message()
+}
+
 priv fn append_log(path: str, text: str) needs { std.sys.Fs } {
-    let ok = try {
+    try {
         let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
         defer std.sys.Fs.close_quiet(move fd)
         let bytes = std.bytes.of_str(text)
         std.sys.Fs.write_all(fd, bytes.view_of())?
-        true
     } catch {
-        std.sys.IoError { .. } => false
+        e => ignore_io(e)
     }
-    let _ = ok
+}
+
+/// Reads at most the last `max_bytes` of a file without loading a large log into memory.
+priv fn read_file_tail(path: str, max_bytes: u64) -> FileTail needs { std.sys.Fs } {
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, std.sys.OpenHow.Read)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(fd) = opened else {
+        return FileTail { data: Vec.new<u8>(), total: 0u64, ok: false }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat_opt: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.stat_fd(fd)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(stat) = stat_opt else {
+        return FileTail { data: Vec.new<u8>(), total: 0u64, ok: false }
+    }
+    let len = stat.len
+    if len == 0u64 {
+        return FileTail { data: Vec.new<u8>(), total: 0u64, ok: true }
+    }
+    let want = if len > max_bytes { max_bytes } else { len }
+    let at = len - want
+    let data: Vec<u8> = try {
+        std.sys.Fs.read_exact_at(fd, at, want)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<u8>()
+    }
+    FileTail { data, total: len, ok: data.len() == want }
+}
+
+/// Shared UTF-8 boundary helper: advances past continuation bytes at the start of a slice.
+priv fn utf8_start(data: Vec<u8>, start: u64, len: u64) -> u64 {
+    let at = start
+    while at < len {
+        let b = data.byte(at)
+        if b >= 0x80u8 && b <= 0xBFu8 {
+            at += 1u64
+        } else {
+            break
+        }
+    }
+    at
+}
+
+priv fn utf8_cut_end(data: Vec<u8>, at: u64, len: u64) -> u64 {
+    let out = at
+    while out > 0u64 && out < len {
+        let b = data.byte(out)
+        if b >= 0x80u8 && b <= 0xBFu8 {
+            out -= 1u64
+        } else {
+            break
+        }
+    }
+    out
 }
 
 priv fn prepare_log(cfg: SessionConfig) needs { std.sys.Fs, std.sys.Clock } {
@@ -176,48 +287,25 @@ priv fn prepare_log(cfg: SessionConfig) needs { std.sys.Fs, std.sys.Clock } {
         std.NotFound { .. } => .None
     }
     if parent_opt is .Some(parent) && !parent.is_empty() {
-        let made = try {
+        try {
             std.sys.Fs.make_dir_all(parent)?
-            true
         } catch {
-            std.sys.IoError { .. } => false
+            e => ignore_io(e)
         }
-        let _ = made
     }
-    let existing: Option<Vec<u8>> = try {
-        .Some(std.sys.Fs.read(cfg.log_path)?)
-    } catch {
-        std.sys.IoError { .. } => .None
-    }
-    if existing is .Some(data) && data.len() > MAX_LOG_FILE_BYTES {
-        let len = data.len()
-        let cut = len - MAX_LOG_FILE_BYTES
-        let start = if data.byte(cut - 1u64) == '\n' {
-            cut
-        } else {
-            let next = find_newline_from(data, cut)
-            match next {
-                .Some(nl) => nl + 1u64
-                .None => len
-            }
+    let tail = read_file_tail(cfg.log_path, MAX_LOG_FILE_BYTES)
+    if tail.ok && tail.total > MAX_LOG_FILE_BYTES && !tail.data.is_empty() {
+        let start0 = match find_newline_from(tail.data, 0u64) {
+            .Some(nl) => nl + 1u64
+            .None => tail.data.len()
         }
-        let aligned = start
-        while aligned < len {
-            let b = data.byte(aligned)
-            if b >= 0x80u8 && b <= 0xBFu8 {
-                aligned += 1u64
-            } else {
-                break
-            }
-        }
-        let trimmed = data.view_range(aligned, len)
-        let wrote = try {
+        let aligned = utf8_start(tail.data, start0, tail.data.len())
+        let trimmed = tail.data.view_range(aligned, tail.data.len())
+        try {
             std.sys.Fs.write_atomic(cfg.log_path, trimmed)?
-            true
         } catch {
-            std.sys.IoError { .. } => false
+            e => ignore_io(e)
         }
-        let _ = wrote
     }
     let stamp = std.time.format_rfc3339(std.sys.Clock.wall())
     append_log(cfg.log_path, "[${stamp}] extension ${cfg.ext_id} session start\n")
@@ -235,41 +323,40 @@ priv fn find_newline_from(data: Vec<u8>, from: u64) -> Option<u64> {
 }
 
 priv fn log_tail(path: str) -> str needs { std.sys.Fs } {
-    let data: Vec<u8> = try {
-        std.sys.Fs.read(path)?
-    } catch {
-        std.sys.IoError { .. } => Vec.new<u8>()
-    }
-    if data.is_empty() {
+    let tail = read_file_tail(path, LOG_TAIL_WINDOW_BYTES)
+    if !tail.ok || tail.data.is_empty() {
         return ""
     }
+    let data = tail.data
     let len = data.len()
-    let end = if data.byte(len - 1u64) == '\n' { len - 1u64 } else { len }
-    if end == 0u64 {
+    let start0 = if tail.total > LOG_TAIL_WINDOW_BYTES {
+        match find_newline_from(data, 0u64) {
+            .Some(nl) => nl + 1u64
+            .None => len
+        }
+    } else {
+        0u64
+    }
+    if start0 >= len {
         return ""
     }
-    let start = last_lines_start(data, end)
-    let capped = if end - start > MAX_LOG_BYTES {
-        let s = end - MAX_LOG_BYTES
-        while s < end {
-            let b = data.byte(s)
-            if b >= 0x80u8 && b <= 0xBFu8 {
-                s += 1u64
-            } else {
-                break
-            }
-        }
-        s
+    let end = if data.byte(len - 1u64) == '\n' { len - 1u64 } else { len }
+    if end <= start0 {
+        return ""
+    }
+    let lines_start = last_lines_start(data, start0, end)
+    let capped = if end - lines_start > MAX_LOG_BYTES {
+        utf8_start(data, end - MAX_LOG_BYTES, end)
     } else {
-        start
+        lines_start
     }
     std.text.from_utf8_lossy(data.view_range(capped, end))
 }
 
-priv fn last_lines_start(data: Vec<u8>, end: u64) -> u64 {
+priv fn last_lines_start(data: Vec<u8>, start: u64, end: u64) -> u64 {
     let seen = 0u64
     let i = end
-    while i > 0u64 {
+    while i > start {
         i -= 1u64
         if data.byte(i) == '\n' {
             seen += 1u64
@@ -278,133 +365,71 @@ priv fn last_lines_start(data: Vec<u8>, end: u64) -> u64 {
             }
         }
     }
-    0u64
+    start
 }
 
-priv fn enqueue_pending(mut pending: Vec<Pending>, token: u64, move req: ExtRequest) {
-    let is_q = is_query_req(req)
-    if is_q && !pending.is_empty() {
-        let last = pending.len() - 1u64
-        if is_query_req(pending[last].req) {
-            let _old = pending.try_pop()
-            pending.push(Pending { token, req })
-            return
-        }
-    }
-    pending.push(Pending { token, req })
-}
-
-priv fn enqueue_cmd(mut pending: Vec<Pending>, move cmd: SessionCmd) {
-    match cmd {
-        .Request { token, req } => enqueue_pending(mut pending, token, move req)
-        .Stop => ()
-    }
-}
-
-priv fn drain_commands(mut pending: Vec<Pending>, cmds: std.sync.Channel<SessionCmd>) {
-    loop {
-        let got = cmds.try_recv()
-        let .Ok(cmd) = move got else { break }
-        enqueue_cmd(mut pending, move cmd)
-    }
-}
-
-priv fn put_back_request(cmds: std.sync.Channel<SessionCmd>, token: u64, move req: ExtRequest) {
-    let rest: Vec<SessionCmd> = Vec.new<SessionCmd>()
-    loop {
-        let got = cmds.try_recv()
-        let .Ok(cmd) = move got else { break }
-        rest.push(move cmd)
-    }
-    let _ = cmds.try_send(.Request { token, req })
-    while !rest.is_empty() {
-        let item = rest.try_remove(0u64)
-        let .Some(cmd) = item else { break }
-        let _ = cmds.try_send(move cmd)
-    }
-}
-
-priv fn write_line(mut c: std.sys.IoChild, line: str) -> bool {
-    let bytes = std.bytes.of_str(line)
-    try {
-        c.write_all(bytes.view_of())?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-}
-
-priv fn handle_pump_cmd(
-    mut active: Active,
-    mut pending: Vec<Pending>,
-    move cmd: SessionCmd,
-    mut c: std.sys.IoChild,
-) -> PumpOutcome {
-    match cmd {
-        .Stop => .Stop
-        .Request { token, req } => {
-            let new_is_query = is_query_req(req)
-            if active.kind is .Query && new_is_query {
-                enqueue_pending(mut pending, token, move req)
-                if !active.cancelled {
-                    active.cancelled = true
-                    let maybe_line: Option<str> = try {
-                        .Some(encode_cancel(active.id)?)
-                    } catch {
-                        ProtocolError { .. } => .None
-                    }
-                    if maybe_line is .Some(line) {
-                        if !write_line(mut c, line) {
-                            return .WriteFailed
-                        }
-                    }
-                }
-            } else {
-                enqueue_pending(mut pending, token, move req)
-            }
-            .Ok
-        }
-    }
-}
-
-priv fn pump_commands(
-    mut active: Active,
-    mut pending: Vec<Pending>,
-    cmds: std.sync.Channel<SessionCmd>,
-    mut c: std.sys.IoChild,
-) -> PumpOutcome {
-    let outcome: PumpOutcome = .Ok
-    let running = true
-    while running {
-        let got = cmds.try_recv()
-        if got is .Err(.Closed) {
-            outcome = .Closed
-            running = false
-            continue
-        }
-        let .Ok(cmd) = move got else {
-            outcome = .Ok
-            running = false
-            continue
-        }
-        let step = handle_pump_cmd(mut active, mut pending, move cmd, mut c)
-        if !(step is .Ok) {
-            outcome = step
-            running = false
-        }
-    }
-    outcome
-}
-
-priv fn graceful_stop(mut c: std.sys.IoChild, grace_ms: u64) {
-    let line = encode_shutdown()
-    let _wrote = write_line(mut c, line)
-    let waited: Option<std.sys.Exit> = try {
-        std.sys.IoChild.wait_within(mut c, grace_ms * NANOS_PER_MS)?
+/// Truncating the same inode is safe while the child appends: O_APPEND writes resume at offset 0.
+priv fn maybe_truncate_log(path: str) needs { std.sys.Fs } {
+    let size_opt: Option<u64> = try {
+        .Some(std.sys.Fs.stat(path)?.len)
     } catch {
         std.sys.IoError { .. } => .None
     }
-    let _ = waited
+    let .Some(size) = size_opt else { return }
+    if size <= MAX_LOG_GROWTH_BYTES {
+        return
+    }
+    let opened: Option<std.os.Fd> = try {
+        .Some(std.sys.Fs.open(path, std.sys.OpenHow.WriteOnly)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(fd) = opened else { return }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.Fs.truncate(fd, 0u64)?
+    } catch {
+        e => ignore_io(e)
+    }
+}
+
+priv fn enqueue_waiting(mut waiting: Vec<PendingRequest>, token: u64, move req: ExtRequest) {
+    let is_q = is_query_req(req)
+    if is_q && !waiting.is_empty() {
+        let last = waiting.len() - 1u64
+        if is_query_req(waiting[last].req) {
+            let _old = waiting.try_pop()
+            waiting.push(PendingRequest { token, req })
+            return
+        }
+    }
+    waiting.push(PendingRequest { token, req })
+}
+
+priv fn normalize_waiting(mut waiting: Vec<PendingRequest>) {
+    let copy: Vec<PendingRequest> = Vec.new<PendingRequest>()
+    while !waiting.is_empty() {
+        let item = waiting.try_remove(0u64)
+        let .Some(p) = item else { break }
+        enqueue_waiting(mut copy, p.token, move p.req)
+    }
+    let _old = std.mem.replace(mut waiting, move copy)
+}
+
+/// Drains queued requests for a failing session. A Stop ends the drain and is consumed as handled;
+/// commands behind it belong to the next life.
+priv fn drain_until_stop(mut waiting: Vec<PendingRequest>, cmds: std.sync.Channel<SessionCmd>) {
+    loop {
+        let got = cmds.try_recv()
+        if got is .Err(.Closed) {
+            return
+        }
+        let .Ok(cmd) = move got else { return }
+        match cmd {
+            .Stop => return
+            .Request { token, req } => enqueue_waiting(mut waiting, token, move req)
+        }
+    }
 }
 
 priv fn child_ended_reason(mut c: std.sys.IoChild) -> str {
@@ -419,57 +444,672 @@ priv fn child_ended_reason(mut c: std.sys.IoChild) -> str {
     }
 }
 
-priv fn fail_session(
-    active: Active,
-    mut pending: Vec<Pending>,
-    cmds: std.sync.Channel<SessionCmd>,
-    emit: std.sync.Sink<SessionEvent>,
-    log_path: str,
-    reason: str,
-) needs { std.sys.Fs, SessionWake } {
-    drain_commands(mut pending, cmds)
-    let tail = log_tail(log_path)
-    match active.kind {
-        .None => {
-            if pending.is_empty() {
-                emit_event(emit, .Failed { token: 0u64, reason: reason.clone(), log_tail: tail.clone() })
+/// Best-effort shutdown: one non-blocking write attempt, then wait up to the grace period.
+priv fn graceful_stop(mut c: std.sys.IoChild, grace_ms: u64) {
+    let line = encode_shutdown()
+    let bytes = std.bytes.of_str(line)
+    try {
+        let _ = c.write_some(bytes.view_of())?
+    } catch {
+        e => ignore_io(e)
+    }
+    try {
+        let _ = std.sys.IoChild.wait_within(mut c, grace_ms * NANOS_PER_MS)?
+    } catch {
+        e => ignore_io(e)
+    }
+}
+
+priv fn Session.start(mut s: Session, cfg: SessionConfig) -> Option<str> needs { std.sys.Clock } {
+    let req_id = s.next_id
+    let encode_error = ""
+    let encoded: Option<str> = try {
+        .Some(encode_request(req_id, cfg.init)?)
+    } catch {
+        ProtocolError { message } => {
+            encode_error = message
+            .None
+        }
+    }
+    if encoded is .None {
+        return .Some(encode_error)
+    }
+    let line = match move encoded {
+        .Some(l) => l
+        .None => return .Some(encode_error)
+    }
+    s.next_id += 1i64
+    s.active = .Some(Active {
+        kind: .Initialize
+        token: 0u64
+        id: req_id
+        cancelled: false
+        deadline_ns: std.sys.Clock.now() + cfg.limits.init_ms * NANOS_PER_MS
+    })
+    s.outgoing.push_str(line)
+    .None
+}
+
+priv fn Session.queue_request(
+    mut s: Session,
+    cfg: SessionConfig,
+    token: u64,
+    move req: ExtRequest,
+) -> Option<str> needs { std.sys.Clock } {
+    let req_id = s.next_id
+    let kind = request_kind(req)
+    let encode_error = ""
+    let encoded: Option<str> = try {
+        .Some(encode_request(req_id, req)?)
+    } catch {
+        ProtocolError { message } => {
+            encode_error = message
+            .None
+        }
+    }
+    if encoded is .None {
+        return .Some(encode_error)
+    }
+    let line = match move encoded {
+        .Some(l) => l
+        .None => return .Some(encode_error)
+    }
+    s.next_id += 1i64
+    s.active = .Some(Active {
+        kind
+        token
+        id: req_id
+        cancelled: false
+        deadline_ns: std.sys.Clock.now() + limit_ms(kind, cfg.limits) * NANOS_PER_MS
+    })
+    s.outgoing.push_str(line)
+    .None
+}
+
+priv fn Session.accept_command(mut s: Session, token: u64, move req: ExtRequest) {
+    let new_is_query = is_query_req(req)
+    let active_opt = s.active
+    if active_opt is .Some(active) && active.kind is .Query && new_is_query {
+        enqueue_waiting(mut s.waiting, token, move req)
+        if !active.cancelled {
+            let updated = Active {
+                kind: active.kind
+                token: active.token
+                id: active.id
+                cancelled: true
+                deadline_ns: active.deadline_ns
+            }
+            s.active = .Some(updated)
+            let cancel_line: Option<str> = try {
+                .Some(encode_cancel(active.id)?)
+            } catch {
+                ProtocolError { .. } => .None
+            }
+            if cancel_line is .Some(line) {
+                s.outgoing.push_str(line)
             }
         }
-        .Initialize => {
-            if pending.is_empty() {
-                emit_event(emit, .Failed { token: 0u64, reason: reason.clone(), log_tail: tail.clone() })
+    } else {
+        enqueue_waiting(mut s.waiting, token, move req)
+    }
+}
+
+priv fn Session.pump_commands(mut s: Session, cmds: std.sync.Channel<SessionCmd>) -> PumpOutcome {
+    let outcome: PumpOutcome = .Ok
+    let running = true
+    while running {
+        let got = cmds.try_recv()
+        if got is .Err(.Closed) {
+            outcome = .Closed
+            running = false
+            continue
+        }
+        let .Ok(cmd) = move got else {
+            outcome = .Ok
+            running = false
+            continue
+        }
+        match cmd {
+            .Stop => {
+                outcome = .Stop
+                running = false
+            }
+            .Request { token, req } => s.accept_command(token, move req)
+        }
+    }
+    outcome
+}
+
+priv fn Session.flush_output(mut s: Session, mut c: std.sys.IoChild) -> FlushOutcome {
+    if s.out_offset >= s.outgoing.len() {
+        if s.outgoing.len() > 0u64 {
+            s.outgoing.clear()
+            s.out_offset = 0u64
+        }
+        return .Empty
+    }
+    while s.out_offset < s.outgoing.len() {
+        let written = 0u64
+        let blocked = false
+        let failed = false
+        try {
+            written = c.write_some(s.outgoing.view_range(s.out_offset, s.outgoing.len()))?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock {
+                    blocked = true
+                } else {
+                    failed = true
+                }
             }
         }
-        _ => {
-            if !active.cancelled {
-                emit_event(emit, .Failed { token: active.token, reason: reason.clone(), log_tail: tail.clone() })
+        if failed {
+            return .Failed
+        }
+        if blocked || written == 0u64 {
+            return .Pending
+        }
+        s.out_offset += written
+    }
+    s.outgoing.clear()
+    s.out_offset = 0u64
+    .Empty
+}
+
+priv fn Session.read_output(
+    mut s: Session,
+    mut c: std.sys.IoChild,
+    wait_ns: u64,
+) -> ReadOutcome {
+    let got = 0u64
+    let timed_out = false
+    let failed = false
+    try {
+        got = c.read_stdout_within(mut s.incoming, wait_ns)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut {
+                timed_out = true
+            } else {
+                failed = true
             }
         }
     }
-    for p in pending {
-        emit_event(emit, .Failed { token: p.token, reason: reason.clone(), log_tail: tail.clone() })
+    if failed {
+        return .Failed
+    }
+    if timed_out {
+        return .Timeout
+    }
+    if got == 0u64 {
+        return .Eof
+    }
+    .Data
+}
+
+priv fn Session.finish_request(mut s: Session, cfg: SessionConfig) needs { std.sys.Fs, std.sys.Clock } {
+    s.active = .None
+    s.last_active_ns = std.sys.Clock.now()
+    maybe_truncate_log(cfg.log_path)
+}
+
+priv fn Session.record_stray(mut s: Session, cfg: SessionConfig, text: str) needs { std.sys.Fs } {
+    if text.is_empty() {
+        return
+    }
+    if s.stray_logged >= MAX_STRAY_LOG_BYTES {
+        if !s.stray_notice_sent {
+            append_log(cfg.log_path, STRAY_CAP_NOTICE)
+            s.stray_notice_sent = true
+        }
+        return
+    }
+    let remaining = MAX_STRAY_LOG_BYTES - s.stray_logged
+    let data = std.bytes.of_str(text)
+    if data.len() <= remaining {
+        append_log(cfg.log_path, text)
+        s.stray_logged += data.len()
+        if s.stray_logged >= MAX_STRAY_LOG_BYTES {
+            append_log(cfg.log_path, STRAY_CAP_NOTICE)
+            s.stray_notice_sent = true
+        }
+        return
+    }
+    let cut = utf8_cut_end(data, remaining, data.len())
+    let piece = std.text.from_utf8_lossy(data.view_range(0u64, cut))
+    append_log(cfg.log_path, piece)
+    s.stray_logged += cut
+    if !s.stray_notice_sent {
+        append_log(cfg.log_path, STRAY_CAP_NOTICE)
+        s.stray_notice_sent = true
+    }
+}
+
+priv fn Session.stray_active(s: Session) -> bool {
+    s.stray_logged < MAX_STRAY_LOG_BYTES || !s.stray_notice_sent
+}
+
+priv fn push_unknown_id(mut s: Session, mut stray: std.text.Builder, what: str, id: i64) {
+    if s.stray_active() {
+        stray.push_str("[stdout] dropped ${what} for unknown id ${id}\n")
+    }
+}
+
+priv fn Session.handle_line(
+    mut s: Session,
+    cfg: SessionConfig,
+    emit: std.sync.Sink<SessionEvent>,
+    move incoming: ExtIncoming,
+    mut stray: std.text.Builder,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, SessionWake } {
+    match incoming {
+        .Ignored { line } => {
+            if s.stray_active() {
+                stray.push_str("[stdout] ")
+                stray.push_str(line)
+                stray.push_byte('\n')
+            }
+            .None
+        }
+        .Malformed { message } => {
+            let active_opt = s.active
+            if active_opt is .None {
+                if s.stray_active() {
+                    stray.push_str("[stdout] malformed: ")
+                    stray.push_str(message)
+                    stray.push_byte('\n')
+                }
+                .None
+            } else {
+                .Some(message)
+            }
+        }
+        .RemoteError { id, message } => s.handle_remote_error(cfg, emit, id, move message, mut stray),
+        .Reply { id, raw } => s.handle_reply(cfg, emit, id, raw, mut stray),
+    }
+}
+
+priv fn Session.handle_remote_error(
+    mut s: Session,
+    cfg: SessionConfig,
+    emit: std.sync.Sink<SessionEvent>,
+    id: i64,
+    move message: str,
+    mut stray: std.text.Builder,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, SessionWake } {
+    let active_opt = s.active
+    let .Some(active) = active_opt else {
+        push_unknown_id(mut s, mut stray, "error", id)
+        return .None
+    }
+    if id != active.id {
+        push_unknown_id(mut s, mut stray, "error", id)
+        return .None
+    }
+    if active.cancelled {
+        s.finish_request(cfg)
+        return .None
+    }
+    if active.kind is .Initialize {
+        return .Some(message)
+    }
+    answer_failed(emit, active.token, message, log_tail(cfg.log_path))
+    s.finish_request(cfg)
+    .None
+}
+
+priv fn Session.handle_reply(
+    mut s: Session,
+    cfg: SessionConfig,
+    emit: std.sync.Sink<SessionEvent>,
+    id: i64,
+    raw: str,
+    mut stray: std.text.Builder,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, SessionWake } {
+    let active_opt = s.active
+    let .Some(active) = active_opt else {
+        push_unknown_id(mut s, mut stray, "reply", id)
+        return .None
+    }
+    if id != active.id {
+        push_unknown_id(mut s, mut stray, "reply", id)
+        return .None
+    }
+    if active.cancelled {
+        s.finish_request(cfg)
+        return .None
+    }
+    let decoded: std.Result<ExtReply, ProtocolError> = try {
+        .Ok(decode_reply(raw)?)
+    } catch {
+        ProtocolError { message } => .Err(ProtocolError { message })
+    }
+    if active.kind is .Initialize {
+        match move decoded {
+            .Ok(_reply) => {
+                emit_event(emit, .Ready)
+                s.ready = true
+                s.finish_request(cfg)
+                .None
+            }
+            .Err(err) => .Some(err.message)
+        }
+    } else {
+        match move decoded {
+            .Ok(reply) => {
+                emit_event(emit, .Replied { token: active.token, reply: move reply })
+                s.finish_request(cfg)
+                .None
+            }
+            .Err(err) => {
+                answer_failed(emit, active.token, err.message, log_tail(cfg.log_path))
+                s.finish_request(cfg)
+                .None
+            }
+        }
+    }
+}
+
+priv fn Session.handle_input(
+    mut s: Session,
+    cfg: SessionConfig,
+    emit: std.sync.Sink<SessionEvent>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, SessionWake } {
+    let stray = std.text.Builder.new()
+    let scanning = true
+    while scanning {
+        let nl_opt: Option<u64> = .None
+        let k = s.scan_pos
+        while k < s.incoming.len() {
+            if s.incoming.byte(k) == '\n' {
+                nl_opt = .Some(k)
+                break
+            }
+            k += 1u64
+        }
+        let .Some(nl) = nl_opt else {
+            s.scan_pos = s.incoming.len()
+            let over = s.incoming.len() > MAX_MESSAGE_BYTES + 1u64 ||
+                (s.incoming.len() == MAX_MESSAGE_BYTES + 1u64 &&
+                    s.incoming.byte(s.incoming.len() - 1u64) != '\r')
+            if over {
+                return .Some("message is larger than 4 MiB")
+            }
+            scanning = false
+            continue
+        }
+        let incoming: ExtIncoming = decode_line(s.incoming.view_range(0u64, nl + 1u64))
+        s.incoming.consume(nl + 1u64)
+        s.scan_pos = 0u64
+        let fail_opt = s.handle_line(cfg, emit, move incoming, mut stray)
+        if fail_opt is .Some(reason) {
+            flush_stray(mut s, cfg, move stray)
+            return .Some(reason)
+        }
+    }
+    flush_stray(mut s, cfg, move stray)
+    .None
+}
+
+priv fn flush_stray(mut s: Session, cfg: SessionConfig, move stray: std.text.Builder) needs { std.sys.Fs } {
+    if !stray.is_empty() {
+        let text = stray.finish()
+        s.record_stray(cfg, text)
+    }
+}
+
+priv fn Session.stop_life(
+    mut s: Session,
+    cfg: SessionConfig,
+    emit: std.sync.Sink<SessionEvent>,
+) needs { std.sys.Fs, SessionWake } {
+    let tail = log_tail(cfg.log_path)
+    match s.active {
+        .Some(active) => {
+            if !(active.kind is .Initialize) && !active.cancelled {
+                answer_failed(emit, active.token, STOP_REASON, tail)
+            }
+        }
+        .None => ()
+    }
+    for p in s.waiting {
+        answer_failed(emit, p.token, STOP_REASON, tail)
+    }
+    s.waiting.clear()
+    s.active = .None
+}
+
+priv fn Session.fail_life(
+    mut s: Session,
+    cfg: SessionConfig,
+    cmds: std.sync.Channel<SessionCmd>,
+    emit: std.sync.Sink<SessionEvent>,
+    reason: str,
+) needs { std.sys.Fs, SessionWake } {
+    drain_until_stop(mut s.waiting, cmds)
+    let tail = log_tail(cfg.log_path)
+    match s.active {
+        .Some(active) => {
+            if active.kind is .Initialize {
+                if s.waiting.is_empty() {
+                    answer_failed(emit, 0u64, reason, tail)
+                }
+            } else if !active.cancelled {
+                answer_failed(emit, active.token, reason, tail)
+            }
+        }
+        .None => {
+            if s.waiting.is_empty() {
+                answer_failed(emit, 0u64, reason, tail)
+            }
+        }
+    }
+    for p in s.waiting {
+        answer_failed(emit, p.token, reason, tail)
+    }
+    s.waiting.clear()
+    s.active = .None
+}
+
+priv fn Session.discard_work(mut s: Session) {
+    s.active = .None
+    s.waiting.clear()
+}
+
+priv fn Session.end(
+    mut s: Session,
+    mut c: std.sys.IoChild,
+    cfg: SessionConfig,
+    emit: std.sync.Sink<SessionEvent>,
+    outcome: PumpOutcome,
+) needs { std.sys.Fs, SessionWake } {
+    match outcome {
+        .Ok => ()
+        .Stop => {
+            s.stop_life(cfg, emit)
+            graceful_stop(mut c, cfg.limits.stop_grace_ms)
+        }
+        .Closed => {
+            s.discard_work()
+            graceful_stop(mut c, cfg.limits.stop_grace_ms)
+        }
+    }
+}
+
+priv fn Session.wait_idle(
+    mut s: Session,
+    mut c: std.sys.IoChild,
+    cfg: SessionConfig,
+    cmds: std.sync.Channel<SessionCmd>,
+    emit: std.sync.Sink<SessionEvent>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, SessionWake } {
+    maybe_truncate_log(cfg.log_path)
+    while true {
+        let now = std.sys.Clock.now()
+        let idle_deadline = s.last_active_ns + cfg.limits.idle_ms * NANOS_PER_MS
+        if now >= idle_deadline {
+            graceful_stop(mut c, cfg.limits.stop_grace_ms)
+            return false
+        }
+        let remaining = idle_deadline - now
+        let recv = cmds.recv_timeout(remaining)
+        let .Ok(cmd) = move recv else {
+            graceful_stop(mut c, cfg.limits.stop_grace_ms)
+            return false
+        }
+        match cmd {
+            .Stop => {
+                s.stop_life(cfg, emit)
+                graceful_stop(mut c, cfg.limits.stop_grace_ms)
+                return false
+            }
+            .Request { token, req } => {
+                let exited: Option<std.sys.Exit> = try {
+                    std.sys.IoChild.try_wait(mut c)?
+                } catch {
+                    std.sys.IoError { .. } => .None
+                }
+                if exited is .Some(_exit) {
+                    enqueue_waiting(mut s.waiting, token, move req)
+                    return false
+                }
+                enqueue_waiting(mut s.waiting, token, move req)
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn Session.step_active(
+    mut s: Session,
+    mut c: std.sys.IoChild,
+    cfg: SessionConfig,
+    cmds: std.sync.Channel<SessionCmd>,
+    emit: std.sync.Sink<SessionEvent>,
+) -> bool needs { std.sys.Fs, std.sys.Clock, SessionWake } {
+    let .Some(active) = s.active else { return false }
+    let now = std.sys.Clock.now()
+    if now >= active.deadline_ns {
+        let reason = timeout_reason(active.kind, cfg.limits)
+        s.fail_life(cfg, cmds, emit, reason)
+        return true
+    }
+    let flushed = s.flush_output(mut c)
+    if flushed is .Failed {
+        let reason = child_ended_reason(mut c)
+        s.fail_life(cfg, cmds, emit, reason)
+        return true
+    }
+    let now2 = std.sys.Clock.now()
+    if now2 >= active.deadline_ns {
+        return false
+    }
+    let slice_ns = cfg.limits.slice_ms * NANOS_PER_MS
+    let base_wait = if flushed is .Pending {
+        OUTPUT_PENDING_WAIT_NANOS
+    } else {
+        slice_ns
+    }
+    let remaining = active.deadline_ns - now2
+    let wait_ns = if remaining < base_wait { remaining } else { base_wait }
+    let wait_for = if wait_ns == 0u64 { 1u64 } else { wait_ns }
+    let read = s.read_output(mut c, wait_for)
+    if read is .Timeout {
+        return false
+    }
+    if read is .Failed {
+        s.fail_life(cfg, cmds, emit, "Could not read from the extension")
+        return true
+    }
+    if read is .Eof {
+        let reason = child_ended_reason(mut c)
+        s.fail_life(cfg, cmds, emit, reason)
+        return true
+    }
+    let line_out = s.handle_input(cfg, emit)
+    if line_out is .Some(reason) {
+        s.fail_life(cfg, cmds, emit, reason)
+        return true
+    }
+    false
+}
+
+priv fn drive(
+    mut s: Session,
+    mut c: std.sys.IoChild,
+    cfg: SessionConfig,
+    cmds: std.sync.Channel<SessionCmd>,
+    emit: std.sync.Sink<SessionEvent>,
+) needs { std.sys.Fs, std.sys.Clock, SessionWake } {
+    while true {
+        let pumped = s.pump_commands(cmds)
+        if !(pumped is .Ok) {
+            s.end(mut c, cfg, emit, pumped)
+            return
+        }
+        if s.active is .None {
+            if !s.ready {
+                return
+            }
+            if s.waiting.is_empty() {
+                if !s.wait_idle(mut c, cfg, cmds, emit) {
+                    return
+                }
+                continue
+            }
+            let next_opt = s.waiting.try_remove(0u64)
+            let .Some(next_p) = next_opt else { continue }
+            let token = next_p.token
+            let encode_fail = s.queue_request(cfg, token, move next_p.req)
+            if encode_fail is .Some(reason) {
+                answer_failed(emit, token, reason, log_tail(cfg.log_path))
+            }
+            continue
+        }
+        if s.step_active(mut c, cfg, cmds, emit) {
+            return
+        }
     }
 }
 
 /// Runs one process life: start the child, initialize it, serve requests until the process ends,
 /// is stopped, idles out, or the command channel closes. On a session failure, queued requests
-/// are answered with Failed rather than left for the next life; the idle-dead path is the one
-/// exception: its waking request is put back at the front of the channel unanswered and the next
-/// run_session call serves it.
+/// are answered with Failed; Stop answers the active request and waiting requests with Failed
+/// without draining the channel, and channel close emits only Stopped. On the idle-dead path the
+/// waking request is left in `waiting` for the next run_session call; every other return leaves
+/// `waiting` empty.
 pub fn run_session(
     cfg: SessionConfig,
+    mut waiting: Vec<PendingRequest>,
     cmds: std.sync.Channel<SessionCmd>,
     emit: std.sync.Sink<SessionEvent>,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, SessionWake } {
     defer emit_event(emit, .Stopped)
     prepare_log(cfg)
-    let pending: Vec<Pending> = Vec.new<Pending>()
-    let active = Active {
-        kind: .Initialize
-        token: 0u64
-        id: 0i64
-        cancelled: false
-        deadline_ns: 0u64
+    // The linear child stays a local and is passed mut to helpers; moving it in and out of Session
+    // is not needed and avoids linear-field ownership across the spawn failure path.
+    let s = Session {
+        active: .None
+        waiting: std.mem.take(mut waiting)
+        outgoing: std.bytes.Bytes.new()
+        out_offset: 0u64
+        incoming: std.bytes.Bytes.new()
+        scan_pos: 0u64
+        next_id: 1i64
+        stray_logged: 0u64
+        stray_notice_sent: false
+        ready: false
+        last_active_ns: std.sys.Clock.now()
+    }
+    defer {
+        let _old = std.mem.replace(mut waiting, move s.waiting)
+    }
+    normalize_waiting(mut s.waiting)
+    let start_err = s.start(cfg)
+    if start_err is .Some(reason) {
+        s.fail_life(cfg, cmds, emit, reason)
+        return
     }
     let cmd = std.sys.Command {
         program: cfg.program.clone()
@@ -487,320 +1127,11 @@ pub fn run_session(
     } catch {
         std.sys.IoError { kind, .. } => {
             let reason = spawn_failure_reason(cfg.program, kind)
-            fail_session(active, mut pending, cmds, emit, cfg.log_path, reason)
+            s.fail_life(cfg, cmds, emit, reason)
             .None
         }
     }
-    let c: std.sys.IoChild = match move child_opt {
-        .Some(child) => child
-        .None => return
-    }
+    let .Some(c) = move child_opt else { return }
     defer std.sys.IoChild.abort(move c)
-
-    let init_line: Option<str> = try {
-        .Some(encode_request(1i64, cfg.init)?)
-    } catch {
-        ProtocolError { message } => {
-            fail_session(active, mut pending, cmds, emit, cfg.log_path, message)
-            .None
-        }
-    }
-    if init_line is .None {
-        return
-    }
-    let line = match move init_line {
-        .Some(l) => l
-        .None => return
-    }
-    if !write_line(mut c, line) {
-        let reason = child_ended_reason(mut c)
-        let timeout_active = Active { kind: .Initialize, token: 0u64, id: 1i64, cancelled: false, deadline_ns: 0u64 }
-        fail_session(timeout_active, mut pending, cmds, emit, cfg.log_path, reason)
-        return
-    }
-    active = Active {
-        kind: .Initialize
-        token: 0u64
-        id: 1i64
-        cancelled: false
-        deadline_ns: std.sys.Clock.now() + cfg.limits.init_ms * NANOS_PER_MS
-    }
-    let next_id: i64 = 2i64
-    let ready = false
-    let buf = std.bytes.Bytes.new()
-    let scan_pos = 0u64
-    let last_active_ns = std.sys.Clock.now()
-
-    while true {
-        if active.kind is .None {
-            if ready {
-                let pumped = pump_commands(mut active, mut pending, cmds, mut c)
-                match pumped {
-                    .Stop => {
-                        graceful_stop(mut c, cfg.limits.stop_grace_ms)
-                        return
-                    }
-                    .Closed => {
-                        graceful_stop(mut c, cfg.limits.stop_grace_ms)
-                        return
-                    }
-                    .WriteFailed => {
-                        graceful_stop(mut c, cfg.limits.stop_grace_ms)
-                        return
-                    }
-                    .Ok => ()
-                }
-                if pending.is_empty() {
-                    let idle_done = false
-                    while !idle_done {
-                        let now = std.sys.Clock.now()
-                        let idle_deadline = last_active_ns + cfg.limits.idle_ms * NANOS_PER_MS
-                        if now >= idle_deadline {
-                            graceful_stop(mut c, cfg.limits.stop_grace_ms)
-                            return
-                        }
-                        let remaining = idle_deadline - now
-                        let recv = cmds.recv_timeout(remaining)
-                        let .Ok(cmd) = move recv else {
-                            graceful_stop(mut c, cfg.limits.stop_grace_ms)
-                            return
-                        }
-                        match cmd {
-                            .Stop => {
-                                graceful_stop(mut c, cfg.limits.stop_grace_ms)
-                                return
-                            }
-                            .Request { token, req } => {
-                                let exited: Option<std.sys.Exit> = try {
-                                    std.sys.IoChild.try_wait(mut c)?
-                                } catch {
-                                    std.sys.IoError { .. } => .None
-                                }
-                                if exited is .Some(_exit) {
-                                    put_back_request(cmds, token, move req)
-                                    return
-                                }
-                                enqueue_pending(mut pending, token, move req)
-                                idle_done = true
-                            }
-                        }
-                    }
-                    continue
-                }
-                let next_p_opt = pending.try_remove(0u64)
-                if next_p_opt is .Some(next_p) {
-                    let token = next_p.token
-                    let kind = request_kind(next_p.req)
-                    let req_id = next_id
-                    next_id += 1i64
-                    let encoded: Option<str> = try {
-                        .Some(encode_request(req_id, next_p.req)?)
-                    } catch {
-                        ProtocolError { message } => {
-                            emit_event(emit, .Failed { token, reason: message, log_tail: log_tail(cfg.log_path) })
-                            .None
-                        }
-                    }
-                    if encoded is .Some(request_line) {
-                        if !write_line(mut c, request_line) {
-                            let reason = child_ended_reason(mut c)
-                            let failed_active = Active { kind, token, id: req_id, cancelled: false, deadline_ns: 0u64 }
-                            fail_session(failed_active, mut pending, cmds, emit, cfg.log_path, reason)
-                            return
-                        }
-                        active = Active {
-                            kind
-                            token
-                            id: req_id
-                            cancelled: false
-                            deadline_ns: std.sys.Clock.now() + limit_ms(kind, cfg.limits) * NANOS_PER_MS
-                        }
-                    }
-                    continue
-                }
-                continue
-            }
-            return
-        }
-
-        let now0 = std.sys.Clock.now()
-        if now0 >= active.deadline_ns {
-            let reason = timeout_reason(active.kind, cfg.limits)
-            fail_session(active, mut pending, cmds, emit, cfg.log_path, reason)
-            return
-        }
-        let pumped = pump_commands(mut active, mut pending, cmds, mut c)
-        match pumped {
-            .Stop => {
-                graceful_stop(mut c, cfg.limits.stop_grace_ms)
-                return
-            }
-            .Closed => {
-                graceful_stop(mut c, cfg.limits.stop_grace_ms)
-                return
-            }
-            .WriteFailed => {
-                let reason = child_ended_reason(mut c)
-                fail_session(active, mut pending, cmds, emit, cfg.log_path, reason)
-                return
-            }
-            .Ok => ()
-        }
-        let now1 = std.sys.Clock.now()
-        if now1 >= active.deadline_ns {
-            let reason = timeout_reason(active.kind, cfg.limits)
-            fail_session(active, mut pending, cmds, emit, cfg.log_path, reason)
-            return
-        }
-        let slice_ns = cfg.limits.slice_ms * NANOS_PER_MS
-        let remaining = active.deadline_ns - now1
-        let wait_ns = if remaining < slice_ns { remaining } else { slice_ns }
-        let wait_for = if wait_ns == 0u64 { 1u64 } else { wait_ns }
-        let got: u64 = 0u64
-        let timed_out = false
-        let read_failed = false
-        try {
-            got = c.read_stdout_within(mut buf, wait_for)?
-        } catch {
-            std.sys.IoError { kind, .. } => {
-                if kind is .TimedOut {
-                    timed_out = true
-                } else {
-                    read_failed = true
-                }
-            }
-        }
-        if read_failed {
-            fail_session(active, mut pending, cmds, emit, cfg.log_path, "Could not read from the extension")
-            return
-        }
-        if timed_out {
-            continue
-        }
-        if got == 0u64 {
-            let reason = child_ended_reason(mut c)
-            fail_session(active, mut pending, cmds, emit, cfg.log_path, reason)
-            return
-        }
-        let stray = std.text.Builder.new()
-        let scanning = true
-        while scanning {
-            let nl_opt: Option<u64> = .None
-            let k = scan_pos
-            while k < buf.len() {
-                if buf.byte(k) == '\n' {
-                    nl_opt = .Some(k)
-                    break
-                }
-                k += 1u64
-            }
-            match nl_opt {
-                .None => {
-                    scan_pos = buf.len()
-                    let over = buf.len() > MAX_MESSAGE_BYTES + 1u64 ||
-                        (buf.len() == MAX_MESSAGE_BYTES + 1u64 && buf.byte(buf.len() - 1u64) != '\r')
-                    if over {
-                        fail_session(active, mut pending, cmds, emit, cfg.log_path, "message is larger than 4 MiB")
-                        return
-                    }
-                    scanning = false
-                }
-                .Some(nl) => {
-                    let incoming: ExtIncoming = decode_line(buf.view_range(0u64, nl + 1u64))
-                    buf.consume(nl + 1u64)
-                    scan_pos = 0u64
-                    match incoming {
-                        .Ignored { line } => {
-                            stray.push_str("[stdout] ")
-                            stray.push_str(line)
-                            stray.push_byte('\n')
-                        }
-                        .Malformed { message } => {
-                            if active.kind is .None {
-                                stray.push_str("[stdout] malformed: ")
-                                stray.push_str(message)
-                                stray.push_byte('\n')
-                            } else {
-                                fail_session(active, mut pending, cmds, emit, cfg.log_path, message)
-                                return
-                            }
-                        }
-                        .RemoteError { id, message } => {
-                            if active.kind is .None || id != active.id {
-                                stray.push_str("[stdout] dropped error for unknown id ${id}\n")
-                            } else if active.cancelled {
-                                active.kind = .None
-                                active.cancelled = false
-                                last_active_ns = std.sys.Clock.now()
-                            } else if active.kind is .Initialize {
-                                fail_session(active, mut pending, cmds, emit, cfg.log_path, message)
-                                return
-                            } else {
-                                emit_event(emit, .Failed {
-                                    token: active.token
-                                    reason: message
-                                    log_tail: log_tail(cfg.log_path)
-                                })
-                                active.kind = .None
-                                active.cancelled = false
-                                last_active_ns = std.sys.Clock.now()
-                            }
-                        }
-                        .Reply { id, raw } => {
-                            if active.kind is .None || id != active.id {
-                                stray.push_str("[stdout] dropped reply for unknown id ${id}\n")
-                            } else if active.cancelled {
-                                active.kind = .None
-                                active.cancelled = false
-                                last_active_ns = std.sys.Clock.now()
-                            } else {
-                                let decoded: std.Result<ExtReply, ProtocolError> = try {
-                                    .Ok(decode_reply(raw)?)
-                                } catch {
-                                    ProtocolError { message } => .Err(ProtocolError { message })
-                                }
-                                if active.kind is .Initialize {
-                                    match move decoded {
-                                        .Ok(_reply) => {
-                                            emit_event(emit, .Ready)
-                                            active.kind = .None
-                                            active.cancelled = false
-                                            ready = true
-                                            last_active_ns = std.sys.Clock.now()
-                                        }
-                                        .Err(err) => {
-                                            fail_session(active, mut pending, cmds, emit, cfg.log_path, err.message)
-                                            return
-                                        }
-                                    }
-                                } else {
-                                    match move decoded {
-                                        .Ok(reply) => {
-                                            emit_event(emit, .Replied { token: active.token, reply: move reply })
-                                            active.kind = .None
-                                            active.cancelled = false
-                                            last_active_ns = std.sys.Clock.now()
-                                        }
-                                        .Err(err) => {
-                                            emit_event(emit, .Failed {
-                                                token: active.token
-                                                reason: err.message
-                                                log_tail: log_tail(cfg.log_path)
-                                            })
-                                            active.kind = .None
-                                            active.cancelled = false
-                                            last_active_ns = std.sys.Clock.now()
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !stray.is_empty() {
-            append_log(cfg.log_path, stray.finish())
-        }
-    }
+    drive(mut s, mut c, cfg, cmds, emit)
 }
