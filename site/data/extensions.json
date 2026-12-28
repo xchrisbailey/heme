@@ -1,0 +1,121 @@
+{
+  "repo": "xchrisbailey/heme-extensions",
+  "repo_url": "https://github.com/xchrisbailey/heme-extensions",
+  "install_script_url": "https://raw.githubusercontent.com/xchrisbailey/heme-extensions/main/install.sh",
+  "extensions": [
+    {
+      "id": "file-search",
+      "name": "Fast File Search",
+      "description": "Native Blood fuzzy file search across Desktop, Documents, and Downloads with in-memory indexing and sub-millisecond ranking.",
+      "category": "Productivity",
+      "runtime": "blood",
+      "requirements": "Blood 0.0.25 (built locally on install)",
+      "commands": [
+        { "id": "search", "title": "Search Files", "keyword": "files" }
+      ]
+    },
+    {
+      "id": "jwt",
+      "name": "JWT Inspector",
+      "description": "Decode JWT headers, payloads, and live expiration status 100% locally in native Blood with zero network calls.",
+      "category": "Developer",
+      "runtime": "blood",
+      "requirements": "Blood 0.0.25 (built locally on install)",
+      "commands": [
+        { "id": "decode", "title": "Inspect JWT", "keyword": "jwt" }
+      ]
+    },
+    {
+      "id": "json-tools",
+      "name": "JSON Tools",
+      "description": "Validate, pretty-print, minify, and browse JSON keys or arrays natively in Blood, including a multi-line formatter form.",
+      "category": "Developer",
+      "runtime": "blood",
+      "requirements": "Blood 0.0.25 (built locally on install)",
+      "commands": [
+        { "id": "inspect", "title": "Inspect JSON", "keyword": "json" },
+        { "id": "format", "title": "Format JSON", "keyword": "" }
+      ]
+    },
+    {
+      "id": "emoji",
+      "name": "Emoji Picker",
+      "description": "Search and copy 270+ curated emoji by name, category, or mood.",
+      "category": "Productivity",
+      "runtime": "lua",
+      "requirements": "None (pure Lua)",
+      "commands": [
+        { "id": "search", "title": "Search Emoji", "keyword": "emoji" }
+      ]
+    },
+    {
+      "id": "dev-utils",
+      "name": "Dev Utils",
+      "description": "Generate UUID v4, random hex/base64/URL-safe tokens, or encode, decode, and hash text with Base64, URL encoding, SHA-256, and MD5.",
+      "category": "Developer",
+      "runtime": "lua",
+      "requirements": "None (pure Lua + macOS built-ins)",
+      "commands": [
+        { "id": "generate", "title": "Generate UUID & Tokens", "keyword": "gen" },
+        { "id": "encode", "title": "Encode, Decode & Hash", "keyword": "enc" }
+      ]
+    },
+    {
+      "id": "snippets",
+      "name": "Snippets",
+      "description": "Save, search, preview, and copy reusable text snippets using a built-in Heme form.",
+      "category": "Productivity",
+      "runtime": "lua",
+      "requirements": "None (pure Lua)",
+      "commands": [
+        { "id": "search", "title": "Search Snippets", "keyword": "snip" },
+        { "id": "add", "title": "New Snippet", "keyword": "" }
+      ]
+    },
+    {
+      "id": "ssh",
+      "name": "SSH Hosts",
+      "description": "Parse ~/.ssh/config (including Include files) to launch SSH sessions in Terminal or copy commands.",
+      "category": "Developer",
+      "runtime": "lua",
+      "requirements": "~/.ssh/config",
+      "commands": [
+        { "id": "hosts", "title": "SSH Hosts", "keyword": "ssh" }
+      ]
+    },
+    {
+      "id": "world-clock",
+      "name": "World Clock & Epoch",
+      "description": "Check current times across major cities and convert Unix timestamps or ISO-8601 dates.",
+      "category": "Utilities",
+      "runtime": "lua",
+      "requirements": "None (pure Lua)",
+      "commands": [
+        { "id": "clock", "title": "World Clock", "keyword": "time" },
+        { "id": "epoch", "title": "Epoch & Date Converter", "keyword": "epoch" }
+      ]
+    },
+    {
+      "id": "colors",
+      "name": "Colors",
+      "description": "Convert between HEX, RGB, HSL, and SwiftUI Color values, or browse Tailwind and CSS palettes.",
+      "category": "Design",
+      "runtime": "lua",
+      "requirements": "None (pure Lua)",
+      "commands": [
+        { "id": "convert", "title": "Color Converter & Palette", "keyword": "color" }
+      ]
+    },
+    {
+      "id": "network",
+      "name": "Network Info",
+      "description": "Inspect and copy your local IP, public IPv4, Wi-Fi SSID, default gateway, MAC address, and DNS servers.",
+      "category": "Utilities",
+      "runtime": "lua",
+      "requirements": "None (pure Lua + macOS built-ins)",
+      "commands": [
+        { "id": "info", "title": "Network Info", "keyword": "net" }
+      ]
+    }
+  ]
+}

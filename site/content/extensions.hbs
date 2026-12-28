@@ -1,0 +1,127 @@
+---
+title: "Extensions"
+summary: "Installable community extensions for Heme — Emoji Picker, Dev Utils, Snippets, SSH Hosts, World Clock, Colors, and Network Info."
+body_class: "surface-paper"
+---
+{{#partial src="nav"}}
+
+<section class="ext-dir-hero">
+  <div class="ext-dir-inner">
+    <div class="eyebrow">
+      <span class="spark-icon"><rubric:inline src="icons/erythro-spark.svg" /></span>
+      <span>Extensions Directory · Lua &amp; Blood</span>
+    </div>
+    <h1 class="ext-dir-title">Extensions that install in <span class="accent">one command.</span></h1>
+    <p class="ext-dir-lead">Community extensions from <a href="{{ $data.extensions.repo_url }}" rel="noopener"><code>heme-extensions</code></a> — pure Lua (zero dependencies) and native Blood (auto-built locally on install). Copy a command, run it in Terminal, and toggle it on in <strong>Settings (⌘,) → Extensions</strong>.</p>
+
+    <div class="ext-dir-all-bar">
+      <div class="ext-dir-all-label">Install all extensions at once</div>
+      <div class="snippet-bar">
+        <code>curl -fsSL {{ $data.extensions.install_script_url }} | sh -s -- --all</code>
+        <button
+          type="button"
+          class="copy-btn"
+          data-copy="curl -fsSL {{ $data.extensions.install_script_url }} | sh -s -- --all"
+          data-label="Copy"
+        >Copy</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="ext-dir-catalog" data-ext-directory>
+  <div class="ext-dir-inner">
+    <div class="ext-dir-toolbar">
+      <div class="ext-dir-search-wrap">
+        <input
+          type="search"
+          class="ext-dir-search"
+          data-ext-search
+          placeholder="Filter extensions by name, command, or keyword..."
+          aria-label="Filter extensions"
+          autocomplete="off"
+          spellcheck="false"
+        />
+      </div>
+      <div class="ext-dir-chips" role="tablist" aria-label="Filter by category">
+        <button type="button" class="ext-chip is-active" data-ext-category="all" role="tab" aria-selected="true">All</button>
+        <button type="button" class="ext-chip" data-ext-category="Productivity" role="tab" aria-selected="false">Productivity</button>
+        <button type="button" class="ext-chip" data-ext-category="Developer" role="tab" aria-selected="false">Developer</button>
+        <button type="button" class="ext-chip" data-ext-category="Utilities" role="tab" aria-selected="false">Utilities</button>
+        <button type="button" class="ext-chip" data-ext-category="Design" role="tab" aria-selected="false">Design</button>
+      </div>
+    </div>
+
+    <div class="ext-dir-grid" data-ext-grid>
+      {{#each $data.extensions.extensions as ext}}
+      <article
+        class="ext-card"
+        data-ext-card
+        data-category="{{ ext.category }}"
+        data-search="{{ ext.id }} {{ ext.name }} {{ ext.description }} {{ ext.category }} {{ ext.runtime }} {{#each ext.commands as cmd}}{{ cmd.title }} {{ cmd.keyword }} {{/each}}"
+      >
+        <div class="ext-card-top">
+          <span class="ext-card-cat">{{ ext.category }}</span>
+          <span class="ext-card-runtime ext-card-runtime-{{ ext.runtime }}">{{ ext.runtime }}</span>
+        </div>
+
+        <h2 class="ext-card-title">{{ ext.name }}</h2>
+        <p class="ext-card-desc">{{ ext.description }}</p>
+
+        <div class="ext-card-commands">
+          {{#each ext.commands as cmd}}
+          <div class="ext-cmd-row">
+            <span class="ext-cmd-title">{{ cmd.title }}</span>
+            {{#if cmd.keyword}}
+            <kbd class="ext-cmd-kw">{{ cmd.keyword }}</kbd>
+            {{/if}}
+          </div>
+          {{/each}}
+        </div>
+
+        <div class="ext-card-install">
+          <code class="ext-install-cmd">curl -fsSL {{ $data.extensions.install_script_url }} | sh -s -- {{ ext.id }}</code>
+          <div class="ext-card-actions">
+            <button
+              type="button"
+              class="btn btn-primary ext-copy-btn"
+              data-copy="curl -fsSL {{ $data.extensions.install_script_url }} | sh -s -- {{ ext.id }}"
+              data-label="Copy install command"
+            >Copy install command</button>
+            <a
+              class="ext-source-link"
+              href="{{ $data.extensions.repo_url }}/tree/main/extensions/{{ ext.id }}"
+              rel="noopener"
+            >Source &nearr;</a>
+          </div>
+        </div>
+      </article>
+      {{/each}}
+    </div>
+
+    <p class="ext-dir-empty" data-ext-empty hidden>No extensions match that filter.</p>
+
+    <div class="ext-dir-note">
+      <div>
+        <h3>Already built into Heme</h3>
+        <p>Kill Process, Open Ports, Google Chrome, Homebrew, VS Code &amp; Cursor, GitHub, Apple Music, Atuin, Obsidian, and System ship inside Heme itself — just toggle them on in <strong>Settings → Extensions</strong>.</p>
+      </div>
+      <a class="btn btn-secondary" href="{{ $site.base_path }}/docs/built-in-extensions/">See Built-in Extensions &rarr;</a>
+    </div>
+  </div>
+</section>
+
+<section class="cta-strip">
+  <div class="cta-strip-inner">
+    <div>
+      <h2>Build or submit an extension.</h2>
+      <p>Write one in Lua, TypeScript, or any compiled executable, then open a pull request to list it here.</p>
+    </div>
+    <div class="hero-actions">
+      <a class="btn btn-primary" href="{{ $site.base_path }}/docs/extensions/">Extension Guide &rarr;</a>
+      <a class="btn btn-secondary" href="{{ $data.extensions.repo_url }}" rel="noopener">Contribute on GitHub</a>
+    </div>
+  </div>
+</section>
+
+{{#partial src="footer"}}

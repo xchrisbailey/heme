@@ -1848,3 +1848,311 @@ div.math {
     flex-wrap: wrap;
   }
 }
+
+/* ---------- Extensions Directory ---------- */
+.ext-dir-hero {
+  padding: 4.5rem 1.5rem 2.75rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.ext-dir-inner {
+  max-width: 1120px;
+  margin: 0 auto;
+}
+
+.ext-dir-title {
+  margin: 0.9rem 0 0;
+  font-size: clamp(2.1rem, 4.4vw, 3.3rem);
+  line-height: 1.08;
+  letter-spacing: -0.035em;
+  max-width: 18ch;
+}
+
+.ext-dir-title .accent {
+  color: var(--crimson);
+}
+
+.ext-dir-lead {
+  margin: 1rem 0 0;
+  font-size: 1.05rem;
+  line-height: 1.65;
+  color: var(--ink-body);
+  max-width: 66ch;
+}
+
+.ext-dir-lead a {
+  color: var(--crimson-deep);
+  text-underline-offset: 3px;
+}
+
+.ext-dir-all-bar {
+  margin-top: 1.75rem;
+  max-width: 780px;
+}
+
+.ext-dir-all-label {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  margin-bottom: 0.45rem;
+}
+
+.ext-dir-catalog {
+  padding: 2.5rem 1.5rem 4rem;
+}
+
+.ext-dir-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1.75rem;
+}
+
+.ext-dir-search-wrap {
+  flex: 1 1 280px;
+  max-width: 440px;
+}
+
+.ext-dir-search {
+  width: 100%;
+  padding: 0.65rem 0.9rem;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--line-strong);
+  background: var(--paper-card);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 0.95rem;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.ext-dir-search:focus {
+  outline: none;
+  border-color: var(--crimson);
+  box-shadow: 0 0 0 3px var(--crimson-soft);
+}
+
+.ext-dir-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.ext-chip {
+  appearance: none;
+  border: 1px solid var(--line-strong);
+  background: var(--paper-card);
+  color: var(--ink-body);
+  font-family: var(--font-sans);
+  font-size: 0.84rem;
+  font-weight: 500;
+  padding: 0.4rem 0.85rem;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.ext-chip:hover {
+  border-color: var(--crimson);
+  color: var(--crimson-deep);
+}
+
+.ext-chip.is-active {
+  background: var(--obsidian);
+  border-color: var(--obsidian);
+  color: var(--paper);
+}
+
+.ext-dir-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.25rem;
+}
+
+.ext-card {
+  display: flex;
+  flex-direction: column;
+  background: var(--paper-card);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  padding: 1.4rem 1.45rem;
+  transition: border-color 160ms ease, transform 160ms ease, box-shadow 160ms ease;
+}
+
+.ext-card:hover {
+  border-color: var(--line-strong);
+  transform: translateY(-1px);
+  box-shadow: 0 10px 28px rgba(17, 18, 22, 0.06);
+}
+
+.ext-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.7rem;
+}
+
+.ext-card-cat {
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--crimson-deep);
+}
+
+.ext-card-runtime {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--muted);
+  background: var(--paper-tint);
+  border: 1px solid var(--line);
+  padding: 0.14rem 0.5rem;
+  border-radius: 999px;
+  text-transform: uppercase;
+}
+
+.ext-card-runtime-blood {
+  color: var(--crimson-deep);
+  background: var(--crimson-soft);
+  border-color: rgba(225, 29, 56, 0.25);
+  font-weight: 600;
+}
+
+.ext-card-title {
+  margin: 0;
+  font-size: 1.22rem;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+
+.ext-card-desc {
+  margin: 0.5rem 0 1rem;
+  font-size: 0.94rem;
+  color: var(--ink-body);
+  line-height: 1.55;
+}
+
+.ext-card-commands {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.7rem 0.85rem;
+  background: var(--paper-tint);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  margin-bottom: 1.1rem;
+}
+
+.ext-cmd-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  font-size: 0.85rem;
+}
+
+.ext-cmd-title {
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.ext-cmd-kw {
+  font-size: 0.74rem;
+  padding: 0.1rem 0.45rem;
+  border-radius: 6px;
+  background: var(--paper-card);
+  border: 1px solid var(--line-strong);
+  color: var(--ink-body);
+}
+
+.ext-card-install {
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.7rem;
+}
+
+.ext-install-cmd {
+  display: block;
+  font-size: 0.76rem;
+  line-height: 1.45;
+  padding: 0.55rem 0.75rem;
+  border-radius: var(--radius-sm);
+  background: var(--obsidian);
+  color: #E7E9F0;
+  overflow-x: auto;
+  white-space: nowrap;
+}
+
+.ext-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.ext-copy-btn {
+  padding: 0.48rem 0.95rem;
+  font-size: 0.84rem;
+}
+
+.ext-copy-btn.is-copied {
+  background: #15803D;
+  border-color: #15803D;
+}
+
+.ext-source-link {
+  font-size: 0.84rem;
+  font-weight: 500;
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.ext-source-link:hover {
+  color: var(--crimson-deep);
+}
+
+.ext-dir-empty {
+  text-align: center;
+  padding: 2.5rem 1rem;
+  color: var(--muted);
+  font-size: 0.98rem;
+}
+
+.ext-dir-note {
+  margin-top: 2.5rem;
+  padding: 1.45rem 1.6rem;
+  border-radius: var(--radius-lg);
+  background: var(--paper-tint);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1.25rem;
+}
+
+.ext-dir-note h3 {
+  margin: 0 0 0.3rem;
+  font-size: 1.05rem;
+  letter-spacing: -0.015em;
+}
+
+.ext-dir-note p {
+  margin: 0;
+  font-size: 0.92rem;
+  color: var(--ink-body);
+  max-width: 64ch;
+}
+
+@media (max-width: 780px) {
+  .ext-dir-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
