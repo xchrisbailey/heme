@@ -415,6 +415,7 @@ priv fn build_mixed_350() -> AppIndex {
             ext_id: "bench-ext"
             ext_name: "Bench Extension"
             command_id: "cmd${i}"
+            ext_dir: "/cfg/extensions/bench-ext"
             title: "Search Pull Requests ${i}"
             keyword: if i == 0u64 { "pr" } else { "kw${i}" }
             icon: .Symbol("star")

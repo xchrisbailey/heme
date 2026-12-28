@@ -312,6 +312,7 @@ priv fn run_launcher() -> u8 needs {
         }
 
         let home = std.sys.Env.var("HOME") ?? ""
+        state.home = home.clone()
         let watch_dirs = watch_root_dirs(home, state.config.extra_dirs.view_of())
         let watch_handle = MacPlatform.watch_start(watch_dirs.view_of())
         defer {
@@ -357,7 +358,7 @@ priv fn run_launcher() -> u8 needs {
         while running {
             let wait_ms: u64 = if !app.state.visible {
                 60_000u64
-            } else if w.wants_frame() {
+            } else if w.wants_frame() || extension_images_pending(app) {
                 16u64
             } else {
                 60_000u64
@@ -552,6 +553,9 @@ priv fn run_launcher() -> u8 needs {
             }
 
             if running && app.state.visible {
+                if prepare_extension_images(mut app, mut sh) {
+                    w.invalidate()
+                }
                 let kind = w.step_host_with(app, mut sh, draw_launcher)
                 if !(kind is .Idle) || sh.has_pending_submit() {
                     let _ = sh.present(mut w, kind, w.wants_frame())

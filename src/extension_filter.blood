@@ -1,0 +1,157 @@
+namespace heme
+
+@derive(Copy)
+pub struct ExtFilterRange {
+    pub off: u32
+    pub len: u32
+}
+
+@derive(Copy)
+pub struct ExtFilterRow {
+    pub title: ExtFilterRange
+    pub kw_first: u32
+    pub kw_last: u32
+}
+
+/// Title and keyword bytes copied once per list body so filtering never allocates or re-encodes
+/// strings per keystroke. Bytes stay original-case and the matcher folds them like ranker.blood.
+pub struct ExtFilterIndex {
+    pub bytes: Vec<u8>
+    pub rows: Vec<ExtFilterRow>
+    pub kw_ranges: Vec<ExtFilterRange>
+}
+
+@derive(Copy)
+pub struct ExtFilterMatch {
+    pub item_ix: u64
+    pub score: i64
+}
+
+pub struct ExtFilterScratch {
+    pub matcher: fuzzy.Matcher
+    pub needle: std.bytes.Bytes
+    pub matches: Vec<ExtFilterMatch>
+}
+
+pub fn ExtFilterIndex.new() -> ExtFilterIndex {
+    ExtFilterIndex { bytes: [], rows: [], kw_ranges: [] }
+}
+
+pub fn ExtFilterScratch.new() -> ExtFilterScratch {
+    ExtFilterScratch {
+        matcher: fuzzy.Matcher.new(.Smart)
+        needle: std.bytes.Bytes.with_capacity(64u64)
+        matches: Vec.with_capacity(64u64)
+    }
+}
+
+priv fn copy_bytes(mut out: Vec<u8>, s: str) -> ExtFilterRange {
+    let off = out.len().to_u32()
+    for i in 0..s.len() {
+        out.push(s.byte(i))
+    }
+    ExtFilterRange { off, len: s.len().to_u32() }
+}
+
+pub fn ExtFilterIndex.rebuild(mut index: ExtFilterIndex, items: Vec<ExtItem>) {
+    index.bytes.clear()
+    index.rows.clear()
+    index.kw_ranges.clear()
+    for i in 0..items.len() {
+        let item = items[i]
+        let title = copy_bytes(mut index.bytes, item.title)
+        let kw_first = index.kw_ranges.len().to_u32()
+        for k in 0..item.keywords.len() {
+            let range = copy_bytes(mut index.bytes, item.keywords[k])
+            index.kw_ranges.push(range)
+        }
+        let kw_last = index.kw_ranges.len().to_u32()
+        index.rows.push(ExtFilterRow { title, kw_first, kw_last })
+    }
+}
+
+pub fn ext_filter_range_bytes(index: ExtFilterIndex, range: ExtFilterRange) -> [u8] {
+    let off = range.off.to_u64()
+    let len = range.len.to_u64()
+    if off > index.bytes.len() || len > index.bytes.len() - off {
+        return []
+    }
+    index.bytes.view_range(off, off + len)
+}
+
+pub fn ext_filter_trim_bounds(q: str) -> (u64, u64) {
+    let start: u64 = 0u64
+    let end = q.len()
+    while start < end && ext_filter_ws(q.byte(start)) {
+        start = start + 1u64
+    }
+    while end > start && ext_filter_ws(q.byte(end - 1u64)) {
+        end = end - 1u64
+    }
+    (start, end)
+}
+
+priv fn ext_filter_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn ext_filter_fold(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn ext_filter_is_sep(b: u8) -> bool {
+    b == 32u8 || b == 45u8 || b == 95u8 || b == 46u8 || b == 47u8
+}
+
+priv fn ext_filter_slice_eq_fold(hay: [u8], at: u64, needle: [u8], folding: bool) -> bool {
+    if at > hay.len() || needle.len() > hay.len() - at {
+        return false
+    }
+    for i in 0..needle.len() {
+        let a = hay[at + i]
+        let b = needle[i]
+        let af = if folding { ext_filter_fold(a) } else { a }
+        let bf = if folding { ext_filter_fold(b) } else { b }
+        if af != bf {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ext_filter_tier_bonus(hay: [u8], needle: [u8], folding: bool) -> i64 {
+    if needle.len() == 0u64 || hay.len() < needle.len() {
+        return 0i64
+    }
+    if hay.len() == needle.len() && ext_filter_slice_eq_fold(hay, 0u64, needle, folding) {
+        return 500i64
+    }
+    if ext_filter_slice_eq_fold(hay, 0u64, needle, folding) {
+        return 200i64
+    }
+    let lim = hay.len() - needle.len() + 1u64
+    let i: u64 = 1u64
+    while i < lim {
+        if ext_filter_is_sep(hay[i - 1u64]) && ext_filter_slice_eq_fold(hay, i, needle, folding) {
+            return 100i64
+        }
+        i = i + 1u64
+    }
+    0i64
+}
+
+pub fn ext_filter_eq_fold(hay: [u8], needle: [u8], folding: bool) -> bool {
+    if hay.len() != needle.len() {
+        return false
+    }
+    for i in 0..hay.len() {
+        let a = hay[i]
+        let b = needle[i]
+        let af = if folding { ext_filter_fold(a) } else { a }
+        let bf = if folding { ext_filter_fold(b) } else { b }
+        if af != bf {
+            return false
+        }
+    }
+    true
+}
