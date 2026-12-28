@@ -29,6 +29,10 @@ typedef struct HemeBundleMeta {
 #define HEME_MENU_ACT_QUIT          3
 #define HEME_MENU_ACT_CHECK_UPDATES 4
 
+#define HEME_ICON_PX 64u
+#define HEME_ICON_MAX_FILE_BYTES (4u * 1024u * 1024u)
+#define HEME_ICON_MAX_SOURCE_PX 4096u
+
 int32_t  heme_mac_ping(void);
 int32_t  heme_mac_frontmost_pid(void);
 int32_t  heme_mac_system_is_dark(void);
@@ -53,5 +57,9 @@ void     heme_mac_menubar_destroy(uint64_t handle);
 size_t   heme_mac_app_version(uint8_t *out_buf, size_t out_cap);
 size_t   heme_mac_info_string(const uint8_t *key, size_t key_len,
                               uint8_t *out_buf, size_t out_cap);
+// Decodes an image file into a 64x64 premultiplied RGBA icon (aspect fit, transparent background).
+// Returns (width << 32) | height on success, 0 on failure, missing file, or files above 4 MiB.
+uint64_t heme_mac_decode_image(const uint8_t *path, size_t path_len,
+                               uint8_t *out_rgba, size_t out_cap);
 
 #endif
