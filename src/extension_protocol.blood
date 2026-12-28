@@ -225,17 +225,14 @@ pub fn encode_request(id: i64, req: ExtRequest) -> str fails { ProtocolError } {
             w.field_str("command", command)
             w.field_str("form", form)
             w.key("values")
-            w.begin_array()
+            w.begin_object()
             for value in values {
-                w.begin_object()
-                w.field_str("id", value.id)
                 match value.value {
-                    .Text(text) => w.field_str("value", text)
-                    .Checked(checked) => w.field_bool("value", checked)
+                    .Text(text) => w.field_str(value.id, text)
+                    .Checked(checked) => w.field_bool(value.id, checked)
                 }
-                w.end_object()
             }
-            w.end_array()
+            w.end_object()
             w.end_object()
             params = w.finish()
         }

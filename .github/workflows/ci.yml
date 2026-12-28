@@ -65,3 +65,12 @@ jobs:
           blood test
           blood lint
           bash -n scripts/*.sh
+
+      - name: Build extension host binary
+        run: |
+          set -euo pipefail
+          blood build heme.main --release -o build/heme
+          echo "HEME_BIN=$PWD/build/heme" >> "$GITHUB_ENV"
+
+      - name: Extension end-to-end tests
+        run: scripts/test-extensions.sh
