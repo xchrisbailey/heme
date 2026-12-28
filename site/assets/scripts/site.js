@@ -430,4 +430,43 @@
 
     render();
   }
+  // Extensions directory live search & category filter
+  const extDir = document.querySelector('[data-ext-directory]');
+  if (extDir) {
+    const searchInput = extDir.querySelector('[data-ext-search]');
+    const chips = extDir.querySelectorAll('[data-ext-category]');
+    const cards = extDir.querySelectorAll('[data-ext-card]');
+    const emptyEl = extDir.querySelector('[data-ext-empty]');
+    let activeCategory = 'all';
+
+    const applyFilter = () => {
+      const q = (searchInput ? searchInput.value : '').trim().toLowerCase();
+      let visible = 0;
+      cards.forEach((card) => {
+        const cat = card.getAttribute('data-category') || '';
+        const haystack = (card.getAttribute('data-search') || '').toLowerCase();
+        const catMatch = activeCategory === 'all' || cat === activeCategory;
+        const textMatch = !q || haystack.includes(q);
+        const show = catMatch && textMatch;
+        card.hidden = !show;
+        if (show) visible += 1;
+      });
+      if (emptyEl) emptyEl.hidden = visible > 0;
+    };
+
+    if (searchInput) {
+      searchInput.addEventListener('input', applyFilter);
+    }
+    chips.forEach((chip) => {
+      chip.addEventListener('click', () => {
+        activeCategory = chip.getAttribute('data-ext-category') || 'all';
+        chips.forEach((c) => {
+          const on = c === chip;
+          c.classList.toggle('is-active', on);
+          c.setAttribute('aria-selected', on ? 'true' : 'false');
+        });
+        applyFilter();
+      });
+    });
+  }
 })();
