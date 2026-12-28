@@ -1199,15 +1199,36 @@ test "lua list filters and runs an action through ExtensionSession" {
         assert bin_ok
         let tmp = std.r#test.TempDir.with_prefix("heme-e2e-lua-")?
         defer { tmp.close_quiet() }
-        let root = tmp.path()
-        let home = "${root}/home"
-        let config_home = "${root}/config"
-        let ext_dir = "${config_home}/heme/extensions/lua-demo"
-        let inner_dir = "${root}/lua/lua-demo"
-        e2e_mkdir(home)
-        e2e_mkdir(ext_dir)
-        e2e_mkdir(inner_dir)
-        let inner_manifest = r#"api = 1
+        let setup = e2e_lua_setup(tmp.path(), heme_bin)
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            E2eControl.clear()
+            e.type_text(mut host, "lua ")
+            assert e.app.state.mode is .Extension
+            assert e.wait_ready(mut host, 5_000u64)
+            e.draw()
+            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Lua One"
+            e.type_text(mut host, "beta")
+            e.draw()
+            assert e.app.state.ext_views.views[0].visible.len() == 1u64
+            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Lua Two"
+            e.enter(mut host)
+            assert e.wait_condition(mut host, "copy", "lua:two", 5_000u64)
+            assert e2e_recorded("copy:", "lua:two")
+            assert !e.app.state.visible
+        })
+    }
+}
+
+priv fn e2e_lua_setup(root: str, heme_bin: str) -> E2eSetup needs { std.sys.Fs, std.sys.Process } {
+    let home = "${root}/home"
+    let config_home = "${root}/config"
+    let ext_dir = "${config_home}/heme/extensions/lua-demo"
+    let inner_dir = "${root}/lua/lua-demo"
+    e2e_mkdir(home)
+    e2e_mkdir(ext_dir)
+    e2e_mkdir(inner_dir)
+    let inner_manifest = r#"api = 1
 id = "lua-demo"
 name = "Lua Demo"
 description = "Lua end to end"
@@ -1222,7 +1243,7 @@ keyword = "lua"
 view = "list"
 filter = "heme"
 "#
-        let outer_manifest = r#"api = 1
+    let outer_manifest = r#"api = 1
 id = "lua-demo"
 name = "Lua Demo"
 description = "Lua end to end"
@@ -1237,12 +1258,12 @@ keyword = "lua"
 view = "list"
 filter = "heme"
 "#
-        let wrapper_template = r#"#!/bin/sh
+    let wrapper_template = r#"#!/bin/sh
 exec '@BIN@' --extension-host lua '@DIR@'
 "#
-        let wrapper0 = std.text.replace(wrapper_template, "@BIN@", heme_bin)
-        let wrapper = std.text.replace(wrapper0, "@DIR@", inner_dir)
-        let lua_source = r#"function open(command, query)
+    let wrapper0 = std.text.replace(wrapper_template, "@BIN@", heme_bin)
+    let wrapper = std.text.replace(wrapper0, "@DIR@", inner_dir)
+    let lua_source = r#"function open(command, query)
   return {
     view = {
       type = "list",
@@ -1265,43 +1286,25 @@ function action(command, action, item)
   return {}
 end
 "#
-        e2e_write_file("${inner_dir}/extension.toml", inner_manifest)
-        e2e_write_file("${inner_dir}/main.lua", lua_source)
-        e2e_write_file("${ext_dir}/extension.toml", outer_manifest)
-        e2e_write_script("${ext_dir}/host.sh", wrapper)
-        let scan = scan_extensions("${config_home}/heme/extensions")
-        assert scan.loaded.len() == 1u64
-        assert scan.failed.is_empty()
-        let store = ExtensionStore.new()
-        store.set_enabled("lua-demo", ext_dir, true)
-        let index = build_catalog(AppIndex { apps: [] }, scan, store)
-        let manifests = enabled_extension_manifests(scan.loaded, store)
-        let host_cfg = HostConfig.new(manifests, Map.new<str, str>(), "0.2.1", "dark", home)
-        let setup = E2eSetup {
-            host_cfg
-            index
-            home
-            log_path: "${root}/requests.log"
-            mode_path: "${root}/mode"
-            release_path: "${root}/release"
-            pid_path: "${root}/pid"
-        }
-        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
-            let e = e2e_open(move setup, mut host)
-            E2eControl.clear()
-            e.type_text(mut host, "lua ")
-            assert e.app.state.mode is .Extension
-            assert e.wait_ready(mut host, 5_000u64)
-            e.draw()
-            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Lua One"
-            e.type_text(mut host, "beta")
-            e.draw()
-            assert e.app.state.ext_views.views[0].visible.len() == 1u64
-            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Lua Two"
-            e.enter(mut host)
-            assert e.wait_condition(mut host, "copy", "lua:two", 5_000u64)
-            assert e2e_recorded("copy:", "lua:two")
-            assert !e.app.state.visible
-        })
+    e2e_write_file("${inner_dir}/extension.toml", inner_manifest)
+    e2e_write_file("${inner_dir}/main.lua", lua_source)
+    e2e_write_file("${ext_dir}/extension.toml", outer_manifest)
+    e2e_write_script("${ext_dir}/host.sh", wrapper)
+    let scan = scan_extensions("${config_home}/heme/extensions")
+    assert scan.loaded.len() == 1u64
+    assert scan.failed.is_empty()
+    let store = ExtensionStore.new()
+    store.set_enabled("lua-demo", ext_dir, true)
+    let index = build_catalog(AppIndex { apps: [] }, scan, store)
+    let manifests = enabled_extension_manifests(scan.loaded, store)
+    let host_cfg = HostConfig.new(manifests, Map.new<str, str>(), "0.2.1", "dark", home)
+    E2eSetup {
+        host_cfg
+        index
+        home
+        log_path: "${root}/requests.log"
+        mode_path: "${root}/mode"
+        release_path: "${root}/release"
+        pid_path: "${root}/pid"
     }
 }
