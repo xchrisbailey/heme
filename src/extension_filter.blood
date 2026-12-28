@@ -13,8 +13,8 @@ pub struct ExtFilterRow {
     pub kw_last: u32
 }
 
-/// Lower-cased title and keyword bytes copied once per list body so filtering never allocates
-/// or re-encodes strings per keystroke.
+/// Title and keyword bytes copied once per list body so filtering never allocates or re-encodes
+/// strings per keystroke. Bytes stay original-case and the matcher folds them like ranker.blood.
 pub struct ExtFilterIndex {
     pub bytes: Vec<u8>
     pub rows: Vec<ExtFilterRow>
@@ -45,12 +45,10 @@ pub fn ExtFilterScratch.new() -> ExtFilterScratch {
     }
 }
 
-priv fn lower_push(mut out: Vec<u8>, s: str) -> ExtFilterRange {
+priv fn copy_bytes(mut out: Vec<u8>, s: str) -> ExtFilterRange {
     let off = out.len().to_u32()
     for i in 0..s.len() {
-        let b = s.byte(i)
-        let f = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
-        out.push(f)
+        out.push(s.byte(i))
     }
     ExtFilterRange { off, len: s.len().to_u32() }
 }
@@ -61,10 +59,10 @@ pub fn ExtFilterIndex.rebuild(mut index: ExtFilterIndex, items: Vec<ExtItem>) {
     index.kw_ranges.clear()
     for i in 0..items.len() {
         let item = items[i]
-        let title = lower_push(mut index.bytes, item.title)
+        let title = copy_bytes(mut index.bytes, item.title)
         let kw_first = index.kw_ranges.len().to_u32()
         for k in 0..item.keywords.len() {
-            let range = lower_push(mut index.bytes, item.keywords[k])
+            let range = copy_bytes(mut index.bytes, item.keywords[k])
             index.kw_ranges.push(range)
         }
         let kw_last = index.kw_ranges.len().to_u32()

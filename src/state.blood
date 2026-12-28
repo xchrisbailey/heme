@@ -96,6 +96,7 @@ pub struct LauncherState {
     pub ext_noview_pending: Vec<ExtNoViewPending>
     pub ext_noview_failed: Option<ExtNoViewPending>
     pub ext_note: Option<ExtNotice>
+    pub home: str
 }
 
 priv fn format_update_ui(
@@ -186,6 +187,7 @@ pub fn LauncherState.new(
         ext_noview_pending: []
         ext_noview_failed: .None
         ext_note: .None
+        home: ""
     }
 }
 

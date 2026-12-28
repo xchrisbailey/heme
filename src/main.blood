@@ -312,6 +312,7 @@ priv fn run_launcher() -> u8 needs {
         }
 
         let home = std.sys.Env.var("HOME") ?? ""
+        state.home = home.clone()
         let watch_dirs = watch_root_dirs(home, state.config.extra_dirs.view_of())
         let watch_handle = MacPlatform.watch_start(watch_dirs.view_of())
         defer {

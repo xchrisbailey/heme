@@ -189,7 +189,7 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
                     v.row_ix(i, heme_row_box(is_sel, styles)) { mut v =>
                         match entry.kind {
                             .App { path, .. } => v.icon("ic", path, icon_size, icon_spec)
-                            .Command { icon, ext_dir, .. } => draw_ext_icon_value(mut v, "ic", icon, ext_dir, icon_size, pal.text_primary, app.ext_images)
+                            .Command { icon, .. } => draw_ext_icon(mut v, "ic", icon, icon_size, pal.text_primary, app.ext_images)
                         }
                         v.text_box(
                             "nm",
@@ -553,16 +553,7 @@ pub fn on_launcher_msg(
     move msg: LauncherMsg,
     move cmds: ui.Cmds<LauncherMsg>,
 ) -> ui.Cmds<LauncherMsg> {
-    let prev_toast_seq: u64 = if app.state.mode is .Extension && app.state.ext_views.views.len() > 0u64 {
-        app.state.ext_views.views[app.state.ext_views.views.len() - 1u64].toast_seq
-    } else {
-        0u64
-    }
-    let prev_top_token: u64 = if app.state.mode is .Extension && app.state.ext_views.views.len() > 0u64 {
-        app.state.ext_views.views[app.state.ext_views.views.len() - 1u64].token
-    } else {
-        0u64
-    }
+    let mark = ext_timer_mark(app.state)
     let actions = app.state.reduce(
         move msg,
         app.index,
@@ -576,24 +567,16 @@ pub fn on_launcher_msg(
         }
         app.pending_actions.push(move act)
     }
-    if app.state.mode is .Extension && app.state.ext_views.views.len() > 0u64 {
-        let ix = app.state.ext_views.views.len() - 1u64
-        if app.state.ext_views.views[ix].status is .Loading && !app.state.ext_views.views[ix].spinner_armed {
-            app.state.ext_views.views[ix].spinner_armed = true
-            cmds.after(std.time.millis(300), .ExtSpinnerDue { token: app.state.ext_views.views[ix].token })
-        }
-        if app.state.ext_views.views[ix].toast is .Some(_) && (app.state.ext_views.views[ix].toast_seq != prev_toast_seq || app.state.ext_views.views[ix].token != prev_top_token) {
-            cmds.after(std.time.millis(3000), .ExtToastExpired {
-                token: app.state.ext_views.views[ix].token
-                seq: app.state.ext_views.views[ix].toast_seq
-            })
-        }
-    }
-    for i in 0..app.state.ext_noview_pending.len() {
-        if !app.state.ext_noview_pending[i].spinner_armed {
-            app.state.ext_noview_pending[i].spinner_armed = true
-            cmds.after(std.time.millis(300), .ExtSpinnerDue { token: app.state.ext_noview_pending[i].token })
-        }
-    }
+    app.state.arm_ext_timers(mark, mut cmds)
     move cmds
+}
+
+/// Delivers a process-host message into a live scene, running on_launcher_msg and its Cmds
+/// (including extension spinner and toast timers). The caller steps/presents afterwards.
+pub fn deliver_ext_msg(
+    mut w: ui.Scene<LauncherMsg>,
+    mut app: LauncherApp,
+    move msg: LauncherMsg,
+) {
+    ui.dispatch_with(mut w, mut app, move msg, draw_launcher, on_launcher_msg)
 }

@@ -254,15 +254,15 @@ test "extension list scrolls with selection, wheel, visible Cmd+1..9 and row cli
     // Cmd+1..9 acts on visible rows: offset 0 is item i1.
     let acts = eui_reduce(mut app, .ActivateIndex(0u64))
     assert app.state.ext_views.views[0].selected == 1u64
-    let mut_action_id = ""
-    let mut_action_item = ""
+    let matched_action_id = ""
+    let matched_action_item = ""
     for act in acts {
         match act {
             .SendExtRequest { req, .. } => match req {
                 .Action { action, item, .. } => {
-                    mut_action_id = action.clone()
+                    matched_action_id = action.clone()
                     match item {
-                        .Some(id) => mut_action_item = id.clone()
+                        .Some(id) => matched_action_item = id.clone()
                         .None => ()
                     }
                 }
@@ -271,8 +271,8 @@ test "extension list scrolls with selection, wheel, visible Cmd+1..9 and row cli
             _ => ()
         }
     }
-    assert mut_action_id == "open"
-    assert mut_action_item == "i1"
+    assert matched_action_id == "open"
+    assert matched_action_item == "i1"
     // Wrap around moves scroll as well.
     let _ = eui_reduce(mut app, .MovePrev)
     assert app.state.ext_views.views[0].selected == 0u64
@@ -293,7 +293,7 @@ test "extension list scrolls with selection, wheel, visible Cmd+1..9 and row cli
     w.input_with(mut app, ui.Input.Wheel { x: 120.0, y: 120.0, dy: 60.0 }, draw_launcher, on_launcher_msg)
     assert app.state.ext_views.views[0].first_visible == 1u64
     assert app.state.ext_views.views[0].selected == 1u64
-    let _ = eui_reduce(mut app, .ExtScroll { dy: -60.0 })
+    w.input_with(mut app, ui.Input.Wheel { x: 120.0, y: 120.0, dy: -60.0 }, draw_launcher, on_launcher_msg)
     assert app.state.ext_views.views[0].first_visible == 0u64
 
     // Click a row: selects and activates its first action.
@@ -444,7 +444,7 @@ last stderr line" })
     let spoke = w.a11y.speak(failed.child("err_actions").child("retry_btn"))
     assert std.text.contains(spoke, "Retry")
 
-    // Failed with a body keeps rows and shows a one-line banner above the footer.
+    // Failed with a body keeps rows and puts the reason in the footer, replacing hints.
     let app3 = eui_app()
     app3.state.config.max_results = 4u64
     let items: Vec<ExtItem> = [
@@ -452,15 +452,23 @@ last stderr line" })
         eui_item_simple("b", "Beta")
     ]
     let body_token = eui_open_with(mut app3, "Fail Body", "/ext/alpha", .Heme, eui_list_data(move items, "Search", "Empty", false))
-    let _ = eui_reduce(mut app3, .ExtFailed { token: body_token, reason: "action failed", log_tail: "tail" })
+    let long_reason = std.text.repeat("a very long failure reason ", 12u64)
+    let _ = eui_reduce(mut app3, .ExtFailed { token: body_token, reason: long_reason.clone(), log_tail: "tail" })
     assert app3.state.ext_views.views[0].body is .Some { .. }
     let h3 = compute_panel_height(app3.state)
     let w3 = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h3)
     w3.invalidate()
     let _ = w3.step_outline_with(app3, mut shell, outline, draw_launcher)
-    let body3 = ui.key("root").child("ext_body")
+    let root3 = ui.key("root")
+    let body3 = root3.child("ext_body")
+    let footer3 = root3.child("footer")
     assert eui_realized(w3, eui_row(body3, 0u64))
-    assert eui_decl_text(w3, body3.child("fail_banner_place").child("error_banner").child("error_banner_txt")) == "action failed"
+    assert !eui_realized(w3, footer3.child("hints"))
+    assert eui_decl_text(w3, footer3.child("footer_error")) == long_reason
+    assert eui_realized(w3, footer3.child("retry_btn"))
+    assert eui_realized(w3, footer3.child("log_btn"))
+    let .Some(err_rect) = w3.rect_of(footer3.child("footer_error")) else { assert false; return }
+    assert err_rect.x >= 0.0 && err_rect.x + err_rect.w <= PANEL_WIDTH_PT
     let _ = app
 }
 
@@ -581,17 +589,17 @@ test "extension search note shows tone, retry and open log, and clears on query 
 }
 
 
-test "extension icon classifier handles paths, emoji, symbols and empty" {
-    assert classify_ext_icon("") is .None
-    assert classify_ext_icon("/Applications/Safari.app") is .File
-    assert classify_ext_icon("~/Pictures/a.png") is .File
-    assert classify_ext_icon("assets/icon.png") is .File
-    assert classify_ext_icon("icon.svg") is .File
-    assert classify_ext_icon("star.fill") is .Symbol
-    assert classify_ext_icon("🚀") is .Emoji
-    assert classify_ext_icon("../secret.png") is .None
-    assert classify_ext_icon("assets/../secret.png") is .None
-    assert classify_ext_icon("~other") is .None
+test "extension icon classifier resolves and classifies paths, emoji, symbols and empty" {
+    assert classify_ext_icon("", "/ext/alpha", "/Users/me") is .None
+    assert classify_ext_icon("/Applications/Safari.app", "/ext/alpha", "/Users/me") is .Some(.File("/Applications/Safari.app"))
+    assert classify_ext_icon("~/Pictures/a.png", "/ext/alpha", "/Users/me") is .Some(.File("/Users/me/Pictures/a.png"))
+    assert classify_ext_icon("assets/icon.png", "/ext/alpha", "/Users/me") is .Some(.File("/ext/alpha/assets/icon.png"))
+    assert classify_ext_icon("icon.svg", "/ext/alpha", "/Users/me") is .Some(.File("/ext/alpha/icon.svg"))
+    assert classify_ext_icon("star.fill", "/ext/alpha", "/Users/me") is .Some(.Symbol("star.fill"))
+    assert classify_ext_icon("🚀", "/ext/alpha", "/Users/me") is .Some(.Emoji("🚀"))
+    assert classify_ext_icon("../secret.png", "/ext/alpha", "/Users/me") is .None
+    assert classify_ext_icon("assets/../secret.png", "/ext/alpha", "/Users/me") is .None
+    assert classify_ext_icon("~other", "/ext/alpha", "/Users/me") is .None
     assert ext_image_path("A.PNG") && ext_image_path("x.webp") && !ext_image_path("x.txt")
 }
 
@@ -683,12 +691,32 @@ priv fn eui_warm_list_frame(
 test "extension warm 5000-item list draws only visible rows with zero heap allocations" {
     let app = eui_app()
     app.state.config.max_results = 8u64
+    app.state.home = "/Users/tester"
     let items: Vec<ExtItem> = Vec.with_capacity(5000u64)
     for i in 0..5000u64 {
         let actions: Vec<ExtAction> = [eui_act("open", "Open", .None), eui_act("copy", "Copy", .None)]
-        items.push(eui_item("i${i}", "Pull Request Number ${i} In Project Alpha", "subtitle line for row ${i}", "acc", "star", [], move actions))
+        let kind = i % 5u64
+        let icon: str = if kind == 0u64 {
+            "assets/pic-${i}.png"
+        } else if kind == 1u64 {
+            "~/Pictures/pin-${i}.png"
+        } else if kind == 2u64 {
+            "star"
+        } else if kind == 3u64 {
+            "🚀"
+        } else {
+            ""
+        }
+        items.push(eui_item("i${i}", "Pull Request Number ${i} In Project Alpha", "subtitle line for row ${i}", "acc", icon, [], move actions))
     }
     let _ = eui_open_with(mut app, "Big List", "/ext/alpha", .Heme, eui_list_data(move items, "Search", "Empty", false))
+    let view_icons = app.state.ext_views.views[0].row_icons
+    assert view_icons[0u64] is .Some(.File("/ext/alpha/assets/pic-0.png"))
+    assert view_icons[1u64] is .Some(.File("/Users/tester/Pictures/pin-1.png"))
+    assert view_icons[2u64] is .Some(.Symbol("star"))
+    assert view_icons[3u64] is .Some(.Emoji("🚀"))
+    assert view_icons[4u64] is .None
+    app.ext_images.mark_ready("/ext/alpha/assets/pic-0.png", ui.ImageId { raw: 9u32 })
     let h = compute_panel_height(app.state)
     let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
     let shell = ui.FakeShell {}
@@ -838,4 +866,199 @@ test "search command image icons use the shared cache and prepare path" {
         assert app2.ext_images.decode_attempts == 1u64
         assert app2.ext_images.is_failed("/img/raw.png")
     }
+}
+
+priv fn eui_png_chunk(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    let start = out.len()
+    out.push_str(kind)
+    out.push_bytes(data)
+    let body = out.view_range(start, out.len())
+    let crc = std.hash.crc32(body)
+    out.push_u32_be(crc)
+}
+
+priv fn eui_write_png(
+    path: str,
+    w: u32,
+    h: u32,
+    colour: u8,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.bytes.Bytes.new()
+    for y in 0..h.to_u64() {
+        raw.push_byte(0u8)
+        for x in 0..w.to_u64() {
+            let is_top = y < h.to_u64() / 2u64
+            let r: u8 = if colour == 0u8 { if is_top { 255u8 } else { 0u8 } } else if colour == 2u8 { 0u8 } else { 0u8 }
+            let g: u8 = if colour == 2u8 { 255u8 } else { 0u8 }
+            let b: u8 = if colour == 0u8 { if is_top { 0u8 } else { 255u8 } } else if colour == 1u8 { 255u8 } else { 0u8 }
+            raw.push_byte(r)
+            raw.push_byte(g)
+            raw.push_byte(b)
+            raw.push_byte(255u8)
+        }
+    }
+    let compressed = std.compress.deflate.deflate_zlib(raw.view_of())
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    let ihdr = std.bytes.Bytes.new()
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(6u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    eui_png_chunk(mut out, "IHDR", ihdr.view_of())
+    eui_png_chunk(mut out, "IDAT", compressed.view_of())
+    eui_png_chunk(mut out, "IEND", [])
+    let _ = std.sys.Fs.write_atomic(path, out.view_of())?
+}
+
+priv fn eui_px(buf: Vec<u8>, x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let i = (y * 64u64 + x) * 4u64
+    (buf[i], buf[i + 1u64], buf[i + 2u64], buf[i + 3u64])
+}
+
+test "native image decode keeps row order, centres non-square images and refuses oversized files" {
+    provide { std.sys.Host, HemeMacSys } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-img-")?
+        defer { tmp.close_quiet() }
+        let redblue = "${tmp.path()}/redblue.png"
+        eui_write_png(redblue, 8u32, 8u32, 0u8)?
+        let buf: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 0u8)
+        let pb = std.bytes.of_str(redblue)
+        let packed = HemeMacSys.decode_image(pb.view_of(), mut buf.items.slice_mut(0u64, 64u64 * 64u64 * 4u64))
+        assert packed == ((64u64 << 32u64) | 64u64)
+        let (tr, tg, tb, ta) = eui_px(buf, 32u64, 0u64)
+        assert tr > 200u8 && tg < 40u8 && tb < 40u8 && ta > 200u8
+        let (br, bg, bb, ba) = eui_px(buf, 32u64, 63u64)
+        assert bb > 200u8 && br < 40u8 && bg < 40u8 && ba > 200u8
+        let (mr, mg, mb, ma) = eui_px(buf, 32u64, 16u64)
+        assert mr > 200u8 && mb < 40u8 && ma > 200u8
+
+        let wide = "${tmp.path()}/wide.png"
+        eui_write_png(wide, 8u32, 4u32, 2u8)?
+        let wbuf: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 0u8)
+        let wb = std.bytes.of_str(wide)
+        assert HemeMacSys.decode_image(wb.view_of(), mut wbuf.items.slice_mut(0u64, 64u64 * 64u64 * 4u64)) == ((64u64 << 32u64) | 64u64)
+        let (_, _, _, top_a) = eui_px(wbuf, 32u64, 0u64)
+        let (cr, cg, cb, ca) = eui_px(wbuf, 0u64, 32u64)
+        let (_, _, _, bot_a) = eui_px(wbuf, 32u64, 63u64)
+        assert top_a == 0u8 && bot_a == 0u8
+        assert cr < 40u8 && cg > 200u8 && cb < 40u8 && ca > 200u8
+
+        let tall = "${tmp.path()}/tall.png"
+        eui_write_png(tall, 4u32, 8u32, 2u8)?
+        let tbuf: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 0u8)
+        let tb = std.bytes.of_str(tall)
+        assert HemeMacSys.decode_image(tb.view_of(), mut tbuf.items.slice_mut(0u64, 64u64 * 64u64 * 4u64)) == ((64u64 << 32u64) | 64u64)
+        let (_, _, _, left_a) = eui_px(tbuf, 0u64, 32u64)
+        let (_, gr, gb, ga) = eui_px(tbuf, 32u64, 32u64)
+        let (_, _, _, right_a) = eui_px(tbuf, 63u64, 32u64)
+        assert left_a == 0u8 && right_a == 0u8
+        assert gr > 200u8 && gb < 40u8 && ga > 200u8
+
+        let huge = "${tmp.path()}/huge.png"
+        eui_write_png(huge, 4097u32, 1u32, 2u8)?
+        let hbuf: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 0u8)
+        let hb = std.bytes.of_str(huge)
+        assert HemeMacSys.decode_image(hb.view_of(), mut hbuf.items.slice_mut(0u64, 64u64 * 64u64 * 4u64)) == 0u64
+    }
+}
+
+test "extension Heme filter respects case like app search" {
+    let app = eui_app()
+    let items: Vec<ExtItem> = [eui_item("a", "Alpha", "sub", "", "star", [], [])]
+    let _ = eui_open_with(mut app, "Case Ext", "/ext/alpha", .Heme, eui_list_data(move items, "Search", "None", false))
+    let app_index = AppIndex { apps: [AppEntry.make("Alpha", "", "/Applications/Alpha.app", "/Applications/Alpha.app", "com.example.Alpha", "Applications", 1i64)] }
+    let frec = FrecencyStore.new()
+    let running: Set<str> = Set.new()
+    let ranker = Ranker.new()
+    for q in ["Al", "al", "AL"] {
+        let ranked = ranker.rank(q, app_index, frec, running, 10_000u64, 8u64)
+        let app_matches = ranked.len()
+        let _ = eui_reduce(mut app, .QueryChanged(q.clone()))
+        let ext_matches = app.state.ext_views.views[0].visible.len()
+        assert ext_matches == app_matches
+    }
+    let _ = eui_reduce(mut app, .QueryChanged("Al"))
+    assert app.state.ext_views.views[0].visible.len() > 0u64
+}
+
+test "search note appear and disappear emit panel resize actions" {
+    let app = eui_app()
+    let _ = eui_reduce(mut app, .QueryChanged("run"))
+    let open_acts = eui_reduce(mut app, .ActivateSelected)
+    let token = eui_token_of(open_acts)
+    let fail_acts = eui_reduce(mut app, .ExtFailed { token, reason: "crashed", log_tail: "tail" })
+    assert fail_acts.len() == 1u64
+    match fail_acts[0] {
+        .ResizePanel { height_pt } => assert height_pt == compute_panel_height(app.state) && height_pt > SEARCH_BAR_H_PT,
+        _ => assert false
+    }
+    assert app.state.ext_note is .Some { .. }
+    let retry_acts = eui_reduce(mut app, .Retry)
+    assert retry_acts.len() == 2u64
+    let retry_token = first_ext_token(retry_acts)
+    assert app.state.ext_note is .None
+    let fail_again = eui_reduce(mut app, .ExtFailed { token: retry_token, reason: "again", log_tail: "tail" })
+    assert fail_again.len() == 1u64
+    assert app.state.ext_note is .Some { .. }
+    let q_acts = eui_reduce(mut app, .QueryChanged(""))
+    assert q_acts.len() == 1u64
+    match q_acts[0] {
+        .ResizePanel { height_pt } => assert height_pt == compute_panel_height(app.state),
+        _ => assert false
+    }
+    assert app.state.ext_note is .None
+}
+
+priv fn first_ext_token(actions: Vec<LauncherAction>) -> u64 {
+    let token = 0u64
+    for act in actions {
+        match act {
+            .SendExtRequest { token: t, .. } => token = t
+            _ => ()
+        }
+    }
+    token
+}
+
+test "delivered host reply arms and expires the toast timer" {
+    let app = eui_app()
+    app.state.config.max_results = 3u64
+    let items: Vec<ExtItem> = [eui_item_simple("a", "Alpha")]
+    let token = eui_open_with(mut app, "Deliver Ext", "/ext/alpha", .Heme, eui_list_data(move items, "Search", "Empty", false))
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let effects: Vec<ExtEffect> = [.Toast { message: "delivered", tone: .Success }]
+    deliver_ext_msg(mut w, mut app, .ExtReplied { token, reply: ExtReply { view: .None, effects } })
+    assert app.state.ext_views.views[0].toast is .Some { .. }
+    assert w.next_deadline_ns() is .Some(_)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    w.input_with(mut app, ui.Input.Tick { now_ns: 3_100_000_000u64 }, draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert app.state.ext_views.views[0].toast is .None
+}
+
+test "long footer toast truncates inside the footer" {
+    let app = eui_app()
+    app.state.config.max_results = 3u64
+    let items: Vec<ExtItem> = [eui_item_simple("a", "Alpha")]
+    let _ = eui_open_with(mut app, "Toast Long", "/ext/alpha", .Heme, eui_list_data(move items, "Search", "Empty", false))
+    let long_msg = std.text.repeat("toast overflow ", 30u64)
+    app.state.ext_views.views[0].toast = .Some(ExtToast { message: long_msg.clone(), tone: .Info })
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let toast_id = ui.key("root").child("footer").child("footer_right").child("toast")
+    assert eui_decl_text(w, toast_id) == long_msg
+    let .Some(rect) = w.rect_of(toast_id) else { assert false; return }
+    assert rect.x >= 0.0 && rect.x + rect.w <= PANEL_WIDTH_PT
 }

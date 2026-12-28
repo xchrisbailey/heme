@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreServices/CoreServices.h>
 #import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
 #import <ServiceManagement/ServiceManagement.h>
 
 #include <errno.h>
@@ -809,28 +810,81 @@ uint64_t heme_mac_decode_image(const uint8_t *path, size_t path_len,
         if (st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)HEME_ICON_MAX_FILE_BYTES) {
             return 0u;
         }
-        NSImage *img = [[NSImage alloc] initWithContentsOfFile:nsPath];
-        if (!img || !img.isValid) {
-            return 0u;
+
+        NSURL *url = [NSURL fileURLWithPath:nsPath];
+        CGImageSourceRef src = url ? CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL) : NULL;
+        CGImageRef cg = NULL;
+        if (src) {
+            CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+            if (props) {
+                CFNumberRef wnum = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
+                CFNumberRef hnum = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
+                long long pw = 0, ph = 0;
+                if (wnum && CFNumberGetValue(wnum, kCFNumberLongLongType, &pw) &&
+                    hnum && CFNumberGetValue(hnum, kCFNumberLongLongType, &ph)) {
+                    CFRelease(props);
+                    if (pw <= 0 || ph <= 0 ||
+                        (unsigned long long)pw > (unsigned long long)HEME_ICON_MAX_SOURCE_PX ||
+                        (unsigned long long)ph > (unsigned long long)HEME_ICON_MAX_SOURCE_PX) {
+                        CFRelease(src);
+                        return 0u;
+                    }
+                } else {
+                    CFRelease(props);
+                }
+            }
+            CFStringRef type = CGImageSourceGetType(src);
+            bool is_svg = type && [(__bridge NSString *)type rangeOfString:@"svg" options:NSCaseInsensitiveSearch].location != NSNotFound;
+            if (!is_svg) {
+                NSDictionary *opts = @{
+                    (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                    (id)kCGImageSourceThumbnailMaxPixelSize: @(HEME_ICON_PX),
+                    (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                };
+                cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+            }
         }
-        CGImageRef cg = [img CGImageForProposedRect:NULL context:nil hints:nil];
+        if (!cg) {
+            // ImageIO cannot rasterize SVG (and a few other vector formats); NSImage may.
+            NSImage *img = [[NSImage alloc] initWithContentsOfFile:nsPath];
+            if (img && img.isValid) {
+                NSSize sz = img.size;
+                if (sz.width <= 0.0 || sz.height <= 0.0 ||
+                    sz.width > (CGFloat)HEME_ICON_MAX_SOURCE_PX ||
+                    sz.height > (CGFloat)HEME_ICON_MAX_SOURCE_PX) {
+                    if (src) CFRelease(src);
+                    return 0u;
+                }
+                cg = [img CGImageForProposedRect:NULL context:nil hints:nil];
+                if (cg) {
+                    CFRetain(cg);
+                }
+            }
+        }
+        if (src) {
+            CFRelease(src);
+        }
         if (!cg) {
             return 0u;
         }
         size_t iw = CGImageGetWidth(cg);
         size_t ih = CGImageGetHeight(cg);
-        if (iw == 0u || ih == 0u) {
+        if (iw == 0u || ih == 0u ||
+            iw > (size_t)HEME_ICON_MAX_SOURCE_PX || ih > (size_t)HEME_ICON_MAX_SOURCE_PX) {
+            CGImageRelease(cg);
             return 0u;
         }
         CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         if (!cs) {
+            CGImageRelease(cg);
             return 0u;
         }
         CGContextRef ctx = CGBitmapContextCreate(out_rgba, HEME_ICON_PX, HEME_ICON_PX, 8u,
                                                  HEME_ICON_PX * 4u, cs,
-                                                 kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+                                                 (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big));
         CGColorSpaceRelease(cs);
         if (!ctx) {
+            CGImageRelease(cg);
             return 0u;
         }
         CGContextClearRect(ctx, CGRectMake(0.0, 0.0, HEME_ICON_PX, HEME_ICON_PX));
@@ -843,10 +897,9 @@ uint64_t heme_mac_decode_image(const uint8_t *path, size_t path_len,
         CGFloat dx = (side - dw) * 0.5;
         CGFloat dy = (side - dh) * 0.5;
         CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
-        CGContextTranslateCTM(ctx, 0.0, side);
-        CGContextScaleCTM(ctx, 1.0, -1.0);
         CGContextDrawImage(ctx, CGRectMake(dx, dy, dw, dh), cg);
         CGContextRelease(ctx);
+        CGImageRelease(cg);
         return ((uint64_t)HEME_ICON_PX << 32) | (uint64_t)HEME_ICON_PX;
     }
 }

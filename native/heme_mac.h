@@ -31,6 +31,7 @@ typedef struct HemeBundleMeta {
 
 #define HEME_ICON_PX 64u
 #define HEME_ICON_MAX_FILE_BYTES (4u * 1024u * 1024u)
+#define HEME_ICON_MAX_SOURCE_PX 4096u
 
 int32_t  heme_mac_ping(void);
 int32_t  heme_mac_frontmost_pid(void);
