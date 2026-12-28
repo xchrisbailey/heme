@@ -49,7 +49,7 @@ pub fn enabled_extension_manifests(loaded: Vec<ExtensionManifest>, store: Extens
     let out: Vec<ExtensionManifest> = Vec.with_capacity(loaded.len())
     for i in 0..loaded.len() {
         let m = loaded[i]
-        if store.is_enabled(m.id, m.dir) {
+        if store.is_enabled(m.id, m.store_dir()) {
             out.push(m.clone())
         }
     }

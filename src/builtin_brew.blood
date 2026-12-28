@@ -1,0 +1,534 @@
+namespace heme
+
+priv const BREW_SEARCH_LIMIT: u64 = 60u64
+priv const BREW_OUTDATED_TIMEOUT_MS: u64 = 9_500u64
+priv const BREW_CATALOG_HEADER: str = "heme-brew-1"
+
+@derive(Eq)
+pub struct BrewPackage {
+    pub token: str
+    pub cask: bool
+    pub version: str
+    pub desc: str
+    pub homepage: str
+    /// A cask's display name, such as "Visual Studio Code"; "" for formulae.
+    pub name: str
+}
+
+@derive(Eq)
+pub struct BrewInstalled {
+    pub token: str
+    pub cask: bool
+    pub version: str
+}
+
+pub struct BrewState {
+    pub loaded: bool
+    pub catalog: Vec<BrewPackage>
+    pub lookup: Map<str, u64>
+    pub installed: Map<str, str>
+}
+
+pub fn BrewState.new() -> BrewState {
+    BrewState { loaded: false, catalog: [], lookup: Map.new(), installed: Map.new() }
+}
+
+/// A formula and a cask can share a name, so both the token and the kind identify a package.
+priv fn brew_key(token: str, cask: bool) -> str {
+    if cask { "cask|${token}" } else { "formula|${token}" }
+}
+
+/// Package names end up in a shell script, so anything outside Homebrew's own alphabet is refused.
+pub fn is_brew_token(token: str) -> bool {
+    if token.is_empty() || token.starts_with("-") { return false }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '@' || b == '+' || b == '.' || b == '_' || b == '-' || b == '/') { return false }
+    }
+    true
+}
+
+// ---- Catalog
+
+priv fn brew_text(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn one_line(text: str) -> str {
+    text.replace("\t", " ").replace("\n", " ")
+}
+
+/// Reads Homebrew's downloaded package list: a signature line, then one JSON object with "formulae" and
+/// "casks". The format is Homebrew's own, so anything unexpected gives an empty list, not an error.
+pub fn parse_brew_payload(text: str) -> Vec<BrewPackage> {
+    let out: Vec<BrewPackage> = []
+    let start = if text.starts_with("{\"protected\"") {
+        try { std.text.find(text, "\n")? + 1u64 } catch { std.NotFound { .. } => return move out }
+    } else {
+        0u64
+    }
+    let bytes = std.bytes.of_str(text)
+    let doc = std.json.Value.parse_bytes(bytes.view_of()[start..bytes.len()]) catch { std.json.Bad { .. } => return move out }
+    if doc.get_view("formulae") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let token = keys[i].clone()
+            if !is_brew_token(token) { continue }
+            out.push(BrewPackage {
+                token
+                cask: false
+                version: one_line(brew_text(values[i], "stable_version"))
+                desc: one_line(brew_text(values[i], "desc"))
+                homepage: one_line(brew_text(values[i], "homepage"))
+                name: ""
+            })
+        }
+    }
+    if doc.get_view("casks") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() {
+            let token = keys[i].clone()
+            if !is_brew_token(token) { continue }
+            let name = match values[i].get_view("names") {
+                .Some(names) => match names.at_view(0u64) {
+                    .Some(first) => first.as_str() ?? ""
+                    .None => ""
+                }
+                .None => ""
+            }
+            out.push(BrewPackage {
+                token
+                cask: true
+                version: one_line(brew_text(values[i], "version"))
+                desc: one_line(brew_text(values[i], "desc"))
+                homepage: one_line(brew_text(values[i], "homepage"))
+                name: one_line(name)
+            })
+        }
+    }
+    move out
+}
+
+pub fn encode_brew_catalog(stamp: str, packages: Vec<BrewPackage>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + packages.len() * 120u64)
+    out.push_str("${BREW_CATALOG_HEADER}\t${stamp}\n")
+    for p in packages {
+        out.push_str(if p.cask { "c\t" } else { "f\t" })
+        out.push_str(p.token)
+        out.push_byte('\t')
+        out.push_str(p.version)
+        out.push_byte('\t')
+        out.push_str(p.homepage)
+        out.push_byte('\t')
+        out.push_str(p.name)
+        out.push_byte('\t')
+        out.push_str(p.desc)
+        out.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn decode_brew_row(line: str) -> Option<BrewPackage> {
+    let cells = std.text.split(line, "\t")
+    if cells.len() != 6u64 { return .None }
+    .Some(BrewPackage {
+        cask: cells[0] == "c"
+        token: cells[1].clone()
+        version: cells[2].clone()
+        homepage: cells[3].clone()
+        name: cells[4].clone()
+        desc: cells[5].clone()
+    })
+}
+
+/// `.None` when the saved catalog was made from a different download.
+pub fn decode_brew_catalog(text: str, stamp: str) -> Option<Vec<BrewPackage>> {
+    if !text.starts_with("${BREW_CATALOG_HEADER}\t${stamp}\n") { return .None }
+    let out: Vec<BrewPackage> = Vec.with_capacity(16_384u64)
+    for line in std.text.split(text, "\n") {
+        if decode_brew_row(line) is .Some(pkg) { out.push(pkg) }
+    }
+    .Some(move out)
+}
+
+priv fn read_if_present(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn dir_names(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => return [] }
+    let out: Vec<str> = []
+    for entry in entries {
+        if !entry.name.starts_with(".") { out.push(entry.name.clone()) }
+    }
+    out.sort()
+    move out
+}
+
+priv fn brew_cache_root(ctx: BuiltinContext) -> str needs { std.sys.Env } {
+    let set = std.sys.Env.var("HOMEBREW_CACHE") ?? ""
+    if set.is_empty() { "${ctx.home}/Library/Caches/Homebrew" } else { set }
+}
+
+/// Homebrew 7 downloads one signed list per macOS version. Its size and time say whether the smaller
+/// catalog Heme made from it is still current.
+priv fn find_payload(api: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let best: Option<(str, str)> = .None
+    let newest = 0i64
+    for name in dir_names("${api}/internal") {
+        if !name.starts_with("packages.") || !name.ends_with(".jws.json.payload") { continue }
+        let path = "${api}/internal/${name}"
+        let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        if best.is_none() || st.modified.ns > newest {
+            newest = st.modified.ns
+            best = .Some((path, "${name}:${st.len}:${st.modified.ns}"))
+        }
+    }
+    best
+}
+
+priv fn names_only(api: str) -> Vec<BrewPackage> needs { std.sys.Fs } {
+    let out: Vec<BrewPackage> = []
+    for (file, cask) in [("formula_names.txt", false), ("cask_names.txt", true)] {
+        for line in std.text.split(read_if_present("${api}/${file}") ?? "", "\n") {
+            let token = line.trim()
+            if is_brew_token(token) {
+                out.push(BrewPackage { token, cask, version: "", desc: "", homepage: "", name: "" })
+            }
+        }
+    }
+    move out
+}
+
+priv fn load_catalog(ctx: BuiltinContext) -> Vec<BrewPackage> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let api = "${brew_cache_root(ctx)}/api"
+    let found = find_payload(api)
+    let .Some((path, stamp)) = found else { return names_only(api) }
+    let saved = "${ctx.cache_dir}/catalog.tsv"
+    if read_if_present(saved) is .Some(text) {
+        let cached = decode_brew_catalog(text, stamp)
+        if cached is .Some(_) { return cached ?? [] }
+    }
+    let packages = parse_brew_payload(read_if_present(path) ?? "")
+    if packages.is_empty() { return names_only(api) }
+    try {
+        let encoded = std.bytes.of_str(encode_brew_catalog(stamp, packages))
+        std.sys.Fs.write_atomic(saved, encoded.view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("brew: could not save the catalog: ${kind.message()}")
+    }
+    move packages
+}
+
+priv fn BrewState.ensure_catalog(mut state: BrewState, ctx: BuiltinContext) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if state.loaded { return }
+    state.catalog = load_catalog(ctx)
+    state.lookup = Map.new()
+    for i in 0..state.catalog.len() {
+        state.lookup.insert(brew_key(state.catalog[i].token, state.catalog[i].cask), i)
+    }
+    state.loaded = true
+}
+
+// ---- Installed packages
+
+/// An unfinished upgrade can leave the old version behind. Names do not sort by version ("1.9" comes
+/// after "1.10"), so the folder changed last wins.
+priv fn newest_version(dir: str, versions: Vec<str>) -> str needs { std.sys.Fs } {
+    let best = versions[versions.len() - 1u64].clone()
+    if versions.len() == 1u64 { return best }
+    let newest: Option<i64> = .None
+    for version in versions {
+        let st = std.sys.Fs.stat("${dir}/${version}") catch { std.sys.IoError { .. } => continue }
+        let later = match newest { .Some(at) => st.modified.ns > at, .None => true }
+        if later {
+            newest = .Some(st.modified.ns)
+            best = version.clone()
+        }
+    }
+    best
+}
+
+/// Reads what is installed from Homebrew's folders: one folder per package, one inside it per version.
+pub fn read_installed(prefix: str) -> Vec<BrewInstalled> needs { std.sys.Fs } {
+    let out: Vec<BrewInstalled> = []
+    for (folder, cask) in [("Cellar", false), ("Caskroom", true)] {
+        let base = "${prefix}/${folder}"
+        for token in dir_names(base) {
+            let versions = dir_names("${base}/${token}")
+            if versions.is_empty() || !is_brew_token(token) { continue }
+            let version = newest_version("${base}/${token}", versions)
+            out.push(BrewInstalled { token: token.clone(), cask, version })
+        }
+    }
+    move out
+}
+
+priv fn brew_prefix() -> str needs { std.sys.Env, std.sys.Fs } {
+    let set = std.sys.Env.var("HOMEBREW_PREFIX") ?? ""
+    for prefix in [set, "/opt/homebrew", "/usr/local"] {
+        if prefix.is_empty() { continue }
+        let exists = std.sys.Fs.exists("${prefix}/bin/brew") catch { std.sys.IoError { .. } => false }
+        if exists { return prefix.clone() }
+    }
+    ""
+}
+
+priv fn BrewState.refresh_installed(mut state: BrewState, prefix: str) -> Vec<BrewInstalled> needs { std.sys.Fs } {
+    let list = read_installed(prefix)
+    state.installed = Map.new()
+    for p in list { state.installed.insert(brew_key(p.token, p.cask), p.version.clone()) }
+    move list
+}
+
+// ---- Search
+
+/// Lower is better. `.None` means the package does not match every word.
+pub fn brew_match(pkg: BrewPackage, query: str, words: Vec<str>) -> Option<u64> {
+    if pkg.token == query { return .Some(0u64) }
+    let name = std.text.ascii_lower_str(pkg.name)
+    if !name.is_empty() && name == query { return .Some(1u64) }
+    if pkg.token.starts_with(query) { return .Some(2u64) }
+    let in_token = for word in words {
+        if !std.text.contains(pkg.token, word) && !std.text.contains(name, word) { break false }
+    } else {
+        true
+    }
+    if in_token { return .Some(3u64) }
+    let desc = std.text.ascii_lower_str(pkg.desc)
+    for word in words {
+        if !std.text.contains(pkg.token, word) && !std.text.contains(name, word) && !std.text.contains(desc, word) { return .None }
+    }
+    .Some(4u64)
+}
+
+@derive(Copy)
+priv struct BrewHit {
+    ix: u64
+    score: u64
+    len: u64
+}
+
+pub fn search_brew(catalog: Vec<BrewPackage>, text: str, limit: u64) -> Vec<u64> {
+    let query = std.text.ascii_lower_str(text.trim())
+    if query.is_empty() { return [] }
+    let words = std.text.split_whitespace(query)
+    let hits: Vec<BrewHit> = []
+    for i in 0..catalog.len() {
+        if brew_match(catalog[i], query, words) is .Some(score) {
+            hits.push(BrewHit { ix: i, score, len: catalog[i].token.len() })
+        }
+    }
+    hits.sort_by { a, b =>
+        if a.score != b.score { return if a.score < b.score { .Less } else { .Greater } }
+        if a.len != b.len { return if a.len < b.len { .Less } else { .Greater } }
+        if a.ix < b.ix { .Less } else if a.ix > b.ix { .Greater } else { .Equal }
+    }
+    let out: Vec<u64> = []
+    for hit in hits {
+        if out.len() >= limit { break }
+        out.push(hit.ix)
+    }
+    move out
+}
+
+priv struct BrewRow {
+    token: str
+    cask: bool
+    installed: str
+    latest: str
+}
+
+priv fn brew_item(state: BrewState, row: BrewRow, accessory: str) -> ExtItem {
+    let key = brew_key(row.token, row.cask)
+    let known = state.lookup.lookup(key)
+    let desc = match known { .Some(ix) => state.catalog[ix].desc.clone(), .None => "" }
+    let homepage = match known { .Some(ix) => state.catalog[ix].homepage.clone(), .None => "" }
+    let name = match known { .Some(ix) => state.catalog[ix].name.clone(), .None => "" }
+    let kind = if row.cask { "Cask" } else { "Formula" }
+    let actions: Vec<ExtAction> = []
+    if row.installed.is_empty() {
+        actions.push(builtin_action("install", "Install"))
+    } else if !row.latest.is_empty() && row.latest != row.installed {
+        actions.push(builtin_action("upgrade", "Upgrade"))
+    }
+    if is_valid_open_target(homepage) { actions.push(builtin_effect_action("homepage", "Open Homepage", .Open { target: homepage.clone() })) }
+    let flag = if row.cask { "--cask " } else { "" }
+    actions.push(builtin_effect_action("copy", "Copy Install Command", .Copy { text: "brew install ${flag}${row.token}" }))
+    if !row.installed.is_empty() { actions.push(builtin_action("uninstall", "Uninstall")) }
+    ExtItem {
+        id: key
+        title: if name.is_empty() { row.token.clone() } else { name.clone() }
+        subtitle: if desc.is_empty() { kind } else { "${kind} · ${desc}" }
+        accessory: accessory.clone()
+        icon: if row.cask { "macwindow" } else { "shippingbox" }
+        keywords: [row.token.clone()]
+        actions: move actions
+    }
+}
+
+priv fn brew_list(move items: Vec<ExtItem>, placeholder: str, empty: str) -> ExtReply {
+    builtin_view(.List { items: move items, placeholder: placeholder.clone(), empty: empty.clone(), truncated: false })
+}
+
+priv fn search_reply(state: BrewState, text: str) -> ExtReply {
+    if state.catalog.is_empty() {
+        return brew_list([], "Search Homebrew", "Homebrew has no package list yet. Run brew update once in Terminal")
+    }
+    let items: Vec<ExtItem> = []
+    for ix in search_brew(state.catalog, text, BREW_SEARCH_LIMIT) {
+        let pkg = state.catalog[ix]
+        let installed = state.installed.lookup(brew_key(pkg.token, pkg.cask)) ?? ""
+        let accessory = if installed.is_empty() { pkg.version.clone() } else { "Installed ${installed}" }
+        // Homebrew adds a revision to folder names ("1.2_1"), so only its own check decides upgrades.
+        items.push(brew_item(state, BrewRow { token: pkg.token.clone(), cask: pkg.cask, installed, latest: "" }, accessory))
+    }
+    let empty = if text.trim().is_empty() { "Type to search ${state.catalog.len()} packages" } else { "No matching packages" }
+    brew_list(move items, "Search Homebrew", empty)
+}
+
+priv fn installed_reply(mut state: BrewState, prefix: str) -> ExtReply needs { std.sys.Fs } {
+    let items: Vec<ExtItem> = []
+    for p in state.refresh_installed(prefix) {
+        items.push(brew_item(state, BrewRow { token: p.token.clone(), cask: p.cask, installed: p.version.clone(), latest: "" }, p.version))
+    }
+    brew_list(move items, "Search installed packages", "Nothing is installed with Homebrew")
+}
+
+// ---- Upgrades
+
+pub struct BrewOutdated {
+    pub token: str
+    pub cask: bool
+    pub installed: str
+    pub latest: str
+    pub pinned: bool
+}
+
+/// Parses `brew outdated --json=v2`.
+pub fn parse_outdated(text: str) -> Option<Vec<BrewOutdated>> {
+    let doc = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    let out: Vec<BrewOutdated> = []
+    for (key, cask) in [("formulae", false), ("casks", true)] {
+        let .Some(list) = doc.get_view(key) else { continue }
+        for i in 0..list.len() {
+            let .Some(row) = list.at_view(i) else { continue }
+            let token = brew_text(row, "name")
+            if !is_brew_token(token) { continue }
+            let installed = match row.get_view("installed_versions") {
+                .Some(versions) => match versions.at_view(0u64) {
+                    .Some(first) => first.as_str() ?? ""
+                    .None => ""
+                }
+                .None => ""
+            }
+            let pinned = match row.get_view("pinned") { .Some(v) => v.as_bool() ?? false, .None => false }
+            out.push(BrewOutdated { token, cask, installed, latest: brew_text(row, "current_version"), pinned })
+        }
+    }
+    .Some(move out)
+}
+
+priv fn upgrades_reply(state: BrewState, prefix: str) -> ExtReply needs { std.sys.Process } fails { RpcErrorOut } {
+    // The list is only as new as the last `brew update`; updating here could take minutes.
+    let run = run_tool("/usr/bin/env", ["HOMEBREW_NO_AUTO_UPDATE=1", "${prefix}/bin/brew", "outdated", "--json=v2"], BREW_OUTDATED_TIMEOUT_MS)
+    let parsed = parse_outdated(run.stdout)
+    let .Some(rows) = parsed else { fail builtin_fail("Homebrew could not list upgrades: ${run.stderr.trim()}") }
+    let items: Vec<ExtItem> = []
+    let upgradable = 0u64
+    for row in rows {
+        if !row.pinned { upgradable += 1u64 }
+    }
+    if upgradable > 1u64 {
+        items.push(ExtItem {
+            id: "all"
+            title: "Upgrade All"
+            subtitle: "${upgradable} packages, in Terminal"
+            accessory: ""
+            icon: "arrow.up.circle"
+            keywords: []
+            actions: [builtin_action("upgrade_all", "Upgrade All")]
+        })
+    }
+    for row in rows {
+        let accessory = if row.pinned { "Pinned at ${row.installed}" } else { "${row.installed} → ${row.latest}" }
+        let latest = if row.pinned { row.installed.clone() } else { row.latest.clone() }
+        items.push(brew_item(state, BrewRow { token: row.token.clone(), cask: row.cask, installed: row.installed.clone(), latest }, accessory))
+    }
+    brew_list(move items, "Search upgrades", "Everything is up to date")
+}
+
+// ---- Terminal
+
+/// The path to brew comes from HOMEBREW_PREFIX, so the shell must not read anything in it as a command.
+priv fn shell_quote(text: str) -> str {
+    "'${text.replace("'", "'\\''")}'"
+}
+
+/// The script Terminal runs. Installs can take minutes and some casks ask for a password, so they need a
+/// window the user can see and type in.
+pub fn brew_script(brew: str, verb: str, token: str, cask: bool) -> Option<str> {
+    let target = if verb == "upgrade_all" {
+        "upgrade"
+    } else if (verb == "install" || verb == "upgrade" || verb == "uninstall") && is_brew_token(token) {
+        "${verb} ${if cask { "--cask" } else { "--formula" }} ${token}"
+    } else {
+        return .None
+    }
+    .Some("#!/bin/bash\nclear\necho 'brew ${target}'\n${shell_quote(brew)} ${target}\n")
+}
+
+priv fn brew_action(ctx: BuiltinContext, prefix: str, action: str, item: str) -> ExtReply needs {
+    std.sys.Fs,
+    std.sys.Process,
+} fails { RpcErrorOut } {
+    let cask = item.starts_with("cask|")
+    let parts = std.text.splitn(item, "|", 2u64)
+    let token = if parts.len() == 2u64 { parts[1].clone() } else { "" }
+    let script = brew_script("${prefix}/bin/brew", action, token, cask)
+    let .Some(text) = script else { fail builtin_fail("Unknown Homebrew action") }
+    let path = "${ctx.cache_dir}/brew-${action}-${token.replace("/", "-")}.command"
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+        std.sys.IoError { kind, .. } => fail builtin_fail("Could not prepare the Terminal command: ${kind.message()}")
+    }
+    let run = run_tool("/bin/chmod", ["700", path.clone()], 2_000u64)
+    if !run.ok { fail builtin_fail("Could not prepare the Terminal command: ${run.stderr.trim()}") }
+    ExtReply { view: .None, effects: [.Open { target: path }, .Close] }
+}
+
+pub fn brew_reply(mut state: BrewState, ctx: BuiltinContext, req: ExtRequest) -> ExtReply needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+} fails { RpcErrorOut } {
+    let prefix = brew_prefix()
+    if prefix.is_empty() {
+        return builtin_view(.Detail {
+            markdown: "# Homebrew is not installed\n\nPress Return to open the install instructions."
+            metadata: []
+            actions: [builtin_effect_action("site", "Open brew.sh", .Open { target: "https://brew.sh" })]
+        })
+    }
+    match req {
+        .Open { command, query } => {
+            state.ensure_catalog(ctx)
+            if command == "installed" { return installed_reply(mut state, prefix) }
+            if command == "upgrades" { return upgrades_reply(state, prefix)? }
+            let _ = state.refresh_installed(prefix)
+            return search_reply(state, query)
+        }
+        .Query { text, .. } => {
+            state.ensure_catalog(ctx)
+            return search_reply(state, text)
+        }
+        .Action { action, item, .. } => return brew_action(ctx, prefix, action, item ?? "")?
+        _ => ()
+    }
+    fail builtin_fail("Unknown command")
+}

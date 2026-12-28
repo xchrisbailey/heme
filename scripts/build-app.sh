@@ -171,8 +171,11 @@ if [[ -d "$ROOT/packaging/themes" ]]; then
     cp -R "$ROOT/packaging/themes" "$RESOURCES_DIR/themes"
 fi
 
+# The extensions that ship with Heme. Settings lists them, off until someone turns them on.
+cp -R "$ROOT/extensions" "$RESOURCES_DIR/extensions"
+
 echo "==> Signing $APP_DIR (identity: $SIGN_IDENTITY)"
-SIGN_ARGS=(--force --options runtime)
+SIGN_ARGS=(--force --options runtime --entitlements "$ROOT/packaging/Heme.entitlements")
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
     SIGN_ARGS+=(--timestamp)
 fi

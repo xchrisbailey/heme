@@ -1,0 +1,396 @@
+namespace heme
+
+priv const CHROME_APP: str = "Google Chrome"
+priv const CHROME_HISTORY_LIMIT: u64 = 100u64
+priv const CHROME_TOOL_TIMEOUT_MS: u64 = 9_000u64
+/// Seconds between 1601-01-01, where Chrome's clock starts, and 1970-01-01.
+priv const CHROME_EPOCH_OFFSET_S: u64 = 11_644_473_600u64
+
+/// Prints `{"running":bool,"tabs":[...]}`. Asking whether Chrome runs does not start it.
+priv const CHROME_TABS_JXA: str = """
+function run(argv) {
+  const chrome = Application(argv[0]);
+  if (!chrome.running()) return JSON.stringify({ running: false, tabs: [] });
+  const tabs = [];
+  for (const win of chrome.windows()) {
+    const id = String(win.id());
+    const titles = win.tabs.title(), urls = win.tabs.url(), ids = win.tabs.id();
+    for (let i = 0; i < ids.length; i++) tabs.push({ w: id, t: String(ids[i]), title: titles[i] || "", url: urls[i] || "" });
+  }
+  return JSON.stringify({ running: true, tabs });
+}
+"""
+
+priv const CHROME_TAB_ACTION_JXA: str = """
+function run(argv) {
+  const [app, winId, tabId, action] = argv;
+  const chrome = Application(app);
+  if (!chrome.running()) return "gone";
+  for (const win of chrome.windows()) {
+    if (String(win.id()) !== winId) continue;
+    const ids = win.tabs.id();
+    for (let i = 0; i < ids.length; i++) {
+      if (String(ids[i]) !== tabId) continue;
+      if (action === "close") { win.tabs[i].close(); return "ok"; }
+      win.activeTabIndex = i + 1;
+      win.index = 1;
+      chrome.activate();
+      return "ok";
+    }
+  }
+  return "gone";
+}
+"""
+
+priv fn chrome_root(ctx: BuiltinContext) -> str {
+    "${ctx.home}/Library/Application Support/Google/Chrome"
+}
+
+pub enum ChromeProfiles {
+    Found { dirs: Vec<str> }
+    Blocked
+    Missing
+}
+
+/// Chrome keeps one folder per profile: "Default", then "Profile 1", "Profile 2" and so on.
+pub fn chrome_profiles(root: str) -> ChromeProfiles needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(root) catch {
+        std.sys.IoError { kind: .Denied, .. } => return .Blocked
+        std.sys.IoError { kind: .NotPermitted, .. } => return .Blocked
+        std.sys.IoError { .. } => return .Missing
+    }
+    let dirs: Vec<str> = []
+    for entry in entries {
+        if entry.name == "Default" || entry.name.starts_with("Profile ") { dirs.push(entry.name.clone()) }
+    }
+    dirs.sort()
+    if dirs.is_empty() { .Missing } else { .Found { dirs: move dirs } }
+}
+
+priv fn chrome_blocked_view() -> ExtReply {
+    builtin_view(.Detail {
+        markdown: "# macOS is blocking Chrome's data\n\nHistory and bookmarks live in Chrome's own folder, and macOS protects it.\n\n1. Press Return to open **Privacy & Security → Full Disk Access**.\n2. Turn on **Heme**.\n3. Quit Heme and open it again.\n\nThis gives Heme, and every extension you turn on, access to all your files. **Search Chrome Tabs** works without it."
+        metadata: []
+        actions: [builtin_effect_action("settings", "Open Privacy Settings", .Open { target: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles" })]
+    })
+}
+
+priv fn chrome_missing_view() -> ExtReply {
+    builtin_view(chrome_list([], "", "Google Chrome has no data on this Mac"))
+}
+
+priv fn chrome_list(move items: Vec<ExtItem>, placeholder: str, empty: str) -> ExtViewData {
+    .List { items: move items, placeholder: placeholder.clone(), empty: empty.clone(), truncated: false }
+}
+
+/// The part of a URL people recognise: the host, without "www.".
+pub fn url_host(url: str) -> str {
+    let start = try { std.text.find(url, "://")? + 3u64 } catch { std.NotFound { .. } => return url.clone() }
+    let end = start
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1u64 }
+    let host = url[start..end].clone()
+    if host.starts_with("www.") { host[4u64..host.len()].clone() } else if host.is_empty() { url.clone() } else { host }
+}
+
+priv fn json_text(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+priv fn json_number(obj: std.json.Value, key: str) -> u64 {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64() ?? 0u64
+        .None => 0u64
+    }
+}
+
+priv struct ChromePage {
+    profile: str
+    title: str
+    url: str
+}
+
+/// Opening a page needs both its URL and its profile, so the item id carries them.
+priv fn page_item(page: ChromePage, accessory: str) -> ExtItem {
+    let host = url_host(page.url)
+    ExtItem {
+        id: "${page.profile}|${page.url}"
+        title: if page.title.is_empty() { page.url.clone() } else { page.title.clone() }
+        subtitle: host
+        accessory: accessory.clone()
+        icon: "globe"
+        keywords: [page.url.clone()]
+        actions: [
+            builtin_action("open", "Open in Chrome")
+            builtin_effect_action("open_default", "Open in Default Browser", .Open { target: page.url.clone() })
+            builtin_effect_action("copy", "Copy Link", .Copy { text: page.url.clone() })
+        ]
+    }
+}
+
+// ---- Bookmarks
+
+priv fn collect_bookmarks(node: std.json.Value, profile: str, folder: str, mut seen: Set<str>, mut out: Vec<ExtItem>) {
+    let kind = json_text(node, "type")
+    if kind == "url" {
+        let page = ChromePage { profile: profile.clone(), title: json_text(node, "name"), url: json_text(node, "url") }
+        // The same page can be saved in several folders; item ids must be unique.
+        if page.url.is_empty() || !is_valid_open_target(page.url) || !seen.insert("${profile}|${page.url}") { return }
+        out.push(page_item(page, folder))
+        return
+    }
+    let name = json_text(node, "name")
+    if node.get_view("children") is .Some(children) {
+        for i in 0..children.len() {
+            if children.at_view(i) is .Some(child) { collect_bookmarks(child, profile, name, mut seen, mut out) }
+        }
+    }
+}
+
+/// Reads one profile's bookmarks file. Chrome keeps the bookmarks bar, other bookmarks and mobile
+/// bookmarks as separate roots.
+pub fn parse_bookmarks(text: str, profile: str) -> Vec<ExtItem> {
+    let out: Vec<ExtItem> = []
+    let seen: Set<str> = Set.new()
+    let doc = std.json.Value.parse(text) catch { std.json.Bad { .. } => return move out }
+    let .Some(roots) = doc.get_view("roots") else { return move out }
+    for key in ["bookmark_bar", "other", "synced"] {
+        if roots.get_view(key) is .Some(node) { collect_bookmarks(node, profile, "", mut seen, mut out) }
+    }
+    move out
+}
+
+priv fn chrome_bookmarks(ctx: BuiltinContext) -> ExtReply needs { std.sys.Fs } {
+    let root = chrome_root(ctx)
+    let dirs: Vec<str> = match chrome_profiles(root) {
+        .Found { dirs } => dirs
+        .Blocked => return chrome_blocked_view()
+        .Missing => return chrome_missing_view()
+    }
+    let items: Vec<ExtItem> = []
+    let seen: Set<str> = Set.new()
+    for dir in dirs {
+        // Bookmarks synced to a Google account can live in their own file.
+        for file in ["Bookmarks", "AccountBookmarks"] {
+            let text = std.sys.Fs.read_text("${root}/${dir}/${file}") catch {
+                std.sys.IoError { kind: .Denied, .. } => return chrome_blocked_view()
+                std.sys.IoError { kind: .NotPermitted, .. } => return chrome_blocked_view()
+                std.sys.IoError { .. } => continue
+                std.Malformed { .. } => continue
+            }
+            for item in parse_bookmarks(text, dir) {
+                if seen.insert(item.id.clone()) { items.push(item.clone()) }
+            }
+        }
+    }
+    builtin_view(chrome_list(move items, "Search Chrome bookmarks", "No bookmarks found"))
+}
+
+// ---- History
+
+/// Builds the history query. Every word must appear in the title or the address.
+pub fn history_sql(text: str, limit: u64) -> str {
+    let sql = "select url, title, last_visit_time from urls where hidden = 0"
+    for word in std.text.split_whitespace(text) {
+        let like = sql_like(word)
+        sql.push(" and (title like ${like} escape '\\' or url like ${like} escape '\\')")
+    }
+    sql.push(" order by last_visit_time desc limit ${limit}")
+    sql
+}
+
+priv fn sql_like(word: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(word.len() + 6u64)
+    out.push_str("'%")
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if b == '%' || b == '_' || b == '\\' { out.push_byte('\\') }
+        if b == '\'' { out.push_byte('\'') }
+        if b != 0u8 { out.push_byte(b) }
+    }
+    out.push_str("%'")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A SQLite address that reads the file as it is. Chrome holds a lock on its history the whole time it
+/// runs, and `immutable` is how SQLite reads past a lock without copying the file.
+pub fn sqlite_readonly_uri(path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(path.len() + 32u64)
+    out.push_str("file:")
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == ' ' { out.push_str("%20") } else if b == '%' { out.push_str("%25") } else if b == '?' { out.push_str("%3f") } else if b == '#' { out.push_str("%23") } else { out.push_byte(b) }
+    }
+    out.push_str("?immutable=1")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn relative_age(then_s: u64, now_s: u64) -> str {
+    if then_s == 0u64 || then_s >= now_s { return "now" }
+    let s = now_s - then_s
+    if s < 60u64 { return "now" }
+    if s < 3_600u64 { return "${s / 60u64}m ago" }
+    if s < 86_400u64 { return "${s / 3_600u64}h ago" }
+    if s < 86_400u64 * 60u64 { return "${s / 86_400u64}d ago" }
+    "${s / (86_400u64 * 30u64)}mo ago"
+}
+
+priv struct ChromeVisit {
+    page: ChromePage
+    at: u64
+}
+
+priv fn read_history(db: str, profile: str, sql: str, mut out: Vec<ChromeVisit>) -> Option<str> needs { std.sys.Process } {
+    // `-init /dev/null` keeps a personal ~/.sqliterc from changing the output.
+    let run = run_tool("/usr/bin/sqlite3", ["-init", "/dev/null", "-readonly", "-json", sqlite_readonly_uri(db), sql.clone()], CHROME_TOOL_TIMEOUT_MS)
+    if !run.ok { return .Some(run.stderr.trim()) }
+    let text = run.stdout.trim()
+    if text.is_empty() { return .None }
+    let rows = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .Some("sqlite3 returned unreadable data") }
+    for i in 0..rows.len() {
+        let .Some(row) = rows.at_view(i) else { continue }
+        let url = json_text(row, "url")
+        if !is_valid_open_target(url) { continue }
+        out.push(ChromeVisit {
+            page: ChromePage { profile: profile.clone(), title: json_text(row, "title"), url }
+            at: json_number(row, "last_visit_time")
+        })
+    }
+    .None
+}
+
+priv fn chrome_history(ctx: BuiltinContext, text: str) -> ExtReply needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { RpcErrorOut } {
+    let root = chrome_root(ctx)
+    let dirs: Vec<str> = match chrome_profiles(root) {
+        .Found { dirs } => dirs
+        .Blocked => return chrome_blocked_view()
+        .Missing => return chrome_missing_view()
+    }
+    let sql = history_sql(text, CHROME_HISTORY_LIMIT)
+    let visits: Vec<ChromeVisit> = []
+    let problem = ""
+    let read_any = false
+    for dir in dirs {
+        let db = "${root}/${dir}/History"
+        let exists = std.sys.Fs.exists(db) catch { std.sys.IoError { .. } => false }
+        if !exists { continue }
+        match read_history(db, dir, sql, mut visits) {
+            .None => read_any = true
+            .Some(message) => problem = message
+        }
+    }
+    if !read_any && !problem.is_empty() {
+        if std.text.contains(problem, "authorization denied") || std.text.contains(problem, "not permitted") { return chrome_blocked_view() }
+        fail builtin_fail("Could not read Chrome's history: ${problem}")
+    }
+    visits.sort_by { a, b => if a.at > b.at { .Less } else if a.at < b.at { .Greater } else { .Equal } }
+    let now = now_epoch_s()
+    let items: Vec<ExtItem> = []
+    for visit in visits {
+        if items.len() >= CHROME_HISTORY_LIMIT { break }
+        let at_s = visit.at / 1_000_000u64
+        let unix_s = if at_s > CHROME_EPOCH_OFFSET_S { at_s - CHROME_EPOCH_OFFSET_S } else { 0u64 }
+        items.push(page_item(visit.page, relative_age(unix_s, now)))
+    }
+    builtin_view(chrome_list(move items, "Search Chrome history", "No matching pages"))
+}
+
+// ---- Tabs
+
+pub fn parse_tabs(text: str) -> Option<Vec<ExtItem>> {
+    let doc = std.json.Value.parse(text.trim()) catch { std.json.Bad { .. } => return .None }
+    let .Some(tabs) = doc.get_view("tabs") else { return .None }
+    let out: Vec<ExtItem> = Vec.with_capacity(tabs.len())
+    for i in 0..tabs.len() {
+        let .Some(tab) = tabs.at_view(i) else { continue }
+        let url = json_text(tab, "url")
+        let title = json_text(tab, "title")
+        let actions: Vec<ExtAction> = [builtin_action("switch", "Switch to Tab"), builtin_action("close", "Close Tab")]
+        if !url.is_empty() { actions.push(builtin_effect_action("copy", "Copy Link", .Copy { text: url.clone() })) }
+        out.push(ExtItem {
+            id: "${json_text(tab, "w")}|${json_text(tab, "t")}"
+            title: if title.is_empty() { url.clone() } else { title }
+            subtitle: url_host(url)
+            accessory: ""
+            icon: "macwindow"
+            keywords: [url]
+            actions: move actions
+        })
+    }
+    .Some(move out)
+}
+
+/// -1743 is macOS saying the user has not allowed Heme to control Chrome.
+priv fn chrome_script_failure(run: ToolRun) -> ExtReply fails { RpcErrorOut } {
+    if std.text.contains(run.stderr, "-1743") {
+        return builtin_view(.Detail {
+            markdown: "# Heme can't control Chrome yet\n\n1. Press Return to open **Privacy & Security → Automation**.\n2. Turn on **Google Chrome** under **Heme**.\n3. Come back and open **Search Chrome Tabs** again."
+            metadata: []
+            actions: [builtin_effect_action("settings", "Open Privacy Settings", .Open { target: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation" })]
+        })
+    }
+    if std.text.contains(run.stderr, "find application") || std.text.contains(run.stderr, "-2700") {
+        return builtin_view(chrome_list([], "", "Google Chrome is not installed"))
+    }
+    if std.text.contains(run.stderr, "took too long") {
+        fail builtin_fail("Chrome did not answer. If macOS asked whether Heme may control Chrome, allow it and retry")
+    }
+    fail builtin_fail("Could not talk to Chrome: ${run.stderr.trim()}")
+}
+
+priv fn chrome_tabs() -> ExtReply needs { std.sys.Process } fails { RpcErrorOut } {
+    let run = run_tool("/usr/bin/osascript", ["-l", "JavaScript", "-e", CHROME_TABS_JXA, CHROME_APP], CHROME_TOOL_TIMEOUT_MS)
+    if !run.ok { return chrome_script_failure(run)? }
+    let .Some(items) = parse_tabs(run.stdout) else { fail builtin_fail("Chrome returned an unreadable tab list") }
+    let empty = if std.text.contains(run.stdout, "\"running\":false") { "Google Chrome is not running" } else { "No open tabs" }
+    builtin_view(chrome_list(move items, "Search Chrome tabs", empty))
+}
+
+priv fn chrome_tab_action(item: str, action: str) -> ExtReply needs { std.sys.Process } fails { RpcErrorOut } {
+    let ids = try { std.text.split_once(item, "|")? } catch { std.NotFound { .. } => fail builtin_fail("Unknown tab") }
+    let run = run_tool("/usr/bin/osascript", ["-l", "JavaScript", "-e", CHROME_TAB_ACTION_JXA, CHROME_APP, ids.before.clone(), ids.after.clone(), action.clone()], CHROME_TOOL_TIMEOUT_MS)
+    if !run.ok { return chrome_script_failure(run)? }
+    let gone = run.stdout.trim() == "gone"
+    if action == "switch" && !gone { return ExtReply { view: .None, effects: [.Close] } }
+    let reply = chrome_tabs()?
+    if gone { reply.effects.push(builtin_toast("That tab is already closed", .Info)) }
+    move reply
+}
+
+priv fn open_in_chrome(move extra: Vec<str>) -> ExtReply needs { std.sys.Process } fails { RpcErrorOut } {
+    let args: Vec<str> = ["-na", CHROME_APP, "--args"]
+    for arg in extra { args.push(arg.clone()) }
+    let run = run_tool("/usr/bin/open", move args, CHROME_TOOL_TIMEOUT_MS)
+    if !run.ok { fail builtin_fail("Could not open Google Chrome: ${run.stderr.trim()}") }
+    ExtReply { view: .None, effects: [.Close] }
+}
+
+pub fn chrome_reply(ctx: BuiltinContext, req: ExtRequest) -> ExtReply needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} fails { RpcErrorOut } {
+    match req {
+        .Open { command, query } => {
+            if command == "tabs" { return chrome_tabs()? }
+            if command == "history" { return chrome_history(ctx, query)? }
+            if command == "bookmarks" { return chrome_bookmarks(ctx) }
+            if command == "incognito" { return open_in_chrome(["--incognito"])? }
+        }
+        .Query { text, .. } => return chrome_history(ctx, text)?
+        .Action { command, action, item } => {
+            let target = item ?? ""
+            if command == "tabs" { return chrome_tab_action(target, action)? }
+            if action == "open" {
+                let page = try { std.text.split_once(target, "|")? } catch { std.NotFound { .. } => fail builtin_fail("Unknown page") }
+                // Only a checked URL may reach Chrome's command line, where "--" starts a flag.
+                if !is_valid_open_target(page.after) { fail builtin_fail("Cannot open that address") }
+                return open_in_chrome(["--profile-directory=${page.before}", page.after.clone()])?
+            }
+        }
+        _ => ()
+    }
+    fail builtin_fail("Unknown command")
+}

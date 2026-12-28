@@ -1,0 +1,236 @@
+namespace heme
+
+// Extensions written in Blood that ship inside Heme's own binary. Each still runs in its own child
+// process (`heme --extension-host builtin <id>`), so a crash or a slow disk cannot touch the launcher.
+
+pub struct BuiltinContext {
+    pub home: str
+    pub cache_dir: str
+}
+
+@derive(Copy)
+pub enum BuiltinKind {
+    KillProcess
+    Chrome
+    Brew
+}
+
+pub struct BuiltinHost {
+    pub kind: BuiltinKind
+    pub processes: KillProcessState
+    pub brew: BrewState
+    pub ctx: BuiltinContext
+    pub initialized: bool
+    pub should_exit: bool
+}
+
+pub fn BuiltinHost.open(id: str, home: str) -> Option<BuiltinHost> {
+    let kind: BuiltinKind = if id == "kill-process" {
+        .KillProcess
+    } else if id == "google-chrome" {
+        .Chrome
+    } else if id == "brew" {
+        .Brew
+    } else {
+        return .None
+    }
+    .Some(BuiltinHost {
+        kind
+        processes: KillProcessState.new()
+        brew: BrewState.new()
+        ctx: BuiltinContext { home: home.clone(), cache_dir: "" }
+        initialized: false
+        should_exit: false
+    })
+}
+
+pub fn BuiltinHost.handle_line(mut host: BuiltinHost, line: [u8]) -> Vec<str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    match read_host_line(line) {
+        .Request { request } => {
+            let id = request.id
+            let answer: Result<str, RpcErrorOut> = try { host.handle_request(request.method, request.params)? }
+            match answer {
+                .Ok(result) => [encode_result_checked_line(id, result)]
+                .Err(err) => [encode_error_line(id, err.code, err.message)]
+            }
+        }
+        .Notification { method } => {
+            if method == "shutdown" { host.should_exit = true }
+            []
+        }
+        .Answer { line: answer } => [answer]
+        .Skip => []
+    }
+}
+
+priv fn BuiltinHost.handle_request(mut host: BuiltinHost, method: str, params: Option<str>) -> str needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+} fails { RpcErrorOut } {
+    if method == "initialize" {
+        let init = init_params(params)?
+        host.ctx.cache_dir = init.cache_dir
+        host.initialized = true
+        return "{}"
+    }
+    if !host.initialized {
+        fail rpc_fail(jsonrpc.ERR_INVALID_REQUEST, "the extension is not initialized")
+    }
+    let req = builtin_request(method, params)?
+    let reply = match host.kind {
+        .KillProcess => kill_process_reply(mut host.processes, req)?
+        .Chrome => chrome_reply(host.ctx, req)?
+        .Brew => brew_reply(mut host.brew, host.ctx, req)?
+    }
+    if reply.view is .Some(.List { items, .. }) {
+        let keep = items_that_fit(items, REPLY_ITEMS_BUDGET)
+        if keep < items.len() {
+            std.sys.Stdio.eprintln("list cut from ${items.len()} to ${keep} items to fit in one reply")
+            return encode_reply(cut_list(move reply, keep))
+        }
+    }
+    encode_reply(reply)
+}
+
+/// Room for items in a reply, whose hard limit is 4 MiB. The rest covers escaping, which is not counted.
+priv const REPLY_ITEMS_BUDGET: u64 = 3_000_000u64
+
+/// How many items fit in `budget` bytes. Heme refuses a reply that is too large as a whole, and a list
+/// missing its last rows is more use than an error.
+pub fn items_that_fit(items: Vec<ExtItem>, budget: u64) -> u64 {
+    let used = 0u64
+    for i in 0..items.len() {
+        if i >= MAX_LIST_ITEMS { return i }
+        let item = items[i]
+        used += 120u64 + item.id.len() + item.title.len() + item.subtitle.len() + item.accessory.len() + item.icon.len()
+        for word in item.keywords { used += word.len() + 3u64 }
+        for action in item.actions {
+            used += 90u64 + action.id.len() + action.title.len()
+            if action.effects is .Some(effects) {
+                for effect in effects {
+                    used += match effect {
+                        .Open { target } => target.len()
+                        .Copy { text } => text.len()
+                        .Reveal { path } => path.len()
+                        _ => 0u64
+                    }
+                }
+            }
+        }
+        if used > budget { return i }
+    }
+    items.len()
+}
+
+priv fn cut_list(move reply: ExtReply, keep: u64) -> ExtReply {
+    if reply.view is .Some(.List { items, placeholder, empty, .. }) {
+        let kept: Vec<ExtItem> = Vec.with_capacity(keep)
+        for i in 0..keep { kept.push(items[i].clone()) }
+        let view: ExtViewData = .List { items: move kept, placeholder: placeholder.clone(), empty: empty.clone(), truncated: true }
+        return ExtReply { view: .Some(move view), effects: reply.effects.clone() }
+    }
+    move reply
+}
+
+priv fn builtin_request(method: str, params: Option<str>) -> ExtRequest fails { RpcErrorOut } {
+    let raw = params ?? "{}"
+    let root = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params are not valid JSON")
+    }
+    if method == "open" {
+        return .Open { command: req_param_str(root, "command")?, query: req_param_str(root, "query")? }
+    }
+    if method == "query" {
+        return .Query { command: req_param_str(root, "command")?, text: req_param_str(root, "text")? }
+    }
+    if method == "action" {
+        let item: Option<str> = if root.get_view("item") is .Some(v) { v.as_str() } else { .None }
+        return .Action { command: req_param_str(root, "command")?, action: req_param_str(root, "action")?, item }
+    }
+    fail rpc_fail(jsonrpc.ERR_METHOD_NOT_FOUND, "method \"${method}\" is not known")
+}
+
+pub fn builtin_fail(message: str) -> RpcErrorOut {
+    rpc_fail(jsonrpc.ERR_INTERNAL_ERROR, message)
+}
+
+pub fn builtin_view(move view: ExtViewData) -> ExtReply {
+    ExtReply { view: .Some(view), effects: [] }
+}
+
+pub fn builtin_toast(message: str, tone: ExtTone) -> ExtEffect {
+    .Toast { message: message.clone(), tone }
+}
+
+/// An action Heme sends back to the extension.
+pub fn builtin_action(id: str, title: str) -> ExtAction {
+    ExtAction { id: id.clone(), title: title.clone(), effects: .None }
+}
+
+/// An action Heme carries out itself.
+pub fn builtin_effect_action(id: str, title: str, move effect: ExtEffect) -> ExtAction {
+    ExtAction { id: id.clone(), title: title.clone(), effects: .Some([effect]) }
+}
+
+pub struct ToolRun {
+    pub ok: bool
+    pub stdout: str
+    pub stderr: str
+}
+
+/// Runs a program to completion. A program that cannot start or runs out of time reports why in `stderr`.
+pub fn run_tool(program: str, move args: Vec<str>, timeout_ms: u64) -> ToolRun needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    cmd.timeout_ns = timeout_ms * 1_000_000u64
+    try {
+        let done = std.sys.Process.run(cmd)?
+        ToolRun { ok: true, stdout: done.stdout, stderr: done.stderr }
+    } catch {
+        std.sys.Nonzero { output } => ToolRun { ok: false, stdout: output.stdout, stderr: output.stderr }
+        std.sys.IoError { kind: .TimedOut, .. } => ToolRun { ok: false, stdout: "", stderr: "${program} took too long" }
+        std.sys.IoError { kind, .. } => ToolRun { ok: false, stdout: "", stderr: "could not run ${program}: ${kind.message()}" }
+    }
+}
+
+pub fn extension_host_cli(args: [str]) -> Option<u8> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    if args.is_empty() || args[0] != "--extension-host" {
+        return .None
+    }
+    if args.len() == 3u64 && args[1] == "builtin" {
+        let home = std.sys.Env.var("HOME") ?? ""
+        let opened = BuiltinHost.open(args[2], home)
+        let .Some(host) = move opened else {
+            std.sys.Stdio.eprintln("heme: no built-in extension is named ${args[2]}")
+            return .Some(2u8)
+        }
+        return .Some(run_protocol_stdio(|line| {
+            let lines = host.handle_line(line)
+            HostStep { lines, exit: host.should_exit }
+        }))
+    }
+    lua_host_cli(args)
+}
+
+pub fn builtin_u64(text: str) -> Option<u64> {
+    try { .Some(std.num.parse_u64(text)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+}

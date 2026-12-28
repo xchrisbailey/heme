@@ -1,0 +1,17 @@
+api = 1
+id = "visual-studio-code"
+name = "Visual Studio Code"
+description = "Open recent projects and files"
+icon = "chevron.left.forwardslash.chevron.right"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "code"
+title = "Open Recent in VS Code"
+keyword = "code"
+
+[[commands]]
+id = "cursor"
+title = "Open Recent in Cursor"
+keyword = "cursor"

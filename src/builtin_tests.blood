@@ -1,0 +1,470 @@
+namespace heme
+
+priv fn bt_root() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HEME_ROOT") {
+        .Some(v) if !v.is_empty() => v.clone()
+        _ => std.sys.Env.var("PWD") ?? "."
+    }
+}
+
+priv fn bt_host(id: str, home: str, cache: str) -> BuiltinHost {
+    let opened = BuiltinHost.open(id, home)
+    let .Some(host) = move opened else {
+        assert false
+        return bt_host("brew", home, cache)
+    }
+    host.ctx.cache_dir = cache.clone()
+    host.initialized = true
+    move host
+}
+
+/// Sends one request to a built-in extension and decodes its answer as Heme would.
+priv fn bt_call(mut host: BuiltinHost, method: str, params: str) -> ExtReply needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock,
+} fails { ProtocolError } {
+    let line = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"${method}\",\"params\":${params},\"id\":7}")
+    let answers = host.handle_line(line.view_of())
+    assert answers.len() == 1u64
+    let answer = std.bytes.of_str(answers[0])
+    match decode_line(answer.view_of()) {
+        .Reply { raw, .. } => decode_reply(raw)?
+        .RemoteError { message, .. } => fail ProtocolError { message: message.clone() }
+        _ => fail ProtocolError { message: "malformed answer" }
+    }
+}
+
+priv fn bt_items(reply: ExtReply) -> Vec<ExtItem> {
+    match reply.view {
+        .Some(.List { items, .. }) => items.clone()
+        _ => { assert false; [] }
+    }
+}
+
+priv fn bt_sqlite(db: str, sql: str) -> bool needs { std.sys.Process } {
+    run_tool("/usr/bin/sqlite3", [db.clone(), sql.clone()], 5_000u64).ok
+}
+
+test "every extension that ships with Heme loads, stays off until chosen and has unique keywords" {
+    provide { std.sys.Host } {
+        let scan = scan_all_extensions("${bt_root()}/extensions", "/nonexistent")
+        for e in scan.failed { std.sys.Stdio.eprintln("${e.id}: ${e.message}") }
+        assert scan.failed.is_empty()
+        assert scan.loaded.len() == 5u64
+        let keywords: Set<str> = Set.new()
+        let store = ExtensionStore.new()
+        for m in scan.loaded {
+            assert m.bundled
+            assert !store.is_enabled(m.id, m.store_dir())
+            if m.runtime is .Builtin { assert BuiltinHost.open(m.id, "/h").is_some() }
+            for cmd in m.commands {
+                if !cmd.keyword.is_empty() { assert keywords.insert(cmd.keyword.clone()) }
+            }
+        }
+    }
+}
+
+test "a user extension replaces the bundled one, and a bundled one stays on when the app moves" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-bundled-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let manifest = "api = 1\nid = \"brew\"\nname = \"Brew\"\nruntime = \"builtin\"\n[[commands]]\nid = \"search\"\ntitle = \"Search\"\n"
+        for app in ["old", "new"] {
+            std.sys.Fs.make_dir_all("${root}/${app}/brew")?
+            std.sys.write_text("${root}/${app}/brew/extension.toml", manifest)?
+        }
+        let before = scan_all_extensions("${root}/old", "${root}/none")
+        let store = ExtensionStore.new()
+        store.set_enabled("brew", before.loaded[0].store_dir(), true)
+        let moved = scan_all_extensions("${root}/new", "${root}/none")
+        assert enabled_extension_manifests(moved.loaded, store).len() == 1u64
+
+        // The same manifest in the user's folder: "builtin" is refused there, and the error wins over
+        // the bundled copy instead of being hidden by it.
+        std.sys.Fs.make_dir_all("${root}/user/brew")?
+        std.sys.write_text("${root}/user/brew/extension.toml", manifest)?
+        let refused = scan_all_extensions("${root}/new", "${root}/user")
+        assert refused.loaded.is_empty()
+        assert refused.failed.len() == 1u64
+        assert refused.failed[0].message.contains("only for extensions that ship with Heme")
+
+        std.sys.write_text("${root}/user/brew/extension.toml", manifest.replace("\"builtin\"", "\"lua\"\nentry = \"main.lua\""))?
+        std.sys.write_text("${root}/user/brew/main.lua", "")?
+        let mine = scan_all_extensions("${root}/new", "${root}/user")
+        assert mine.loaded.len() == 1u64
+        assert !mine.loaded[0].bundled
+        // Trusting the bundled extension must not switch on a different one with the same name.
+        assert enabled_extension_manifests(mine.loaded, store).is_empty()
+    }
+}
+
+test "encode_reply is read back unchanged by decode_reply" {
+    let raw = "{\"view\":{\"type\":\"form\",\"id\":\"f\",\"submit_title\":\"Go\",\"fields\":[{\"id\":\"a\",\"label\":\"A\",\"type\":\"text\",\"value\":\"x\\\"\\n\",\"required\":true},{\"id\":\"b\",\"label\":\"B\",\"type\":\"checkbox\",\"value\":false},{\"id\":\"c\",\"label\":\"C\",\"type\":\"select\",\"value\":\"1\",\"options\":[{\"value\":\"1\",\"title\":\"One\"}]}]},\"effects\":[{\"type\":\"push\",\"view\":{\"type\":\"list\",\"items\":[{\"id\":\"i\",\"title\":\"T\",\"subtitle\":\"s\",\"accessory\":\"9\",\"icon\":\"star\",\"keywords\":[\"k\"],\"actions\":[{\"id\":\"x\",\"title\":\"X\",\"effects\":[{\"type\":\"reveal\",\"path\":\"/a\"},{\"type\":\"copy\",\"text\":\"é\"},{\"type\":\"pop\"}]}]}]}},{\"type\":\"toast\",\"message\":\"m\",\"tone\":\"error\"},{\"type\":\"push\",\"view\":{\"type\":\"detail\",\"markdown\":\"# H\",\"metadata\":[{\"label\":\"l\",\"value\":\"v\"}]}},{\"type\":\"open\",\"target\":\"https://a.b\"},{\"type\":\"close\"}]}"
+    let once = encode_reply(decode_reply(raw)?)
+    assert encode_reply(decode_reply(once)?) == once
+    let source = std.json.Value.parse(raw)?
+    let result = std.json.Value.parse(once)?
+    assert result.get("view")?.get("fields")? == source.get("view")?.get("fields")?
+    assert result.get("effects")?.len() == 5u64
+    assert result.get("effects")?.at(0u64)? == source.get("effects")?.at(0u64)?
+}
+
+// ---- Kill Process
+
+test "kill process reads ps output with spaces in paths and names apps by their bundle" {
+    let text = "    1     0     0   0,5  23456 Sun Dec 28 08:12:46 2026     /sbin/launchd\n  812     1   501  12.3 2097152 Sun Dec 28 08:12:46 2026     /Applications/Visual Studio Code.app/Contents/MacOS/Electron\n  900   812   501  99.0  1024 Sun Dec 28 08:12:46 2026     /Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper.app/Contents/MacOS/Code Helper\nbroken line\n  901   812   501  0.0  10 Sun Dec 28 08:12:46 2026     -zsh\n"
+    let rows = parse_ps(text)
+    assert rows.len() == 4u64
+    assert rows[0].cpu_tenths == 5u64
+    assert rows[1].cpu_tenths == 123u64
+    let reply = ExtReply { view: .Some(process_list_view(move rows, false)), effects: [] }
+    let items = bt_items(reply)
+    assert items[0].title == "Code Helper"
+    assert items[0].subtitle == "Visual Studio Code · 900"
+    assert items[0].icon == "/Applications/Visual Studio Code.app"
+    assert items[0].accessory == "99.0% · 1 MB"
+    assert items[1].title == "Visual Studio Code"
+    assert items[1].accessory == "12.3% · 2.0 GB"
+    let by_memory = bt_items(ExtReply { view: .Some(process_list_view(parse_ps(text), true)), effects: [] })
+    assert by_memory[0].title == "Visual Studio Code"
+    // A bare command name has no file to show or copy.
+    assert items[3].title == "-zsh"
+    assert !items[3].actions.any(|a: ExtAction| -> bool { a.id == "reveal" })
+}
+
+test "kill process quits the chosen process and refuses a reused process id" {
+    provide { std.sys.Host } {
+        let cmd = std.sys.command("/bin/sleep")
+        cmd.args.push("300")
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        let pid = "${child.pid()}"
+        let host = bt_host("kill-process", "/h", "/h")
+        let items = bt_items(bt_call(mut host, "open", "{\"command\":\"processes\",\"query\":\"\"}")?)
+        let mine = items.find(|i: ExtItem| -> bool { i.id.starts_with("${pid}|") })
+        let .Some(item) = mine else { assert false; return }
+        assert item.title == "sleep"
+
+        let stale = bt_call(mut host, "action", "{\"command\":\"processes\",\"action\":\"force\",\"item\":\"${pid}|Mon Jan 1 00:00:00 2001\"}")?
+        assert stale.effects[0] is .Toast { tone: .Info, .. }
+        assert child.wait_within(1_000_000u64)?.is_none()
+
+        let _ = bt_call(mut host, "action", "{\"command\":\"processes\",\"action\":\"quit\",\"item\":\"${item.id}\"}")?
+        assert child.wait_within(2_000_000_000u64)?.is_some()
+    }
+}
+
+// ---- Google Chrome
+
+test "chrome history matches every word, treats SQL characters as text and merges profiles by time" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme chrome #1 ")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let root = "${home}/Library/Application Support/Google/Chrome"
+        let schema = "create table urls(id integer primary key, url text, title text, visit_count integer, last_visit_time integer, hidden integer default 0);"
+        for profile in ["Default", "Profile 1", "Guest Profile"] { std.sys.Fs.make_dir_all("${root}/${profile}")? }
+        assert bt_sqlite("${root}/Default/History", "${schema} insert into urls(url,title,last_visit_time) values('https://www.example.com/a','It''s 100% done',13400000000000000),('https://example.com/b','1000 done',13300000000000000); insert into urls(url,title,last_visit_time,hidden) values('https://hidden.example','done',13500000000000000,1);")
+        assert bt_sqlite("${root}/Profile 1/History", "${schema} insert into urls(url,title,last_visit_time) values('https://work.example/c','Work done',13350000000000000),('javascript:alert(1)','done',13360000000000000);")
+        assert bt_sqlite("${root}/Guest Profile/History", "${schema} insert into urls(url,title,last_visit_time) values('https://guest.example','done',13390000000000000);")
+        let host = bt_host("google-chrome", home, home)
+
+        let all = bt_items(bt_call(mut host, "query", "{\"command\":\"history\",\"text\":\"DONE\"}")?)
+        assert all.len() == 3u64
+        assert all[0].id == "Default|https://www.example.com/a"
+        assert all[0].subtitle == "example.com"
+        assert all[1].id == "Profile 1|https://work.example/c"
+
+        let percent = bt_items(bt_call(mut host, "query", "{\"command\":\"history\",\"text\":\"100% done\"}")?)
+        assert percent.len() == 1u64
+        let quote = bt_items(bt_call(mut host, "query", "{\"command\":\"history\",\"text\":\"it's\"}")?)
+        assert quote.len() == 1u64
+        let attack = bt_items(bt_call(mut host, "query", "{\"command\":\"history\",\"text\":\"x');drop/**/table/**/urls;--\"}")?)
+        assert attack.is_empty()
+        assert bt_items(bt_call(mut host, "query", "{\"command\":\"history\",\"text\":\"\"}")?).len() == 3u64
+    }
+}
+
+test "chrome says how to allow access when macOS blocks its folder" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-chrome-blocked-")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let root = "${home}/Library/Application Support/Google/Chrome"
+        std.sys.Fs.make_dir_all(root)?
+        assert run_tool("/bin/chmod", ["000", root.clone()], 2_000u64).ok
+        let host = bt_host("google-chrome", home, home)
+        for command in ["history", "bookmarks"] {
+            let reply = bt_call(mut host, "open", "{\"command\":\"${command}\",\"query\":\"\"}")?
+            match reply.view {
+                .Some(.Detail { markdown, .. }) => assert markdown.contains("Full Disk Access")
+                _ => assert false
+            }
+        }
+        assert run_tool("/bin/chmod", ["700", root.clone()], 2_000u64).ok
+        // No profiles at all is a different message from a blocked folder.
+        assert bt_items(bt_call(mut host, "open", "{\"command\":\"history\",\"query\":\"\"}")?).is_empty()
+    }
+}
+
+test "chrome bookmarks keep folders, drop repeats and skip script links; tabs keep window and tab ids" {
+    let text = "{\"roots\":{\"bookmark_bar\":{\"type\":\"folder\",\"name\":\"Bar\",\"children\":[{\"type\":\"url\",\"name\":\"Blood\",\"url\":\"https://b.dev/\"},{\"type\":\"folder\",\"name\":\"Work\",\"children\":[{\"type\":\"url\",\"name\":\"Docs\",\"url\":\"https://docs.dev/\"},{\"type\":\"url\",\"name\":\"Again\",\"url\":\"https://b.dev/\"},{\"type\":\"url\",\"name\":\"Js\",\"url\":\"javascript:void(0)\"}]}]},\"other\":{\"type\":\"folder\",\"name\":\"Other\",\"children\":[]}}}"
+    let items = parse_bookmarks(text, "Default")
+    assert items.len() == 2u64
+    assert items[0].accessory == "Bar"
+    assert items[1].title == "Docs"
+    assert items[1].accessory == "Work"
+    assert parse_bookmarks("not json", "Default").is_empty()
+
+    let tabs = parse_tabs("{\"running\":true,\"tabs\":[{\"w\":\"5\",\"t\":\"9\",\"title\":\"\",\"url\":\"https://www.a.dev/x\"}]}\n") ?? []
+    assert tabs[0].id == "5|9"
+    assert tabs[0].title == "https://www.a.dev/x"
+    assert tabs[0].subtitle == "a.dev"
+    assert parse_tabs("oops").is_none()
+}
+
+// ---- Homebrew
+
+priv const BT_PAYLOAD: str = "{\"protected\":\"x\",\"signature\":\"y\"}\n{\"formulae\":{\"jq\":{\"desc\":\"Lightweight JSON processor\",\"homepage\":\"https://jqlang.org/\",\"stable_version\":\"1.8\"},\"git\":{\"desc\":\"Version control\",\"stable_version\":\"2.5\"},\"git-lfs\":{\"desc\":\"Large files\\tand more\",\"stable_version\":\"3\"},\"a;b\":{\"desc\":\"git\"}},\"casks\":{\"visual-studio-code\":{\"desc\":\"Open-source code editor\",\"names\":[\"Microsoft Visual Studio Code\"],\"version\":\"1.9\"},\"legit\":{\"desc\":null,\"version\":\"1\"}}}"
+
+test "brew reads Homebrew's package list, saves it and notices a newer download" {
+    let packages = parse_brew_payload(BT_PAYLOAD)
+    assert packages.len() == 5u64
+    assert packages[0].homepage == "https://jqlang.org/"
+    let saved = encode_brew_catalog("s1", packages)
+    let loaded = decode_brew_catalog(saved, "s1") ?? []
+    assert loaded == packages
+    assert decode_brew_catalog(saved, "s10").is_none()
+    assert decode_brew_catalog(saved, "s").is_none()
+    assert parse_brew_payload("").is_empty()
+    assert parse_brew_payload("[1,2").is_empty()
+    assert parse_brew_payload("{\"formulae\":[]}").is_empty()
+}
+
+test "brew search ranks exact names first, then prefixes, names and descriptions" {
+    let packages = parse_brew_payload(BT_PAYLOAD)
+    let hits = search_brew(packages, " GIT ", 10u64)
+    assert hits.len() == 3u64
+    assert packages[hits[0]].token == "git"
+    assert packages[hits[1]].token == "git-lfs"
+    assert packages[hits[2]].token == "legit"
+    assert packages[search_brew(packages, "visual code", 10u64)[0]].cask
+    assert packages[search_brew(packages, "json processor", 10u64)[0]].token == "jq"
+    assert search_brew(packages, "json nothing", 10u64).is_empty()
+    assert search_brew(packages, "  ", 10u64).is_empty()
+}
+
+test "brew only writes scripts for package names Homebrew could have made" {
+    let brew = "/opt/homebrew/bin/brew"
+    assert (brew_script(brew, "install", "firefox", true) ?? "").contains("install --cask firefox\n")
+    assert (brew_script(brew, "upgrade", "openssl@3", false) ?? "").contains("upgrade --formula openssl@3\n")
+    assert (brew_script(brew, "uninstall", "user/tap/tool", false) ?? "").contains("uninstall --formula user/tap/tool\n")
+    for bad in ["", "-f", "a b", "a;rm", "$(x)", "a\nb", "`x`", "a\"b", "é"] {
+        assert brew_script(brew, "install", bad, false).is_none()
+    }
+    assert brew_script(brew, "autoremove", "jq", false).is_none()
+}
+
+test "brew scripts run the program at its path and nothing written inside the path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-brew-quote-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        // Every way a path can break out of double quotes, and a quote that breaks out of single ones.
+        let prefix = "${root}/a'b\"c;touch pwned;$$(touch pwned)`touch pwned` d"
+        std.sys.Fs.make_dir_all(prefix)?
+        std.sys.write_text("${prefix}/brew", "#!/bin/sh\nprintf '%s ' \"$$@\" > ran\n")?
+        assert run_tool("/bin/chmod", ["755", "${prefix}/brew"], 2_000u64).ok
+        let script = brew_script("${prefix}/brew", "install", "jq", false) ?? ""
+        std.sys.write_text("${root}/run.command", script)?
+        assert run_tool("/bin/sh", ["-c", "cd \"$$1\" && TERM=dumb /bin/bash ./run.command", "sh", root.clone()], 5_000u64).ok
+        assert std.sys.Fs.read_text("${root}/ran")? == "install --formula jq "
+        assert !std.sys.Fs.exists("${root}/pwned")?
+    }
+}
+
+test "a list too large for one reply is cut instead of failing" {
+    let items: Vec<ExtItem> = []
+    let url = "https://example.com/${std.text.repeat("a", 2_000u64)}"
+    for i in 0..3u64 {
+        items.push(ExtItem { id: "${i}", title: "t", subtitle: "", accessory: "", icon: "", keywords: [url.clone()], actions: [builtin_effect_action("copy", "Copy", .Copy { text: url.clone() })] })
+    }
+    assert items_that_fit(items, 1_000_000u64) == 3u64
+    assert items_that_fit(items, 9_000u64) == 2u64
+    assert items_that_fit(items, 10u64) == 0u64
+}
+
+test "brew upgrades parse pinned packages, casks and an empty list" {
+    let rows = parse_outdated("{\"formulae\":[{\"name\":\"curl\",\"installed_versions\":[\"8.1\"],\"current_version\":\"8.2\",\"pinned\":true}],\"casks\":[{\"name\":\"zed\",\"installed_versions\":[\"1\"],\"current_version\":\"2\"}]}") ?? []
+    assert rows.len() == 2u64
+    assert rows[0].pinned
+    assert rows[1].cask
+    assert rows[1].latest == "2"
+    assert parse_outdated("Error: x").is_none()
+    assert (parse_outdated("{\"formulae\":[],\"casks\":[]}") ?? []).is_empty()
+}
+
+test "brew lists installed packages from their folders" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-brew-")?
+        defer { tmp.close_quiet() }
+        let prefix = tmp.path()
+        for dir in ["Cellar/jq/1.8", "Cellar/empty", "Cellar/two/1.9", "Cellar/two/1.10", "Caskroom/zed/2.0", "Caskroom/zed/.metadata"] { std.sys.Fs.make_dir_all("${prefix}/${dir}")? }
+        assert run_tool("/usr/bin/touch", ["-t", "202001010000", "${prefix}/Cellar/two/1.9"], 2_000u64).ok
+        let list = read_installed(prefix)
+        assert list == [
+            BrewInstalled { token: "jq", cask: false, version: "1.8" }
+            BrewInstalled { token: "two", cask: false, version: "1.10" }
+            BrewInstalled { token: "zed", cask: true, version: "2.0" }
+        ]
+    }
+}
+
+// ---- Lua extensions, run by the built program
+
+/// Pipes requests through the real `heme --extension-host`, with a fake HOME and PATH, and decodes the
+/// answers in order. The first answer belongs to `initialize`.
+priv fn bt_pipe(id: str, home: str, requests: Vec<str>) -> Vec<Result<ExtReply, ProtocolError>> needs {
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts,
+} fails { std.sys.IoError } {
+    let .Some(bin) = std.sys.Env.var("HEME_BIN") else {
+        std.r#test.skip("HEME_BIN is not set; run scripts/test-extensions.sh")
+        return []
+    }
+    let input = "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":{\"api\":1,\"extension_id\":\"${id}\",\"settings\":{},\"data_dir\":\"${home}\",\"cache_dir\":\"${home}\"},\"id\":1}\n"
+    for i in 0..requests.len() { input.push("{\"jsonrpc\":\"2.0\",${requests[i]},\"id\":${i + 2u64}}\n") }
+    std.sys.write_text("${home}/input", input)?
+    let run = run_tool("/bin/sh", ["-c", "HOME=\"$1\" PATH=\"$1/bin:/usr/bin:/bin\" \"$2\" --extension-host lua \"$3\" < \"$1/input\"", "sh", home.clone(), bin.clone(), "${bt_root()}/extensions/${id}"], 20_000u64)
+    if !run.ok { std.r#test.fail_msg(run.stderr) }
+    let out: Vec<Result<ExtReply, ProtocolError>> = []
+    for line in std.text.split(run.stdout, "\n") {
+        if line.is_empty() { continue }
+        let bytes = std.bytes.of_str(line)
+        match decode_line(bytes.view_of()) {
+            .Reply { raw, .. } => out.push(try { decode_reply(raw)? })
+            .RemoteError { message, .. } => out.push(.Err(ProtocolError { message: message.clone() }))
+            _ => out.push(.Err(ProtocolError { message: "malformed: ${line}" }))
+        }
+    }
+    move out
+}
+
+priv fn bt_ok(answers: Vec<Result<ExtReply, ProtocolError>>, ix: u64) -> Vec<ExtItem> needs { std.test.Asserts } {
+    match answers[ix] {
+        .Ok(reply) => bt_items(reply)
+        .Err(err) => { std.r#test.fail_msg(err.message); [] }
+    }
+}
+
+test "visual studio code lists recent folders, workspaces, files and remotes through heme --extension-host" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-vscode-")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let dir = "${home}/Library/Application Support/Code/User/globalStorage"
+        std.sys.Fs.make_dir_all(dir)?
+        let entries = "{\"entries\":[{\"folderUri\":\"file://${home}/dev/my%20app\"},{\"workspace\":{\"id\":\"1\",\"configPath\":\"file:///w/team.code-workspace\"}},{\"fileUri\":\"file:///etc/hosts\"},{\"folderUri\":\"vscode-remote://ssh-remote%2Bbox/srv/api\"},{\"folderUri\":\"--install-extension\"},{\"folderUri\":\"file:///w\"},{\"folderUri\":\"file:///w\"}]}"
+        assert bt_sqlite("${dir}/state.vscdb", "create table ItemTable(key text, value blob); insert into ItemTable values('history.recentlyOpenedPathsList','${entries}');")
+        let answers = bt_pipe("visual-studio-code", home, [
+            "\"method\":\"open\",\"params\":{\"command\":\"code\",\"query\":\"\"}"
+            "\"method\":\"open\",\"params\":{\"command\":\"cursor\",\"query\":\"\"}"
+        ])?
+        assert answers.len() == 3u64
+        let items = bt_ok(answers, 1u64)
+        assert items.len() == 5u64
+        assert items[0].title == "my app"
+        assert items[0].subtitle == "~/dev"
+        assert items[1].title == "team"
+        assert items[1].accessory == "Workspace"
+        assert items[2].accessory == "File"
+        assert items[3].title == "api"
+        assert items[3].accessory == "SSH: box"
+        // A remote folder has no path on this Mac to show or copy.
+        assert items[3].actions.len() == 2u64
+        assert bt_ok(answers, 2u64).is_empty()
+    }
+}
+
+priv fn bt_fake_gh(home: str, body: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${home}/bin")?
+    std.sys.write_text("${home}/bin/gh", "#!/bin/sh\necho \"$*\" | tr '\\n' ' ' >> \"$$HOME/calls\"\necho >> \"$$HOME/calls\"\n${body}")?
+    run_tool("/bin/chmod", ["755", "${home}/bin/gh"], 2_000u64).ok
+}
+
+test "github lists pulls, merges issues, links notifications and caches through heme --extension-host" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-github-")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        assert bt_fake_gh(home, """
+case "$*" in
+  *PATCH*) exit 0 ;;
+  *notifications*) echo '[{"id":"42","reason":"review_requested","updated_at":"2026-01-01T00:00:00Z","subject":{"title":"Fix","type":"PullRequest","url":"https://api.github.com/repos/o/r/pulls/7"},"repository":{"full_name":"o/r","html_url":"https://github.com/o/r"}},{"id":"43","reason":"subscribed","updated_at":"2026-01-01T00:00:00Z","subject":{"title":"Chat","type":"Discussion","url":null},"repository":{"full_name":"o/r","html_url":"https://github.com/o/r"}}]' ;;
+  *assigned*) echo '{"data":{"assigned":{"nodes":[{"number":1,"title":"Old","url":"https://github.com/o/r/issues/1","updatedAt":"2025-01-01T00:00:00Z","repository":{"nameWithOwner":"o/r"},"labels":{"nodes":[{"name":"bug"}]}}]},"created":{"nodes":[{"number":2,"title":"New","url":"https://github.com/o/r/issues/2","updatedAt":"2026-01-01T00:00:00Z","repository":{"nameWithOwner":"o/r"}},{"number":1,"title":"Old","url":"https://github.com/o/r/issues/1","updatedAt":"2025-01-01T00:00:00Z","repository":{"nameWithOwner":"o/r"}}]}}}' ;;
+  *REPOSITORY*) echo '{"data":{"search":{"nodes":[{"nameWithOwner":"o/r","description":null,"url":"https://github.com/o/r","stargazerCount":3,"isPrivate":true}]}}}' ;;
+  *) echo '{"data":{"search":{"nodes":[{},{"number":7,"title":"Fix","url":"https://github.com/o/r/pull/7","isDraft":false,"updatedAt":"2026-01-01T00:00:00Z","reviewDecision":"APPROVED","repository":{"nameWithOwner":"o/r"},"author":null,"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}}]}}}' ;;
+esac
+""")?
+        let answers = bt_pipe("github", home, [
+            "\"method\":\"open\",\"params\":{\"command\":\"pulls\",\"query\":\"\"}"
+            "\"method\":\"open\",\"params\":{\"command\":\"pulls\",\"query\":\"\"}"
+            "\"method\":\"open\",\"params\":{\"command\":\"issues\",\"query\":\"\"}"
+            "\"method\":\"open\",\"params\":{\"command\":\"notifications\",\"query\":\"\"}"
+            "\"method\":\"action\",\"params\":{\"command\":\"notifications\",\"action\":\"read\",\"item\":\"42\"}"
+            "\"method\":\"query\",\"params\":{\"command\":\"repos\",\"text\":\" a\\\" b \"}"
+        ])?
+        assert answers.len() == 7u64
+        let pulls = bt_ok(answers, 1u64)
+        assert pulls.len() == 1u64
+        assert pulls[0].subtitle == "o/r #7 · Approved · Checks failed"
+        assert bt_ok(answers, 2u64).len() == 1u64
+        let issues = bt_ok(answers, 3u64)
+        assert issues.len() == 2u64
+        assert issues[0].title == "New"
+        assert issues[1].subtitle == "o/r #1 · bug"
+        let notes = bt_ok(answers, 4u64)
+        assert notes[0].subtitle == "o/r · review requested"
+        match notes[0].actions[0].effects {
+            .Some(effects) => match effects[0] {
+                .Open { target } => assert target == "https://github.com/o/r/pull/7"
+                _ => assert false
+            }
+            .None => assert false
+        }
+        assert bt_ok(answers, 5u64).len() == 2u64
+        assert bt_ok(answers, 6u64)[0].icon == "lock"
+        // pulls (cached the second time), issues, notifications, mark as read, notifications again, repos.
+        let calls = std.sys.Fs.read_text("${home}/calls")?
+        assert std.text.lines(calls).len() == 6u64
+        assert calls.contains("-X PATCH notifications/threads/42")
+        assert calls.contains("q=a\" b")
+    }
+}
+
+test "github explains a missing sign-in and passes other errors on through heme --extension-host" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-github-auth-")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        assert bt_fake_gh(home, "case \"$*\" in *notifications*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;; *REPOSITORY*) echo '{\"data\":null,\"errors\":[{\"message\":\"API rate limit exceeded\"}]}' ;; *assigned*) echo '{\"data\":{\"assigned\":null,\"created\":{\"nodes\":null}}}' ;; *) echo 'To get started with GitHub CLI, please run:  gh auth login' >&2; exit 4 ;; esac\n")?
+        let answers = bt_pipe("github", home, [
+            "\"method\":\"open\",\"params\":{\"command\":\"pulls\",\"query\":\"\"}"
+            "\"method\":\"open\",\"params\":{\"command\":\"notifications\",\"query\":\"\"}"
+            "\"method\":\"query\",\"params\":{\"command\":\"repos\",\"text\":\"a\"}"
+            "\"method\":\"open\",\"params\":{\"command\":\"issues\",\"query\":\"\"}"
+        ])?
+        match answers[3u64] {
+            .Err(err) => assert err.message.contains("API rate limit exceeded")
+            .Ok(_) => assert false
+        }
+        assert bt_ok(answers, 4u64).is_empty()
+        match answers[1u64] {
+            .Ok(ExtReply { view: .Some(.Detail { markdown, .. }), .. }) => assert markdown.contains("gh auth login")
+            _ => assert false
+        }
+        match answers[2u64] {
+            .Err(err) => assert err.message.contains("Not Found (HTTP 404)")
+            .Ok(_) => assert false
+        }
+    }
+}

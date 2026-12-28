@@ -1,0 +1,31 @@
+api = 1
+id = "google-chrome"
+name = "Google Chrome"
+description = "Search open tabs, history and bookmarks"
+icon = "globe"
+runtime = "builtin"
+
+[[commands]]
+id = "tabs"
+title = "Search Chrome Tabs"
+keyword = "tabs"
+icon = "macwindow.on.rectangle"
+
+[[commands]]
+id = "history"
+title = "Search Chrome History"
+keyword = "history"
+icon = "clock.arrow.circlepath"
+filter = "extension"
+
+[[commands]]
+id = "bookmarks"
+title = "Search Chrome Bookmarks"
+keyword = "bookmarks"
+icon = "bookmark"
+
+[[commands]]
+id = "incognito"
+title = "New Incognito Window"
+icon = "eyeglasses"
+view = "none"
