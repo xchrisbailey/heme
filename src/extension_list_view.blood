@@ -46,55 +46,41 @@ priv fn ext_current_placeholder(app: LauncherApp) -> str {
     if p.is_empty() { "Search…" } else { p.clone() }
 }
 
+priv fn bind_ext_key(
+    mut v: ui.View<LauncherMsg>,
+    on_field: bool,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+    move msg: LauncherMsg,
+) {
+    if on_field {
+        v.on_key(key, mods, move msg)
+    } else {
+        v.key(key, mods, move msg)
+    }
+}
+
 priv fn attach_extension_shortcuts(mut v: ui.View<LauncherMsg>, on_field: bool) {
     let no_mods = ui.Mods {}
     let cmd = ui.Mods { cmd: true }
     let ctrl = ui.Mods { ctrl: true }
     let shift = ui.Mods { shift: true }
-    if on_field {
-        v.on_key(.Down, no_mods, .MoveNext)
-        v.on_key(.Up, no_mods, .MovePrev)
-        v.on_key(.Tab, no_mods, .MoveNext)
-        v.on_key(.Tab, shift, .MovePrev)
-        v.on_key(.Char { ch: 110u32 }, ctrl, .MoveNext)
-        v.on_key(.Char { ch: 112u32 }, ctrl, .MovePrev)
-        v.on_key(.Enter, no_mods, .ActivateSelected)
-        v.on_key(.Enter, cmd, .ActivateSecondary)
-        v.on_key(.Escape, no_mods, .EscapePressed)
-        v.on_key(.Char { ch: 107u32 }, cmd, .OpenActionMenu)
-        v.on_key(.Char { ch: 44u32 }, cmd, .ToggleSettings)
-        v.on_key(.Char { ch: 113u32 }, cmd, .QuitRequested)
-        v.on_key(.Char { ch: 49u32 }, cmd, .ActivateIndex(0u64))
-        v.on_key(.Char { ch: 50u32 }, cmd, .ActivateIndex(1u64))
-        v.on_key(.Char { ch: 51u32 }, cmd, .ActivateIndex(2u64))
-        v.on_key(.Char { ch: 52u32 }, cmd, .ActivateIndex(3u64))
-        v.on_key(.Char { ch: 53u32 }, cmd, .ActivateIndex(4u64))
-        v.on_key(.Char { ch: 54u32 }, cmd, .ActivateIndex(5u64))
-        v.on_key(.Char { ch: 55u32 }, cmd, .ActivateIndex(6u64))
-        v.on_key(.Char { ch: 56u32 }, cmd, .ActivateIndex(7u64))
-        v.on_key(.Char { ch: 57u32 }, cmd, .ActivateIndex(8u64))
-    } else {
-        v.key(.Down, no_mods, .MoveNext)
-        v.key(.Up, no_mods, .MovePrev)
-        v.key(.Tab, no_mods, .MoveNext)
-        v.key(.Tab, shift, .MovePrev)
-        v.key(.Char { ch: 110u32 }, ctrl, .MoveNext)
-        v.key(.Char { ch: 112u32 }, ctrl, .MovePrev)
-        v.key(.Enter, no_mods, .ActivateSelected)
-        v.key(.Enter, cmd, .ActivateSecondary)
-        v.key(.Escape, no_mods, .EscapePressed)
-        v.key(.Char { ch: 107u32 }, cmd, .OpenActionMenu)
-        v.key(.Char { ch: 44u32 }, cmd, .ToggleSettings)
-        v.key(.Char { ch: 113u32 }, cmd, .QuitRequested)
-        v.key(.Char { ch: 49u32 }, cmd, .ActivateIndex(0u64))
-        v.key(.Char { ch: 50u32 }, cmd, .ActivateIndex(1u64))
-        v.key(.Char { ch: 51u32 }, cmd, .ActivateIndex(2u64))
-        v.key(.Char { ch: 52u32 }, cmd, .ActivateIndex(3u64))
-        v.key(.Char { ch: 53u32 }, cmd, .ActivateIndex(4u64))
-        v.key(.Char { ch: 54u32 }, cmd, .ActivateIndex(5u64))
-        v.key(.Char { ch: 55u32 }, cmd, .ActivateIndex(6u64))
-        v.key(.Char { ch: 56u32 }, cmd, .ActivateIndex(7u64))
-        v.key(.Char { ch: 57u32 }, cmd, .ActivateIndex(8u64))
+    bind_ext_key(mut v, on_field, .Down, no_mods, .MoveNext)
+    bind_ext_key(mut v, on_field, .Up, no_mods, .MovePrev)
+    bind_ext_key(mut v, on_field, .Tab, no_mods, .MoveNext)
+    bind_ext_key(mut v, on_field, .Tab, shift, .MovePrev)
+    bind_ext_key(mut v, on_field, .Char { ch: 110u32 }, ctrl, .MoveNext)
+    bind_ext_key(mut v, on_field, .Char { ch: 112u32 }, ctrl, .MovePrev)
+    bind_ext_key(mut v, on_field, .Enter, no_mods, .ActivateSelected)
+    bind_ext_key(mut v, on_field, .Enter, cmd, .ActivateSecondary)
+    bind_ext_key(mut v, on_field, .Escape, no_mods, .EscapePressed)
+    bind_ext_key(mut v, on_field, .Char { ch: 107u32 }, cmd, .OpenActionMenu)
+    bind_ext_key(mut v, on_field, .Char { ch: 114u32 }, cmd, .Retry)
+    bind_ext_key(mut v, on_field, .Char { ch: 44u32 }, cmd, .ToggleSettings)
+    bind_ext_key(mut v, on_field, .Char { ch: 113u32 }, cmd, .QuitRequested)
+    for i in 0..9u64 {
+        let code = 49u32 + i.to_u32()
+        bind_ext_key(mut v, on_field, .Char { ch: code }, cmd, .ActivateIndex(i))
     }
 }
 
@@ -140,8 +126,9 @@ pub fn draw_extension_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<La
         attach_extension_shortcuts(mut v, true)
         v.on_input(|move ev| {
             if query_empty && ev.mods.cmd == false && ev.mods.ctrl == false && ev.mods.opt == false {
-                if ev.kind is .Key { key: .Backspace, .. } {
-                    return .Send(.Back)
+                match ev.kind {
+                    .Key { key: .Backspace, repeat: false } => return .Send(.Back)
+                    _ => ()
                 }
             }
             .Pass

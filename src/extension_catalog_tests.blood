@@ -211,7 +211,7 @@ test "duplicate keywords across extensions rank together by normal rules" {
     assert catalog.apps[res[1].app_idx].id == "ext:alpha/go"
 }
 
-test "activating a command records frecency and returns OpenCommand without hiding" {
+test "activating a command records frecency and sends an open request without hiding" {
     let apps = sample_apps()
     let (scan, store) = demo_scan_and_store()
     let catalog = build_catalog(apps, scan, store)
@@ -235,7 +235,7 @@ test "activating a command records frecency and returns OpenCommand without hidi
             match req {
                 .Open { command, query } => {
                     assert command == "search"
-                    assert query == "pr"
+                    assert query.is_empty()
                 }
                 _ => assert false
             }

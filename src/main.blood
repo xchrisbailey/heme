@@ -89,7 +89,6 @@ priv fn execute_actions(
                 sh.set_visible(true)
             }
             .HidePanel { restore_pid } => {
-                app.state.clear_extension_on_hide()
                 if restore_pid > 0 {
                     let _ = sh.hide_to_app(restore_pid)
                 } else {
@@ -103,7 +102,6 @@ priv fn execute_actions(
             .RevealApp { path } => {
                 let _ = MacPlatform.reveal_in_finder(path)
             }
-            .OpenCommand { .. } => {}
             .ResizePanel { height_pt } => {
                 sync_scene_resize(mut app, mut sh, mut w, height_pt)
             }
@@ -176,9 +174,9 @@ priv fn execute_actions(
             .CopyText { text } => {
                 let _ = sh.clipboard_write(text)
             }
-            .OpenTarget { target, app: target_app } => {
+            .OpenTarget { target } => {
                 if is_valid_open_target(target) {
-                    let _ = MacPlatform.open_target(target, target_app)
+                    let _ = MacPlatform.open_target(target)
                 }
             }
             .RevealPath { path } => {
@@ -193,7 +191,7 @@ priv fn execute_actions(
                     std.sys.IoError { .. } => false
                 }
                 if exists && is_valid_open_target(paths.log) {
-                    let _ = MacPlatform.open_target(paths.log, "")
+                    let _ = MacPlatform.open_target(paths.log)
                 }
             }
         }
@@ -487,13 +485,10 @@ priv fn run_launcher() -> u8 needs {
                     }
                 } else if ev.kind == ui.engine.EV_HOTKEY && ev.a.to_u32() == HOTKEY_SUMMON_ID {
                     if app.state.visible {
-                        let prev_pid = app.state.prev_app_pid
-                        app.state.visible = false
-                        app.state.clear_extension_on_hide()
-                        if prev_pid > 0 {
-                            let _ = sh.hide_to_app(prev_pid)
-                        } else {
-                            sh.set_visible(false)
+                        let acts = app.state.reduce(.Dismiss, app.index, mut app.ranker, mut app.frecency, app.now_s)
+                        if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client) {
+                            running = false
+                            break
                         }
                     } else {
                         let prev_pid = MacPlatform.frontmost_pid()
