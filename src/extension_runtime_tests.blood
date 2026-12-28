@@ -1,0 +1,501 @@
+namespace heme
+
+priv fn rt_manifest(runtime: RuntimeKind, engine: EngineChoice, dir: str, entry: str, args: Vec<str>) -> ExtensionManifest {
+    ExtensionManifest {
+        id: "demo"
+        name: "Demo"
+        description: ""
+        icon: ExtIcon.Symbol("puzzlepiece.extension")
+        runtime
+        engine
+        entry: entry.clone()
+        args: args.clone()
+        build: ""
+        commands: []
+        dir: dir.clone()
+    }
+}
+
+priv fn rt_ts_manifest(engine: EngineChoice, dir: str) -> ExtensionManifest {
+    let args: Vec<str> = []
+    rt_manifest(.TypeScript, engine, dir, "main.ts", args)
+}
+
+priv fn rt_ver(major: u64, minor: u64, patch: u64) -> EngineVersion {
+    EngineVersion { major, minor, patch }
+}
+
+priv fn rt_write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt: Option<str> = try {
+        .Some(std.path.parent(path)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    if parent_opt is .Some(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.write_text(path, text)?
+}
+
+priv fn rt_chmod_exec(path: str) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("/bin/chmod")
+    c.args.push("+x")
+    c.args.push(path.clone())
+    try {
+        let _ = std.sys.Process.run(c)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+priv fn rt_engine_script(version: str) -> str {
+    "#!/bin/sh\nif [ \"$$1\" = \"--version\" ]; then\n  echo \"${version}\"\n  exit 0\nfi\nexit 1\n"
+}
+
+priv fn rt_add_engine(dir: str, name: str, version: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    let script = rt_engine_script(version)
+    rt_write_file(path, script)?
+    assert rt_chmod_exec(path)
+}
+
+priv fn rt_add_shell(path: str, text: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    rt_write_file(path, text)?
+    assert rt_chmod_exec(path)
+}
+
+priv fn rt_resolve_error(manifest: ExtensionManifest, path: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let found: Option<str> = try {
+        let _ = resolve_launch(manifest, path)?
+        .None
+    } catch {
+        LaunchError { message } => .Some(message)
+    }
+    found ?? ""
+}
+
+priv fn rt_arg_at(args: Vec<str>, index: u64) -> str {
+    if index >= args.len() {
+        return ""
+    }
+    args[index].clone()
+}
+
+priv fn rt_discover(timeout_ns: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let env = ShellEnv {
+        shell: std.sys.Env.var("SHELL")
+        path: std.sys.Env.var("PATH")
+        home: std.sys.Env.var("HOME") ?? ""
+        user: std.sys.Env.var("USER") ?? ""
+        cancel: std.sync.Shared.new_atomic(0u64)
+    }
+    let discovered = discover_path(env, timeout_ns)
+    env.close()
+    discovered
+}
+
+test "runtime parses engine versions and checks node support" {
+    let parsed = parse_engine_version("v26.15.1\n")
+    let .Some(v) = parsed else { assert false; rt_ver(0u64, 0u64, 0u64) }
+    assert v == rt_ver(26u64, 15u64, 1u64)
+    assert format_engine_version(v) == "v26.15.1"
+
+    let bare = parse_engine_version("22.18.0")
+    assert bare == .Some(rt_ver(22u64, 18u64, 0u64))
+    let labeled = parse_engine_version("deno 2.1.4 (release)")
+    assert labeled == .Some(rt_ver(2u64, 1u64, 4u64))
+
+    assert parse_engine_version("").is_none()
+    assert parse_engine_version("not a version").is_none()
+    assert parse_engine_version("v22.18").is_none()
+
+    assert !node_version_ok(rt_ver(20u64, 19u64, 0u64))
+    assert !node_version_ok(rt_ver(22u64, 17u64, 9u64))
+    assert node_version_ok(rt_ver(22u64, 18u64, 0u64))
+    assert node_version_ok(rt_ver(22u64, 19u64, 0u64))
+    assert !node_version_ok(rt_ver(23u64, 5u64, 9u64))
+    assert node_version_ok(rt_ver(23u64, 6u64, 0u64))
+    assert node_version_ok(rt_ver(24u64, 0u64, 0u64))
+    assert node_version_ok(rt_ver(26u64, 15u64, 1u64))
+}
+
+test "runtime extracts marked PATH from noisy output" {
+    let noisy = "profile says hello\nwarning: something\n__BEGIN__/usr/bin:/bin\n__END__\ngoodbye\n"
+    assert extract_between_markers(noisy, "__BEGIN__", "__END__") == .Some("/usr/bin:/bin")
+    assert extract_between_markers("before __END__ __BEGIN__/a:/b__END__ after", "__BEGIN__", "__END__") == .Some("/a:/b")
+    assert extract_between_markers("no markers here", "__BEGIN__", "__END__").is_none()
+    assert extract_between_markers("__BEGIN__/a:/b", "__BEGIN__", "__END__").is_none()
+    assert extract_between_markers("__END__ only", "__BEGIN__", "__END__").is_none()
+}
+
+test "runtime merges and de-duplicates PATH with usual folders" {
+    let raw = "/usr/bin:/bin:/usr/bin::relative:/opt/homebrew/bin:/usr/local/bin:./x"
+    let merged = merge_path(raw, "/Users/me", "me")
+    assert merged == "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin:/Users/me/.bun/bin:/Users/me/.deno/bin:/run/current-system/sw/bin:/etc/profiles/per-user/me/bin:/Users/me/.nix-profile/bin"
+
+    let entries = path_entries(":/usr/bin:relative:./also:/opt/bin:")
+    assert entries.len() == 2u64
+    assert entries[0] == "/usr/bin"
+    assert entries[1] == "/opt/bin"
+
+    let no_home = merge_path("", "", "")
+    assert no_home == "/opt/homebrew/bin:/usr/local/bin:/run/current-system/sw/bin"
+    assert !no_home.contains(".bun")
+    assert !no_home.contains("per-user")
+}
+
+test "runtime shell choice requires an absolute SHELL" {
+    assert choose_shell(.None) == "/bin/zsh"
+    assert choose_shell(.Some("")) == "/bin/zsh"
+    assert choose_shell(.Some("zsh")) == "/bin/zsh"
+    assert choose_shell(.Some("./zsh")) == "/bin/zsh"
+    assert choose_shell(.Some("/bin/sh")) == "/bin/sh"
+}
+
+test "runtime picks engines in auto order across the whole PATH" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-engine-order-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let dir_node_deno = "${root}/bin-node-deno"
+        let dir_bun = "${root}/bin-bun"
+        let dir_deno = "${root}/bin-deno"
+        let ext_dir = "${root}/demo"
+        std.sys.Fs.make_dir_all(ext_dir)?
+        rt_add_engine(dir_node_deno, "node", "v22.18.0")?
+        rt_add_engine(dir_node_deno, "deno", "deno 2.1.4")?
+        rt_add_engine(dir_bun, "bun", "1.1.34")?
+        rt_add_engine(dir_deno, "deno", "deno 2.1.4")?
+
+        let entry = "${ext_dir}/main.ts"
+        let manifest = rt_ts_manifest(.Auto, ext_dir)
+
+        let path_all = "${dir_node_deno}:${dir_bun}"
+        let bun_spec = resolve_launch(manifest, path_all)?
+        assert bun_spec.program == "${dir_bun}/bun"
+        assert bun_spec.args.len() == 2u64
+        assert rt_arg_at(bun_spec.args, 0u64) == "run"
+        assert rt_arg_at(bun_spec.args, 1u64) == entry
+        assert bun_spec.cwd == ext_dir
+        assert bun_spec.path == path_all
+
+        let node_spec = resolve_launch(manifest, dir_node_deno)?
+        assert node_spec.program == "${dir_node_deno}/node"
+        assert node_spec.args.len() == 1u64
+        assert rt_arg_at(node_spec.args, 0u64) == entry
+        assert node_spec.cwd == ext_dir
+        assert node_spec.path == dir_node_deno
+
+        let deno_spec = resolve_launch(manifest, dir_deno)?
+        assert deno_spec.program == "${dir_deno}/deno"
+        assert deno_spec.args.len() == 3u64
+        assert rt_arg_at(deno_spec.args, 0u64) == "run"
+        assert rt_arg_at(deno_spec.args, 1u64) == "-A"
+        assert rt_arg_at(deno_spec.args, 2u64) == entry
+        assert deno_spec.cwd == ext_dir
+        assert deno_spec.path == dir_deno
+    }
+}
+
+test "runtime falls through failed and too-old candidates" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-engine-fallthrough-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let ext_dir = "${root}/demo"
+        std.sys.Fs.make_dir_all(ext_dir)?
+        let entry = "${ext_dir}/main.ts"
+
+        // Exit 1 on --version should make this candidate unusable.
+        let dir_broken_bun = "${root}/broken-bun"
+        rt_write_file("${dir_broken_bun}/bun", "#!/bin/sh\necho broken >&2\nexit 1\n")?
+        assert rt_chmod_exec("${dir_broken_bun}/bun")
+
+        let dir_broken2 = "${root}/broken-bun-2"
+        rt_write_file("${dir_broken2}/bun", "#!/bin/sh\nexit 1\n")?
+        assert rt_chmod_exec("${dir_broken2}/bun")
+
+        let dir_good_bun = "${root}/good-bun"
+        rt_add_engine(dir_good_bun, "bun", "1.1.34")?
+
+        let manifest_auto = rt_ts_manifest(.Auto, ext_dir)
+        let bun_spec = resolve_launch(manifest_auto, "${dir_broken_bun}:${dir_good_bun}")?
+        assert bun_spec.program == "${dir_good_bun}/bun"
+
+        let dir_old_node = "${root}/old-node"
+        rt_add_engine(dir_old_node, "node", "v22.17.0")?
+        let dir_new_node = "${root}/new-node"
+        rt_add_engine(dir_new_node, "node", "v22.18.0")?
+        let dir_deno = "${root}/deno"
+        rt_add_engine(dir_deno, "deno", "deno 2.1.4")?
+
+        let manifest_node = rt_ts_manifest(.Node, ext_dir)
+        let node_spec = resolve_launch(manifest_node, "${dir_old_node}:${dir_new_node}")?
+        assert node_spec.program == "${dir_new_node}/node"
+
+        let path_chain = "${dir_broken2}:${dir_old_node}:${dir_deno}"
+        let deno_spec = resolve_launch(manifest_auto, path_chain)?
+        assert deno_spec.program == "${dir_deno}/deno"
+        assert deno_spec.path == path_chain
+        assert rt_arg_at(deno_spec.args, 0u64) == "run"
+        assert rt_arg_at(deno_spec.args, 1u64) == "-A"
+        assert rt_arg_at(deno_spec.args, 2u64) == entry
+
+        let dir_nonexec = "${root}/nonexec"
+        rt_write_file("${dir_nonexec}/bun", rt_engine_script("9.9.9"))?
+        let manifest_bun = rt_ts_manifest(.Bun, ext_dir)
+        let nonexec_spec = resolve_launch(manifest_bun, "${dir_nonexec}:${dir_good_bun}")?
+        assert nonexec_spec.program == "${dir_good_bun}/bun"
+    }
+}
+
+test "runtime reports pinned engine problems and the auto install message" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-engine-errors-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let ext_dir = "${root}/demo"
+        std.sys.Fs.make_dir_all(ext_dir)?
+        let dir_old_node = "${root}/old-node"
+        rt_add_engine(dir_old_node, "node", "v22.17.0")?
+        let dir_good_node = "${root}/good-node"
+        rt_add_engine(dir_good_node, "node", "v22.18.0")?
+        let dir_bun = "${root}/bun"
+        rt_add_engine(dir_bun, "bun", "1.1.34")?
+        let dir_empty = "${root}/empty"
+        std.sys.Fs.make_dir_all(dir_empty)?
+
+        let old_error = rt_resolve_error(rt_ts_manifest(.Node, ext_dir), dir_old_node)
+        assert old_error.contains("Node")
+        assert old_error.contains("22.18")
+        assert old_error.contains("22.17")
+        assert old_error.contains("v22.17.0")
+
+        let missing_node = rt_resolve_error(rt_ts_manifest(.Node, ext_dir), dir_bun)
+        assert missing_node.contains("Node")
+        assert missing_node.contains("22.18")
+        assert missing_node.contains("not found")
+
+        let missing_bun = rt_resolve_error(rt_ts_manifest(.Bun, ext_dir), dir_good_node)
+        assert missing_bun.contains("Bun")
+        assert missing_bun.contains("not found")
+
+        let missing_deno = rt_resolve_error(rt_ts_manifest(.Deno, ext_dir), dir_bun)
+        assert missing_deno.contains("Deno")
+        assert missing_deno.contains("not found")
+
+        let auto_error = rt_resolve_error(rt_ts_manifest(.Auto, ext_dir), dir_empty)
+        assert auto_error == "This extension needs Bun, Node 22.18 or later, or Deno."
+    }
+}
+
+test "runtime runs a symlinked engine by the path it was found at" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-engine-link-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let ext_dir = "${root}/demo"
+        std.sys.Fs.make_dir_all(ext_dir)?
+        let versions_dir = "${root}/versions"
+        let bin_dir = "${root}/bin"
+        std.sys.Fs.make_dir_all(versions_dir)?
+        std.sys.Fs.make_dir_all(bin_dir)?
+        let multi = "${versions_dir}/multi"
+        let script = "#!/bin/sh\nname=$$(basename \"$$0\")\nif [ \"$$name\" = \"node\" ] && [ \"$$1\" = \"--version\" ]; then\n  echo \"v22.18.0\"\n  exit 0\nfi\nif [ \"$$name\" = \"bun\" ] && [ \"$$1\" = \"--version\" ]; then\n  echo \"1.1.34\"\n  exit 0\nfi\necho \"ran as $$name\" >&2\nexit 1\n"
+        rt_write_file(multi, script)?
+        assert rt_chmod_exec(multi)
+        let node_link = "${bin_dir}/node"
+        std.sys.Fs.symlink(multi, node_link)?
+
+        let manifest = rt_ts_manifest(.Auto, ext_dir)
+        let spec = resolve_launch(manifest, bin_dir)?
+        assert spec.program == node_link
+        assert spec.program != multi
+        assert spec.args.len() == 1u64
+        assert rt_arg_at(spec.args, 0u64) == "${ext_dir}/main.ts"
+    }
+}
+
+test "runtime skips empty and relative PATH entries when finding engines" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-engine-rel-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let ext_dir = "${root}/ext"
+        std.sys.Fs.make_dir_all(ext_dir)?
+        rt_add_engine(ext_dir, "bun", "1.1.34")?
+        let real_bin = "${root}/real-bin"
+        rt_add_engine(real_bin, "bun", "1.1.34")?
+        let manifest = rt_ts_manifest(.Auto, ext_dir)
+
+        let relative_only = rt_resolve_error(manifest, ".:relative:bin:")
+        assert relative_only == "This extension needs Bun, Node 22.18 or later, or Deno."
+
+        let mixed_path = ".:relative:${real_bin}"
+        let spec = resolve_launch(manifest, mixed_path)?
+        assert spec.program == "${real_bin}/bun"
+        assert spec.path == mixed_path
+    }
+}
+
+test "runtime builds lua and exec commands from the manifest" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-launch-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let ext_dir = "${root}/demo"
+        std.sys.Fs.make_dir_all(ext_dir)?
+
+        let empty_args: Vec<str> = []
+        let lua_manifest = rt_manifest(.Lua, .Auto, ext_dir, "main.lua", empty_args)
+        let lua_spec = resolve_launch(lua_manifest, "/custom/path")?
+        let self_path = std.sys.Process.self_path()?
+        assert lua_spec.program == self_path
+        assert lua_spec.args.len() == 3u64
+        assert rt_arg_at(lua_spec.args, 0u64) == "--extension-host"
+        assert rt_arg_at(lua_spec.args, 1u64) == "lua"
+        assert rt_arg_at(lua_spec.args, 2u64) == ext_dir
+        assert lua_spec.cwd == ext_dir
+        assert lua_spec.path == "/custom/path"
+
+        let exec_args: Vec<str> = ["--json", "run"]
+        let exec_manifest = rt_manifest(.Exec, .Auto, ext_dir, "bin/tool", exec_args)
+        let exec_spec = resolve_launch(exec_manifest, "/another/path")?
+        assert exec_spec.program == "${ext_dir}/bin/tool"
+        assert exec_spec.args.len() == 2u64
+        assert rt_arg_at(exec_spec.args, 0u64) == "--json"
+        assert rt_arg_at(exec_spec.args, 1u64) == "run"
+        assert exec_spec.cwd == ext_dir
+        assert exec_spec.path == "/another/path"
+    }
+}
+
+test "runtime child_env replaces PATH and keeps other variables" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", "/old/bin")
+        std.sys.Env.Test.set("FOO", "bar")
+        let entries = child_env(std.sys.Env.vars(), "/new/path")
+        let saw_path = false
+        let saw_foo = false
+        let saw_old = false
+        for entry in entries {
+            if entry == "PATH=/new/path" {
+                saw_path = true
+            }
+            if entry == "FOO=bar" {
+                saw_foo = true
+            }
+            if entry.contains("/old/bin") {
+                saw_old = true
+            }
+        }
+        assert saw_path
+        assert saw_foo
+        assert !saw_old
+
+        std.sys.Env.Test.unset("PATH")
+        let entries2 = child_env(std.sys.Env.vars(), "/fresh/path")
+        let added_path = false
+        for entry in entries2 {
+            if entry == "PATH=/fresh/path" {
+                added_path = true
+            }
+        }
+        assert added_path
+    }
+}
+
+test "runtime discovers PATH from noisy login shell output" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-shell-noise-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let shell_path = "${root}/shell/bin:/usr/bin"
+        let script = "#!/bin/sh\necho \"Welcome to Fake Shell\"\necho \"profile noise\" >&2\nfor last; do :; done\nPATH='${shell_path}' /bin/sh -c \"$$last\"\necho \"Goodbye from Fake Shell\"\n"
+        let shell = "${root}/fake-shell"
+        rt_add_shell(shell, script)?
+
+        std.sys.Env.Test.set("SHELL", shell)
+        std.sys.Env.Test.set("PATH", "${root}/own/bin")
+        std.sys.Env.Test.set("HOME", "/Users/tester")
+        std.sys.Env.Test.set("USER", "tester")
+        let discovered = rt_discover(2_000_000_000u64)
+        assert discovered == merge_path(shell_path, "/Users/tester", "tester")
+        assert discovered.contains("/Users/tester/.bun/bin")
+        assert discovered.contains("/etc/profiles/per-user/tester/bin")
+        assert !discovered.contains("Welcome")
+        assert !discovered.contains("__heme_path")
+
+        let exit_script = "#!/bin/sh\necho \"noise before\"\necho \"profile noise\" >&2\nfor last; do :; done\nPATH='${shell_path}' /bin/sh -c \"$$last\"\necho \"logout noise\"\nexit 1\n"
+        let exit_shell = "${root}/exit-shell"
+        rt_add_shell(exit_shell, exit_script)?
+        std.sys.Env.Test.set("SHELL", exit_shell)
+        let discovered_exit = rt_discover(2_000_000_000u64)
+        assert discovered_exit == merge_path(shell_path, "/Users/tester", "tester")
+    }
+}
+
+test "runtime discover_path gives up on a hanging shell" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-shell-hang-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let shell = "${root}/hang-shell"
+        rt_add_shell(shell, "#!/bin/sh\nsleep 30\n")?
+        std.sys.Env.Test.set("SHELL", shell)
+        std.sys.Env.Test.set("PATH", "${root}/own/bin")
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("USER", "tester")
+        let discovered = rt_discover(250_000_000u64)
+        assert discovered == merge_path("${root}/own/bin", "/home/tester", "tester")
+    }
+}
+
+test "runtime discover_path does not wait for a background process left by a shell profile" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-shell-bg-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let shell = "${root}/bg-shell"
+        let shell_path = "${root}/tools/bin"
+        rt_add_shell(shell, "#!/bin/sh\nsleep 5 &\nfor last; do :; done\nPATH='${shell_path}:/usr/bin' /bin/sh -c \"$$last\"\n")?
+        std.sys.Env.Test.set("SHELL", shell)
+        std.sys.Env.Test.set("PATH", "${root}/own/bin")
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("USER", "tester")
+        let started = std.sys.Clock.now()
+        let discovered = rt_discover(4_000_000_000u64)
+        assert discovered.starts_with(shell_path)
+        assert std.sys.Clock.now() - started < 3_000_000_000u64
+    }
+}
+test "runtime discover_path falls back when the shell fails or prints no markers" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-shell-fail-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let own_path = "${root}/own/bin"
+        std.sys.Env.Test.set("PATH", own_path)
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("USER", "tester")
+        let expected = merge_path(own_path, "/home/tester", "tester")
+
+        let failed = "${root}/fail-shell"
+        rt_add_shell(failed, "#!/bin/sh\necho startup noise\nexit 1\n")?
+        std.sys.Env.Test.set("SHELL", failed)
+        assert rt_discover(1_000_000_000u64) == expected
+
+        let garbage = "${root}/garbage-shell"
+        rt_add_shell(garbage, "#!/bin/sh\necho startup noise without markers\nexit 0\n")?
+        std.sys.Env.Test.set("SHELL", garbage)
+        assert rt_discover(1_000_000_000u64) == expected
+    }
+}
+
+priv fn resolve_launch(manifest: ExtensionManifest, path: str) -> LaunchSpec needs { std.sys.Fs, std.sys.Process } fails { LaunchError } {
+    let cancel: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic<u64>(move cancel)
+    resolve_launch_within(manifest, path, ENGINE_PROBE_TIMEOUT_NS, cancel)?
+}

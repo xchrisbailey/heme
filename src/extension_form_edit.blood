@@ -1,0 +1,260 @@
+namespace heme
+
+priv fn ordered_sel(sel: ui.doc.Selection) -> (u64, u64) {
+    let a = if sel.anchor < sel.caret { sel.anchor } else { sel.caret }
+    let b = if sel.anchor > sel.caret { sel.anchor } else { sel.caret }
+    (a, b)
+}
+
+pub fn make_doc_state(id: str, text: str) -> Option<ExtFormDocState> {
+    // Protocol text is valid UTF-8 of at most 4 MiB and fits the u32 field span. With the fixed
+    // cap of 2 and a fresh unique owner key these calls cannot fail; callers make any None visible
+    // as a field error rather than drawing an uneditable field.
+    let uniq = std.sync.next_unique_id()
+    let .Some(book) = ui.SharedDocument.new(ui.key("form_doc").index(uniq), text.clone(), ui.doc.HistoryLimit {}, 2u64) else {
+        return .None
+    }
+    let .Some(pane) = book.mount(ui.key("form_pane").index(uniq), 1u64) else {
+        return .None
+    }
+    let doc = ui.doc.Document.new(text.clone(), ui.doc.HistoryLimit {})
+    let sel = ui.doc.Selection { anchor: text.len, caret: text.len }
+    let _ = book.position(pane, 0u64, sel, 0.0)
+    .Some(ExtFormDocState {
+        id: id.clone()
+        book: move book
+        pane
+        doc: move doc
+        selection: sel
+        composing: false
+        composing_text: ""
+    })
+}
+
+pub fn ext_form_doc_index(form: ExtFormUi, id: str) -> Option<u64> {
+    for i in 0..form.docs.len() {
+        if form.docs[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn doc_select(mut form: ExtFormUi, dix: u64, sel: ui.doc.Selection) {
+    form.docs[dix].selection = sel
+    let pane = form.docs[dix].pane
+    let rev = form.docs[dix].doc.rev()
+    let _ = form.docs[dix].book.position(pane, rev, sel, 0.0)
+}
+
+priv fn clone_doc_edit(edit: ui.doc.Edit) -> ui.doc.Edit {
+    match edit {
+        .Replace { selection, text } => .Replace { selection, text: text.clone() }
+        .Undo => .Undo
+        .Redo => .Redo
+    }
+}
+
+priv fn ext_form_doc_apply(
+    mut form: ExtFormUi,
+    field: u64,
+    edit: ui.doc.Edit,
+) -> bool {
+    if form.state.submitting || field >= form.state.fields.len() { return false }
+    if !(form.state.fields[field].kind is .Multiline) { return false }
+    let id = form.state.fields[field].id.clone()
+    let .Some(dix) = ext_form_doc_index(form, id) else { return false }
+    let old_sel = form.docs[dix].selection
+    let base_rev = form.docs[dix].doc.rev()
+    let edit_copy = clone_doc_edit(edit)
+    let delta_opt = form.docs[dix].doc.apply(base_rev, edit)
+    let .Some(delta) = delta_opt else { return false }
+    let new_text = form.docs[dix].doc.to_str()
+    let new_sel: ui.doc.Selection = match edit_copy {
+        .Replace { selection, text } => {
+            let (start, _) = ordered_sel(selection)
+            let snapped = ui.doc.boundary(new_text, start + text.len, .After)
+            ui.doc.Selection { anchor: snapped, caret: snapped }
+        }
+        .Undo | .Redo => {
+            let mapped = ui.doc.remap_selection(old_sel, delta)
+            let a = ui.doc.boundary(new_text, mapped.anchor, .Before)
+            let c = ui.doc.boundary(new_text, mapped.caret, .After)
+            ui.doc.Selection { anchor: a, caret: c }
+        }
+    }
+    form.docs[dix].selection = new_sel
+    let was_composing = form.docs[dix].composing
+    form.docs[dix].composing = false
+    form.docs[dix].composing_text = ""
+    let _ = form.state.set_text(field, new_text)
+    let field_id = ext_form_focus_id(field, .Multiline)
+    form.ops.push(.Edit { id: id.clone(), field_id, base_rev, edit: edit_copy, selection: new_sel })
+    if was_composing {
+        form.ops.push(.Compose { id, field_id, text: "" })
+    }
+    true
+}
+
+priv fn ext_form_selected_text(form: ExtFormUi, dix: u64) -> str {
+    let text = form.docs[dix].doc.to_str()
+    let (a, b) = ordered_sel(form.docs[dix].selection)
+    if b <= a || b > text.len { return "" }
+    text[a..b].clone()
+}
+
+pub fn ext_form_doc_insert(mut form: ExtFormUi, field: u64, text: str) {
+    if text.is_empty() { return }
+    let id = form.state.fields[field].id.clone()
+    let .Some(dix) = ext_form_doc_index(form, id) else { return }
+    let (a, b) = ordered_sel(form.docs[dix].selection)
+    let edit = ui.doc.Edit.Replace { selection: ui.doc.Selection { anchor: a, caret: b }, text: text.clone() }
+    let _ = ext_form_doc_apply(mut form, field, edit)
+}
+
+priv fn ext_form_doc_move_line(text: str, caret: u64, up: bool) -> u64 {
+    let len = text.len
+    let c = if caret > len { len } else { caret }
+    let line_start_opt = try { std.text.rfind(text[0u64..c], "\n")? } catch { std.NotFound { .. } => std.u64.MAX }
+    let start = if line_start_opt == std.u64.MAX { 0u64 } else { line_start_opt + 1u64 }
+    let line_end_len = try { std.text.find(text[start..len], "\n")? } catch { std.NotFound { .. } => len - start }
+    let line_end = start + line_end_len
+    let col = if c >= start { c - start } else { 0u64 }
+    if up {
+        if start == 0u64 { return 0u64 }
+        let prev_end = start - 1u64
+        let prev_start_opt = try { std.text.rfind(text[0u64..prev_end], "\n")? } catch { std.NotFound { .. } => std.u64.MAX }
+        let ps = if prev_start_opt == std.u64.MAX { 0u64 } else { prev_start_opt + 1u64 }
+        let width = if prev_end >= ps { prev_end - ps } else { 0u64 }
+        let target = ps + if col > width { width } else { col }
+        ui.doc.boundary(text, target, .Before)
+    } else {
+        if line_end >= len { return len }
+        let next_start = line_end + 1u64
+        let next_rel = try { std.text.find(text[next_start..len], "\n")? } catch { std.NotFound { .. } => len - next_start }
+        let next_end = next_start + next_rel
+        let width = next_end - next_start
+        let target = next_start + if col > width { width } else { col }
+        ui.doc.boundary(text, target, .Before)
+    }
+}
+
+pub fn ext_form_doc_key(mut form: ExtFormUi, field: u64, key: ui.KeyIn, mods: ui.Mods, mut out: Vec<LauncherAction>) {
+    if form.state.submitting || field >= form.state.fields.len() { return }
+    if form.docs.is_empty() { return }
+    let id = form.state.fields[field].id.clone()
+    let .Some(dix) = ext_form_doc_index(form, id) else { return }
+    let text = form.docs[dix].doc.to_str()
+    let sel = form.docs[dix].selection
+    if (key is .Up || key is .Down) && !mods.cmd && !mods.ctrl && !mods.opt {
+        let pos = ext_form_doc_move_line(text, sel.caret, key is .Up)
+        let anchor = if mods.shift { sel.anchor } else { pos }
+        doc_select(mut form, dix, ui.doc.Selection { anchor, caret: pos })
+        return
+    }
+    let edit_key = ui.edit_key(key, mods)
+    if edit_key is .Undo || edit_key is .Redo {
+        let edit = if edit_key is .Undo { ui.doc.Edit.Undo } else { ui.doc.Edit.Redo }
+        let _ = ext_form_doc_apply(mut form, field, edit)
+        return
+    }
+    let (start, end) = ordered_sel(sel)
+    match edit_key {
+        .Move { unit, right, extend } => {
+            let from = if !extend && start < end {
+                if right { end } else { start }
+            } else {
+                sel.caret
+            }
+            let bytes = std.bytes.of_str(text)
+            let pos = if !extend && start < end && unit is .Grapheme { from } else {
+                ui.edit_step(bytes.view_of(), 0u64, bytes.len(), from, right, unit)
+            }
+            let anchor = if extend { sel.anchor } else { pos }
+            doc_select(mut form, dix, ui.doc.Selection { anchor, caret: pos })
+        }
+        .Delete { unit, right } => {
+            if start < end {
+                let del = ui.doc.Edit.Replace { selection: ui.doc.Selection { anchor: start, caret: end }, text: "" }
+                let _ = ext_form_doc_apply(mut form, field, del)
+            } else {
+                let bytes = std.bytes.of_str(text)
+                let from = sel.caret
+                let to = ui.edit_step(bytes.view_of(), 0u64, bytes.len(), from, right, unit)
+                let lo = if from < to { from } else { to }
+                let hi = if from > to { from } else { to }
+                if lo < hi {
+                    let del = ui.doc.Edit.Replace { selection: ui.doc.Selection { anchor: lo, caret: hi }, text: "" }
+                    let _ = ext_form_doc_apply(mut form, field, del)
+                }
+            }
+        }
+        .SelectAll => doc_select(mut form, dix, ui.doc.Selection { anchor: 0u64, caret: text.len }),
+        .Copy => {
+            let selected = ext_form_selected_text(form, dix)
+            if !selected.is_empty() { out.push(.CopyText { text: selected }) }
+        }
+        .Cut => {
+            let selected = ext_form_selected_text(form, dix)
+            if !selected.is_empty() {
+                out.push(.CopyText { text: selected.clone() })
+                let del = ui.doc.Edit.Replace { selection: ui.doc.Selection { anchor: start, caret: end }, text: "" }
+                let _ = ext_form_doc_apply(mut form, field, del)
+            }
+        }
+        .Paste => { out.push(.PasteFormText { field }) }
+        .Undo | .Redo | .Pass => ()
+    }
+}
+
+pub fn ext_form_flush_ops(mut w: ui.Scene<LauncherMsg>, mut app: LauncherApp) {
+    if !(app.state.mode is .Extension) { return }
+    let n = app.state.ext_views.views.len()
+    if n == 0u64 { return }
+    let ix = n - 1u64
+    if !(app.state.ext_views.views[ix].form is .Some(_)) { return }
+    let opt = std.mem.take(mut app.state.ext_views.views[ix].form)
+    let .Some(form) = opt else { return }
+    let ops = std.mem.take(mut form.ops)
+    let rebuilt: Vec<str> = []
+    for op in move ops {
+        match op {
+            .Edit { id, field_id, base_rev, edit, selection } => {
+                let .Some(dix) = ext_form_doc_index(form, id) else { continue }
+                let delta = w.edit_document(mut form.docs[dix].book, field_id, base_rev, edit)
+                if delta is .Some(_) {
+                    form.docs[dix].selection = selection
+                    let panc = form.docs[dix].pane
+                    let rev = form.docs[dix].doc.rev()
+                    let _ = form.docs[dix].book.position(panc, rev, selection, 0.0)
+                } else if !rebuilt.contains(id) {
+                    // The view can lag behind reducer edits when the field is not routed yet;
+                    // rebuild the editor from the authoritative form value so both match.
+                    let text = match form.state.field_index(id) {
+                        .Some(fi) => match form.state.fields[fi].value {
+                            .Text(t) => t.clone()
+                            .Checked(_) => ""
+                        }
+                        .None => ""
+                    }
+                    if make_doc_state(id, text) is .Some(fresh) {
+                        let a = std.num.min(form.docs[dix].selection.anchor, fresh.doc.len())
+                        let c = std.num.min(form.docs[dix].selection.caret, fresh.doc.len())
+                        fresh.selection = ui.doc.Selection { anchor: a, caret: c }
+                        let panc = fresh.pane
+                        let rev = fresh.doc.rev()
+                        let _ = fresh.book.position(panc, rev, fresh.selection, 0.0)
+                        form.docs[dix] = move fresh
+                    }
+                    rebuilt.push(id)
+                }
+            }
+            .Compose { id, field_id, text } => {
+                let .Some(dix) = ext_form_doc_index(form, id) else { continue }
+                let bytes = std.bytes.of_str(text)
+                let len = bytes.len().to_u32()
+                let _ = w.mark_document(form.docs[dix].book, field_id, bytes.view_of(), 0u32, len)
+            }
+        }
+    }
+    put_form(mut app.state.ext_views.views[ix], move form)
+}
+

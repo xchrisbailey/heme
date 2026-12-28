@@ -7,26 +7,12 @@ pub struct LauncherApp {
     pub frecency: FrecencyStore
     pub now_s: u64
     pub pending_actions: Vec<LauncherAction>
-    pub art: ThemeArt
+    pub ext_images: ExtImageCache = ExtImageCache.new()
+    pub art: ThemeArt = ThemeArt.none(.Glass)
 }
 
 pub fn search_field_id() -> ui.Id {
     ui.key("root").child("search_bar").child("query")
-}
-
-priv fn shortcut_label_for(ix: u64) -> str {
-    match ix {
-        0u64 => "⌘1"
-        1u64 => "⌘2"
-        2u64 => "⌘3"
-        3u64 => "⌘4"
-        4u64 => "⌘5"
-        5u64 => "⌘6"
-        6u64 => "⌘7"
-        7u64 => "⌘8"
-        8u64 => "⌘9"
-        _ => ""
-    }
 }
 
 priv fn attach_search_shortcuts(mut v: ui.View<LauncherMsg>, on_field: bool) {
@@ -47,6 +33,7 @@ priv fn attach_search_shortcuts(mut v: ui.View<LauncherMsg>, on_field: bool) {
         v.on_key(.Escape, no_mods, .EscapePressed)
         v.on_key(.Char { ch: 44u32 }, cmd, .ToggleSettings)
         v.on_key(.Char { ch: 113u32 }, cmd, .QuitRequested)
+        v.on_key(.Char { ch: 114u32 }, cmd, .Retry)
         v.on_key(.Char { ch: 49u32 }, cmd, .ActivateIndex(0u64))
         v.on_key(.Char { ch: 50u32 }, cmd, .ActivateIndex(1u64))
         v.on_key(.Char { ch: 51u32 }, cmd, .ActivateIndex(2u64))
@@ -68,6 +55,7 @@ priv fn attach_search_shortcuts(mut v: ui.View<LauncherMsg>, on_field: bool) {
         v.key(.Escape, no_mods, .EscapePressed)
         v.key(.Char { ch: 44u32 }, cmd, .ToggleSettings)
         v.key(.Char { ch: 113u32 }, cmd, .QuitRequested)
+        v.key(.Char { ch: 114u32 }, cmd, .Retry)
         v.key(.Char { ch: 49u32 }, cmd, .ActivateIndex(0u64))
         v.key(.Char { ch: 50u32 }, cmd, .ActivateIndex(1u64))
         v.key(.Char { ch: 51u32 }, cmd, .ActivateIndex(2u64))
@@ -80,7 +68,7 @@ priv fn attach_search_shortcuts(mut v: ui.View<LauncherMsg>, on_field: bool) {
     }
 }
 
-priv fn caret_color(id: ThemeId, pal: HemePalette) -> ui.Color {
+pub fn caret_color(id: ThemeId, pal: HemePalette) -> ui.Color {
     match id {
         .NeonRonin | .SpiritGrove | .PixelDungeon => pal.running_dot
         _ => pal.accent
@@ -112,26 +100,27 @@ priv fn draw_key_chip(
     })
 }
 
-@derive(Copy)
-priv struct RowStyles {
-    name: ui.StyleId
-    name_selected: ui.StyleId
-    dir: ui.StyleId
-    dir_selected: ui.StyleId
-    dot: ui.StyleId
-}
-
 priv fn draw_row_content(
     app: LauncherApp,
     pal: HemePalette,
     ix: u64,
     is_sel: bool,
     entry: AppEntry,
-    is_run: bool,
-    styles: RowStyles,
+    styles: HemeListStyles,
     mut v: ui.View<LauncherMsg>,
 ) {
-    v.icon("ic", entry.path, ui.Size { w: 32.0, h: 32.0 }, ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } })
+    let icon_size = ui.Size { w: 32.0, h: 32.0 }
+    let is_run = if entry.kind is .App { bundle_id, .. } {
+        !bundle_id.is_empty() && app.state.running_bundle_ids.contains(bundle_id)
+    } else {
+        false
+    }
+    match entry.kind {
+        .App { path, .. } => v.icon("ic", path, icon_size, ui.IconSpec { kind: .File, tint: .Native { alpha: 1.0 } })
+        .Command { icon, .. } => {
+            draw_ext_icon(mut v, "ic", icon, icon_size, if is_sel { pal.row_selected_text } else { pal.text_primary }, app.ext_images)
+        }
+    }
     v.text_box(
         "nm",
         entry.name,
@@ -146,15 +135,18 @@ priv fn draw_row_content(
             style: styles.dot
         })
     }
-    v.text("dir", entry.dir_label, if is_sel { styles.dir_selected } else { styles.dir })
+    v.text("dir", entry.label, if is_sel { styles.dir_selected } else { styles.dir })
     if ix < 9u64 {
-        let label = shortcut_label_for(ix)
-        if ThemeId.is_custom(app.state.theme_id()) {
-            let text_color = if is_sel { pal.row_selected_text } else { pal.pill_text }
-            draw_key_chip("k", label, pal, text_color, mut v)
-        } else {
-            ui.kit.kbd(mut v, "k", label, app.state.effective_theme)
-        }
+        draw_heme_key("k", heme_shortcut_label(ix), is_sel, app, pal, mut v)
+    }
+}
+
+/// Shows a shortcut in the theme's own key style.
+pub fn draw_heme_key(key: str, label: str, is_sel: bool, app: LauncherApp, pal: HemePalette, mut v: ui.View<LauncherMsg>) {
+    if ThemeId.is_custom(app.state.theme_id()) {
+        draw_key_chip(key, label, pal, if is_sel { pal.row_selected_text } else { pal.pill_text }, mut v)
+    } else {
+        ui.kit.kbd(mut v, key, label, app.state.effective_theme)
     }
 }
 
@@ -202,7 +194,12 @@ priv fn draw_theme_layers(app: LauncherApp, mut v: ui.View<LauncherMsg>) {
     let id = app.state.theme_id()
     let panel_h = compute_panel_height(app.state)
     let search = app.state.mode is .Search
-    let show_footer = if search { has_active_query(app.state.query) } else { true }
+    // The Extensions page fills its footer with buttons, which the art would make hard to read.
+    let show_footer = match app.state.mode {
+        .Search => has_active_query(app.state.query)
+        .ExtensionSettings => false
+        _ => true
+    }
     // A zero-height stack keeps the art out of layout while painting it before the content.
     v.stack("art", ui.Box { w: .Fill, h: .Fixed { pt: 0.0 } }) { mut v =>
         v.image("backdrop", ui.Size { w: PANEL_WIDTH_PT, h: 826.0 }, app.art.backdrop)
@@ -237,16 +234,9 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
 
     let id = app.state.theme_id()
     let custom = ThemeId.is_custom(id)
-    let field_font = ui.Font.sized(20.0, theme_face(app.art, ui.FACE_REGULAR))
-    let caret_ink: Option<ui.Color> = if custom { .Some(caret_color(id, pal)) } else { .None }
-    let field_style = v.style(ui.Style {
-        bg: .Some(pal.field_bg)
-        color: .Some(pal.text_primary)
-        font: field_font
-        caret_ink
-        border_w: 0.0
-        pad: ui.Insets.zero()
-    })
+    let styles = heme_list_styles(app, pal, mut v)
+    let field_font = heme_field_font(app.art)
+    let field_style = heme_field_style(app, pal, mut v)
     let pill_style = v.style(ui.Style {
         bg: .Some(pal.pill_bg)
         color: .Some(pal.pill_text)
@@ -275,83 +265,65 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
             ui.Size { w: 18.0, h: 18.0 },
             ui.IconSpec { kind: .Symbol, pt_size: 17.0, tint: .Color { color: pal.text_muted } },
         )
-        v.field(
-            "query",
-            "Search applications…",
-            app.state.query,
-            ui.FieldSpec {
-                w: .Fill
-                h: .Fixed { pt: 34.0 }
-                font: .Some(field_font)
-                style: field_style
-            },
-            { move next => LauncherMsg.QueryChanged(move next) },
-        )
+        heme_query_field(mut v, "Search applications…", app.state.query, field_font, field_style)
         attach_search_shortcuts(mut v, true)
+        if ext_noview_has_progress(app.state) {
+            ui.kit.spinner(mut v, "ext_progress", 16.0, pal.accent)
+        }
         if app.state.query.is_empty() {
             v.text("hk_pill", app.state.hotkey_display, pill_style)
         }
     }
 
+    if app.state.ext_note is .Some(note) {
+        let note_style = v.style(ui.Style {
+            color: .Some(ext_tone_color(note.tone, pal))
+            font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+            text_trim: .Cap
+        })
+        v.row("ext_note", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: EXT_NOTE_H_PT }
+            align: .Center
+            gap: 10.0
+            pad: ui.Insets.xy(16.0, 0.0)
+        }) { mut v =>
+            v.text_box("ext_note_txt", note.message, .Fill, .Hug, note_style)
+            if note.retryable {
+                heme_button(
+                    mut v,
+                    "ext_note_retry",
+                    "Retry",
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                    app.state.effective_theme,
+                    id,
+                    pal,
+                    .Retry,
+                )
+            }
+            if !note.ext_id.is_empty() {
+                heme_button(
+                    mut v,
+                    "ext_note_log",
+                    "Open Log",
+                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                    app.state.effective_theme,
+                    id,
+                    pal,
+                    .OpenLog,
+                )
+            }
+            if !note.log_tail.is_empty() {
+                v.describe_live_polite()
+            }
+        }
+    }
+
     if has_active_query(app.state.query) {
-        let divider_style = v.style(ui.Style { bg: .Some(pal.divider) })
-        let row_normal = v.style(ui.Style {
-            radius: 10.0
-            hover_bg: .Some(pal.row_hover_bg)
-        })
-        let row_selected = if custom && !app.art.row.is_none() {
-            v.style(ui.Style { radius: 10.0 })
-        } else {
-            v.style(ui.Style {
-                bg: .Some(pal.row_selected_bg)
-                radius: 10.0
-                hover_bg: .Some(pal.row_selected_bg)
-            })
-        }
-        let name_style = v.style(ui.Style {
-            color: .Some(pal.text_primary)
-            font: ui.Font.sized(15.0, theme_face(app.art, ui.FACE_MEDIUM))
-            text_trim: .Cap
-        })
-        let selected_name_color = if custom { pal.row_selected_text } else { pal.text_primary }
-        let name_selected_style = v.style(ui.Style {
-            color: .Some(selected_name_color)
-            font: ui.Font.sized(15.0, theme_face(app.art, ui.FACE_SEMIBOLD))
-            text_trim: .Cap
-        })
-        let dir_style = v.style(ui.Style {
-            color: .Some(pal.text_muted)
-            font: ui.Font.sized(12.0, theme_face(app.art, ui.FACE_REGULAR))
-            text_trim: .Cap
-        })
-        let dir_selected_style = if custom {
-            v.style(ui.Style {
-                color: .Some(pal.row_selected_text)
-                font: ui.Font.sized(12.0, theme_face(app.art, ui.FACE_REGULAR))
-                text_trim: .Cap
-            })
-        } else {
-            dir_style
-        }
-        let dot_style = v.style(ui.Style {
-            bg: .Some(pal.running_dot)
-            radius: 2.5
-        })
-        let empty_style = v.style(ui.Style {
-            color: .Some(pal.text_muted)
-            font: ui.Font.sized(14.0, theme_face(app.art, ui.FACE_REGULAR))
-        })
-        let footer_hint_style = v.style(ui.Style {
-            color: .Some(pal.text_muted)
-            font: ui.Font.sized(11.5, ui.FACE_REGULAR)
-        })
-        let footer_btn_style = v.style(ui.Style {
-            color: .Some(pal.text_secondary)
-            font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
-            radius: 5.0
-            pad: ui.Insets.xy(6.0, 3.0)
-            hover_bg: .Some(pal.row_hover_bg)
-        })
+        let divider_style = styles.divider
+        let empty_style = styles.empty
+        let footer_hint_style = styles.footer_hint
+        let footer_btn_style = styles.footer_btn
 
         // Hairline divider
         v.rect("div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: divider_style })
@@ -369,74 +341,40 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
                     align: .Center
                     justify: .Center
                 }) { mut v =>
-                    v.text("empty_txt", "No matching applications", empty_style)
+                    v.text("empty_txt", "No results", empty_style)
                 }
             } else {
-                let row_styles = RowStyles {
-                    name: name_style
-                    name_selected: name_selected_style
-                    dir: dir_style
-                    dir_selected: dir_selected_style
-                    dot: dot_style
-                }
-                let row_pad = if id is .PixelDungeon {
-                    ui.Insets { left: 36.0, right: 10.0, top: 0.0, bottom: 0.0 }
-                } else {
-                    ui.Insets.xy(10.0, 0.0)
-                }
                 for i in 0..app.state.results.len() {
                     let res = app.state.results[i]
                     let entry = app.index.apps[res.app_idx]
                     let is_sel = i == app.state.selected
-                    let is_run = !entry.bundle_id.is_empty() && app.state.running_bundle_ids.contains(entry.bundle_id)
-                    if custom {
-                        v.stack_ix(i, ui.Box {
-                            w: .Fill
-                            h: .Fixed { pt: ROW_H_PT }
-                            style: if is_sel { row_selected } else { row_normal }
-                        }) { mut v =>
-                            if is_sel && !app.art.row.is_none() {
-                                v.image("row_art", ui.Size { w: 624.0, h: ROW_H_PT }, app.art.row)
-                                v.decorative()
-                            }
-                            v.row("content", ui.Box {
-                                w: .Fill
-                                h: .Fill
-                                align: .Center
-                                gap: 12.0
-                                pad: row_pad
-                            }) { mut v =>
-                                draw_row_content(app, pal, i, is_sel, entry, is_run, row_styles, mut v)
+                    if styles.custom {
+                        v.stack_ix(i, heme_art_row_box(is_sel, styles)) { mut v =>
+                            draw_heme_row_art(is_sel, styles, mut v)
+                            v.row("content", heme_row_content_box(styles)) { mut v =>
+                                draw_row_content(app, pal, i, is_sel, entry, styles, mut v)
                             }
                         }
-                        v.on_click(.ActivateIndex(i))
                     } else {
-                        v.row_ix(i, ui.Box {
-                            w: .Fill
-                            h: .Fixed { pt: ROW_H_PT }
-                            align: .Center
-                            gap: 12.0
-                            pad: row_pad
-                            style: if is_sel { row_selected } else { row_normal }
-                        }) { mut v =>
-                            draw_row_content(app, pal, i, is_sel, entry, is_run, row_styles, mut v)
+                        v.row_ix(i, heme_row_box(is_sel, styles)) { mut v =>
+                            draw_row_content(app, pal, i, is_sel, entry, styles, mut v)
                         }
-                        v.on_click(.ActivateIndex(i))
                     }
+                    v.on_click(.ActivateIndex(i))
                 }
             }
         }
 
         // Footer divider & bar
         v.rect("div_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: divider_style })
-        v.row("footer", ui.Box {
-            w: .Fill
-            h: .Fixed { pt: FOOTER_H_PT }
-            align: .Center
-            justify: .SpaceBetween
-            pad: ui.Insets.xy(16.0, 0.0)
-        }) { mut v =>
-            v.text("hints", "↵ Open   ⌘↵ Reveal", footer_hint_style)
+        v.row("footer", heme_footer_box()) { mut v =>
+            let is_command = false
+            if app.state.selected < app.state.results.len() {
+                let selected_entry = app.index.apps[app.state.results[app.state.selected].app_idx]
+                is_command = selected_entry.kind is .Command { .. }
+            }
+            let hint = if is_command { "↵ Open" } else { "↵ Open   ⌘↵ Reveal" }
+            v.text("hints", hint, footer_hint_style)
             v.text("settings_btn", "⌘, Settings", footer_btn_style)
             v.on_click(.ToggleSettings)
         }
@@ -651,8 +589,8 @@ priv fn draw_settings_mode(
     v.col("settings_body", ui.Box {
         w: .Fill
         h: .Fill
-        gap: 18.0
-        pad: ui.Insets.xy(18.0, 18.0)
+        gap: 12.0
+        pad: ui.Insets.xy(18.0, 12.0)
     }) { mut v =>
         // Global Hotkey row
         v.row("hk_row", ui.Box {
@@ -712,16 +650,18 @@ priv fn draw_settings_mode(
                 v.text("login_t", "Launch at Login", label_style)
                 v.text("login_s", login_status_caption(app.state.login_status), sub_style)
             }
-            heme_switch(
-                mut v,
-                "login_sw",
-                "Launch at Login",
-                app.state.config.launch_at_login,
-                .ToggleLoginItem,
-                theme,
-                theme_id,
-                pal,
-            )
+            v.col("login_sw_wrap", ui.Box { w: .Fixed { pt: 76.0 }, h: .Hug }, |mut v| {
+                heme_switch(
+                    mut v,
+                    "login_sw",
+                    "Launch at Login",
+                    app.state.config.launch_at_login,
+                    .ToggleLoginItem,
+                    theme,
+                    theme_id,
+                    pal,
+                )
+            })
         }
 
         // Menu Bar Icon row
@@ -735,16 +675,18 @@ priv fn draw_settings_mode(
                 v.text("menubar_t", "Menu Bar Icon", label_style)
                 v.text("menubar_s", "Show Heme icon in the macOS menu bar", sub_style)
             }
-            heme_switch(
-                mut v,
-                "menubar_sw",
-                "Menu Bar Icon",
-                app.state.config.show_menu_bar_icon,
-                .ToggleMenuBarIcon,
-                theme,
-                theme_id,
-                pal,
-            )
+            v.col("menubar_sw_wrap", ui.Box { w: .Fixed { pt: 76.0 }, h: .Hug }, |mut v| {
+                heme_switch(
+                    mut v,
+                    "menubar_sw",
+                    "Menu Bar Icon",
+                    app.state.config.show_menu_bar_icon,
+                    .ToggleMenuBarIcon,
+                    theme,
+                    theme_id,
+                    pal,
+                )
+            })
         }
 
         // Automatic Updates row
@@ -774,16 +716,18 @@ priv fn draw_settings_mode(
                 } else {
                     v.text("upd_busy", app.state.update_button_label, sub_style)
                 }
-                heme_switch(
-                    mut v,
-                    "upd_sw",
-                    "Automatic Updates",
-                    app.state.config.auto_check_updates,
-                    .ToggleAutoCheckUpdates,
-                    theme,
-                    theme_id,
-                    pal,
-                )
+                v.col("upd_sw_wrap", ui.Box { w: .Fixed { pt: 76.0 }, h: .Hug }, |mut v| {
+                    heme_switch(
+                        mut v,
+                        "upd_sw",
+                        "Automatic Updates",
+                        app.state.config.auto_check_updates,
+                        .ToggleAutoCheckUpdates,
+                        theme,
+                        theme_id,
+                        pal,
+                    )
+                })
             }
         }
 
@@ -829,6 +773,8 @@ priv fn draw_settings_mode(
                 draw_theme_tile(mut v, .PixelDungeon, theme_id)
             }
         }
+
+        draw_extensions_settings_row(app, pal, mut v)
 
         if status_note is .Some(note) {
             v.text("st_note", note, note_style)
@@ -908,6 +854,8 @@ pub fn draw_launcher(app: LauncherApp, mut v: ui.View<LauncherMsg>) {
             .Settings { recording_hotkey, status_note } => {
                 draw_settings_mode(app, pal, recording_hotkey, status_note, mut v)
             }
+            .Extension => draw_extension_mode(app, pal, mut v)
+            .ExtensionSettings => draw_extension_settings_mode(app, pal, mut v)
         }
     }
 }
@@ -917,6 +865,9 @@ pub fn on_launcher_msg(
     move msg: LauncherMsg,
     move cmds: ui.Cmds<LauncherMsg>,
 ) -> ui.Cmds<LauncherMsg> {
+    let mark = ext_timer_mark(app.state)
+    let refocus_settings = msg is .OpenExtensionSettings || msg is .MoveNext || msg is .MovePrev || msg is .SelectExtensionRow { .. }
+    let settings_tab = msg is .ExtSettingsTab { .. }
     let actions = app.state.reduce(
         move msg,
         app.index,
@@ -928,7 +879,29 @@ pub fn on_launcher_msg(
         if act is .FocusSearch {
             cmds.focus(search_field_id())
         }
+        if act is .FocusFormField { id } {
+            cmds.focus(id)
+            ext_form_clear_focus_dirty(mut app.state)
+        }
         app.pending_actions.push(move act)
     }
+    if app.state.mode is .ExtensionSettings {
+        if settings_tab {
+            cmds.focus(ext_settings_tab_id(app.state.ext_settings.tab_stop, app.state.ext_settings.selected))
+        } else if refocus_settings && !app.state.ext_settings.rows.is_empty() {
+            cmds.focus(ext_settings_row_action_id(app.state.ext_settings.selected))
+        }
+    }
+    app.state.arm_ext_timers(mark, mut cmds)
     move cmds
+}
+
+/// Delivers a process-host message into a live scene, running on_launcher_msg and its Cmds
+/// (including extension spinner and toast timers). The caller steps/presents afterwards.
+pub fn deliver_ext_msg(
+    mut w: ui.Scene<LauncherMsg>,
+    mut app: LauncherApp,
+    move msg: LauncherMsg,
+) {
+    ui.dispatch_with(mut w, mut app, move msg, draw_launcher, on_launcher_msg)
 }

@@ -1,0 +1,25 @@
+api = 1
+id = "blood-units"
+name = "Unit Converter"
+description = "Convert length, mass, temperature and data units"
+icon = "ruler"
+runtime = "exec"
+entry = "bin/heme-units"
+build = "blood build blood_units.main --release -o bin/heme-units"
+
+[[commands]]
+id = "convert"
+title = "Convert Units"
+subtitle = "Length, mass, temperature and data"
+keyword = "unit"
+icon = "ruler"
+view = "list"
+filter = "extension"
+
+[[commands]]
+id = "hint"
+title = "Unit Converter Help"
+subtitle = "Show conversion examples"
+icon = "lightbulb"
+view = "none"
+filter = "heme"

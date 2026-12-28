@@ -57,6 +57,21 @@ jobs:
       - name: Show Blood version
         run: blood --version
 
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.5.0"
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24.24.0"
+
+      - name: Install Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: "v2.1.14"
+
       - name: Check, test, lint, and syntax-check scripts
         run: |
           set -euo pipefail
@@ -65,3 +80,12 @@ jobs:
           blood test
           blood lint
           bash -n scripts/*.sh
+
+      - name: Build extension host binary
+        run: |
+          set -euo pipefail
+          blood build heme.main --release -o build/heme
+          echo "HEME_BIN=$PWD/build/heme" >> "$GITHUB_ENV"
+
+      - name: Extension end-to-end tests
+        run: scripts/test-extensions.sh

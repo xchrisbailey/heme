@@ -1,0 +1,65 @@
+namespace heme
+
+pub struct CommandEntrySpec {
+    pub ext_id: str
+    pub ext_name: str
+    pub command_id: str
+    pub ext_dir: str
+    pub title: str
+    pub keyword: str
+    pub icon: ExtIcon
+    pub view: ViewKind
+    pub filter: FilterMode
+}
+
+pub fn AppEntry.make_command(spec: CommandEntrySpec) -> AppEntry {
+    let id = "ext:${spec.ext_id}/${spec.command_id}"
+    AppEntry {
+        id
+        name: spec.title.clone()
+        alt_name: spec.keyword.clone()
+        name_bytes: std.bytes.of_str(spec.title)
+        alt_name_bytes: std.bytes.of_str(spec.keyword)
+        name_lower: ascii_lower_str(spec.title)
+        label: spec.ext_name.clone()
+        kind: .Command {
+            ext_id: spec.ext_id.clone()
+            command_id: spec.command_id.clone()
+            ext_dir: spec.ext_dir.clone()
+            icon: spec.icon.clone()
+            keyword: spec.keyword.clone()
+            view: spec.view
+            filter: spec.filter
+        }
+    }
+}
+
+/// Joins scanned apps with commands from extensions that loaded and are switched on.
+/// Apps keep their positions; commands follow in deterministic manifest order.
+pub fn build_catalog(apps: AppIndex, scan: ExtensionScan, store: ExtensionStore) -> AppIndex {
+    let entries: Vec<AppEntry> = Vec.with_capacity(apps.apps.len())
+    for i in 0..apps.apps.len() {
+        entries.push(apps.apps[i].clone())
+    }
+    for i in 0..scan.loaded.len() {
+        let manifest = scan.loaded[i]
+        if !store.is_enabled(manifest.id, manifest.dir) {
+            continue
+        }
+        for j in 0..manifest.commands.len() {
+            let cmd = manifest.commands[j]
+            entries.push(AppEntry.make_command(CommandEntrySpec {
+                ext_id: manifest.id.clone()
+                ext_name: manifest.name.clone()
+                command_id: cmd.id.clone()
+                ext_dir: manifest.dir.clone()
+                title: cmd.title.clone()
+                keyword: cmd.keyword.clone()
+                icon: cmd.icon.clone()
+                view: cmd.view
+                filter: cmd.filter
+            }))
+        }
+    }
+    AppIndex { apps: move entries }
+}

@@ -4,6 +4,24 @@ pub const FINDER_APP_PATH: str = "/System/Library/CoreServices/Finder.app"
 pub const FINDER_BUNDLE_ID: str = "com.apple.finder"
 pub const SELF_BUNDLE_ID: str = "com.xchrisbailey.heme"
 
+pub enum EntryKind {
+    App {
+        pub path: str
+        pub resolved_path: str
+        pub bundle_id: str
+        pub mtime_ns: i64
+    }
+    Command {
+        pub ext_id: str
+        pub command_id: str
+        pub ext_dir: str
+        pub icon: ExtIcon
+        pub keyword: str
+        pub view: ViewKind
+        pub filter: FilterMode
+    }
+}
+
 pub struct AppEntry {
     pub id: str
     pub name: str
@@ -11,11 +29,8 @@ pub struct AppEntry {
     pub name_bytes: Vec<u8>
     pub alt_name_bytes: Vec<u8>
     pub name_lower: str
-    pub path: str
-    pub resolved_path: str
-    pub bundle_id: str
-    pub dir_label: str
-    pub mtime_ns: i64
+    pub label: str
+    pub kind: EntryKind
 }
 
 pub fn AppEntry.make(
@@ -39,11 +54,13 @@ pub fn AppEntry.make(
         name_bytes: std.bytes.of_str(name)
         alt_name_bytes: std.bytes.of_str(alt_name)
         name_lower: ascii_lower_str(name)
-        path: path.clone()
-        resolved_path: resolved_path.clone()
-        bundle_id: bundle_id.clone()
-        dir_label: dir_label.clone()
-        mtime_ns
+        label: dir_label.clone()
+        kind: .App {
+            path: path.clone()
+            resolved_path: resolved_path.clone()
+            bundle_id: bundle_id.clone()
+            mtime_ns
+        }
     }
 }
 
@@ -272,10 +289,15 @@ pub fn AppIndex.scan_roots(
 
     apps.sort_by { a, b =>
         let cmp = compare_str_asc(a.name_lower, b.name_lower)
-        if cmp is .Equal {
-            compare_str_asc(a.path, b.path)
-        } else {
-            cmp
+        match cmp {
+            .Equal => match a.kind {
+                .App { path: a_path, .. } => match b.kind {
+                    .App { path: b_path, .. } => compare_str_asc(a_path, b_path)
+                    .Command { .. } => .Equal
+                }
+                .Command { .. } => .Equal
+            }
+            _ => cmp
         }
     }
 
@@ -291,27 +313,37 @@ pub fn AppIndex.scan(cfg: Config) -> AppIndex needs { std.sys.Env, std.sys.Fs, M
 pub fn AppIndex.diff(old: AppIndex, next: AppIndex) -> IndexDiff {
     let old_by_id: Map<str, u64> = Map.new()
     for i in 0..old.apps.len() {
-        old_by_id.insert(old.apps[i].id.clone(), i)
+        let entry = old.apps[i]
+        if entry.kind is .App { .. } {
+            old_by_id.insert(entry.id.clone(), i)
+        }
     }
     let next_ids: Set<str> = Set.new()
     let added: Vec<str> = []
     let modified: Vec<str> = []
     for i in 0..next.apps.len() {
         let cur = next.apps[i]
-        next_ids.insert(cur.id.clone())
-        if old_by_id.get_view(cur.id) is .Some(old_i) {
-            let prev = old.apps[old_i]
-            if prev.mtime_ns != cur.mtime_ns || prev.path != cur.path {
-                modified.push(cur.path.clone())
+        if cur.kind is .App { path: cur_path, mtime_ns: cur_mtime, .. } {
+            next_ids.insert(cur.id.clone())
+            if old_by_id.get_view(cur.id) is .Some(old_i) {
+                let prev = old.apps[old_i]
+                if prev.kind is .App { path: prev_path, mtime_ns: prev_mtime, .. } {
+                    if prev_mtime != cur_mtime || prev_path != cur_path {
+                        modified.push(cur_path.clone())
+                    }
+                }
+            } else {
+                added.push(cur_path.clone())
             }
-        } else {
-            added.push(cur.path.clone())
         }
     }
     let removed: Vec<str> = []
     for i in 0..old.apps.len() {
-        if !next_ids.contains(old.apps[i].id) {
-            removed.push(old.apps[i].path.clone())
+        let entry = old.apps[i]
+        if entry.kind is .App { path, .. } {
+            if !next_ids.contains(entry.id) {
+                removed.push(path.clone())
+            }
         }
     }
     IndexDiff { added: move added, removed: move removed, modified_paths: move modified }

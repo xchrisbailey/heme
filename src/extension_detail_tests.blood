@@ -1,0 +1,748 @@
+namespace heme
+
+priv const EXT_DETAIL_CONTENT_W_PT: f32 = PANEL_WIDTH_PT - 2.0 * EXT_DETAIL_PAD_X_PT
+
+priv fn ed_cmd_entry() -> AppEntry {
+    AppEntry.make_command(CommandEntrySpec {
+        ext_id: "alpha"
+        ext_name: "Alpha Extension"
+        command_id: "detail"
+        ext_dir: "/ext/alpha"
+        title: "Issue Detail"
+        keyword: "detail"
+        icon: .Symbol("star")
+        view: .Detail
+        filter: .Heme
+    })
+}
+
+priv fn ed_app() -> LauncherApp {
+    let idx = AppIndex {
+        apps: [
+            AppEntry.make("Safari", "", "/Applications/Safari.app", "/Applications/Safari.app", "com.apple.Safari", "Applications", 2i64)
+            ed_cmd_entry()
+        ]
+    }
+    let frec = FrecencyStore.new()
+    let state = LauncherState.new(Config.default(), true, .RequiresAppBundle)
+    let ranker = Ranker.new()
+    let running: Set<str> = Set.new()
+    let _ = state.on_summon(42, true, move running, idx, mut ranker, frec, 10_000u64)
+    LauncherApp {
+        state: move state
+        index: idx
+        ranker
+        frecency: frec
+        now_s: 10_000u64
+        pending_actions: []
+    }
+}
+
+priv fn ed_reduce(mut app: LauncherApp, move msg: LauncherMsg) -> Vec<LauncherAction> {
+    app.state.reduce(move msg, app.index, mut app.ranker, mut app.frecency, app.now_s)
+}
+
+priv fn ed_token_of(actions: Vec<LauncherAction>) -> u64 {
+    let token = 0u64
+    for act in actions {
+        match act {
+            .SendExtRequest { token: t, .. } => token = t
+            .ScheduleExtQuery { token: t, .. } => token = t
+            _ => ()
+        }
+    }
+    token
+}
+
+priv fn ed_act(id: str, title: str, move effects: Option<Vec<ExtEffect>>) -> ExtAction {
+    ExtAction { id: id.clone(), title: title.clone(), effects }
+}
+
+priv fn ed_meta(label: str, value: str) -> ExtMeta {
+    ExtMeta { label: label.clone(), value: value.clone() }
+}
+
+priv fn ed_detail_data(markdown: str, move metadata: Vec<ExtMeta>, move actions: Vec<ExtAction>) -> ExtViewData {
+    .Detail { markdown: markdown.clone(), metadata, actions }
+}
+
+priv fn ed_open_detail(
+    mut app: LauncherApp,
+    markdown: str,
+    move metadata: Vec<ExtMeta>,
+    move actions: Vec<ExtAction>,
+) -> u64 {
+    let ident = ExtViewIdentity { ext_id: "alpha", command_id: "detail", title: "Issue Detail", ext_dir: "/ext/alpha" }
+    let acts = app.state.start_extension_command(ident, .Detail, .Heme, "")
+    let token = ed_token_of(acts)
+    let _ = ed_reduce(mut app, .ExtReplied {
+        token
+        reply: ExtReply { view: .Some(ed_detail_data(markdown, move metadata, move actions)), effects: [] }
+    })
+    token
+}
+
+priv fn ed_decl_text(w: ui.Scene<LauncherMsg>, id: ui.Id) -> str {
+    let .Some(node) = w.slab.v.decl.find(id) else { return "" }
+    let at = w.slab.v.decl.text_at[node].to_u64()
+    let len = w.slab.v.decl.text_len[node].to_u64()
+    std.bytes.to_str(w.slab.v.decl.bytes[at..(at + len)]) ?? ""
+}
+
+priv fn ed_realized(w: ui.Scene<LauncherMsg>, id: ui.Id) -> bool {
+    w.slab.v.decl.find(id).is_some()
+}
+
+priv fn ed_encode(w: ui.Scene<LauncherMsg>) -> ui.engine.FrameBuffers {
+    let fb = ui.engine.FrameBuffers.new()
+    fb.ensure_for(w.slab.v.decl, w.slab.shown)
+    ui.engine.encode_gpu(w.slab.v.decl, w.slab.shown, ui.tokens.Theme.Dark, mut fb)
+    fb
+}
+
+priv fn ed_drawn_texts(w: ui.Scene<LauncherMsg>) -> Vec<str> {
+    let fb = ed_encode(w)
+    let bytes = w.slab.v.decl.bytes.view_of()
+    let out: Vec<str> = []
+    for i in 0..fb.runs.len() {
+        let r = fb.runs[i]
+        if r.rgba[3] == 0u8 { continue }
+        let off = r.byte_off.to_u64()
+        let len = r.byte_len.to_u64()
+        out.push(std.text.from_utf8_lossy(bytes[off..off + len]))
+    }
+    out
+}
+
+priv fn ed_has_scrollbar(w: ui.Scene<LauncherMsg>) -> bool {
+    let fb = ed_encode(w)
+    for i in 0..fb.quads.len() {
+        let r = fb.quads[i]
+        let a = std.simd.f32x4.to_array(r.rect)
+        if a[2u64] >= 1.0 && a[2u64] <= 4.0 && a[3u64] >= 20.0 && a[0u64] > 580.0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ed_has_text(w: ui.Scene<LauncherMsg>, needle: str) -> bool {
+    let texts = ed_drawn_texts(w)
+    for i in 0..texts.len() {
+        if texts[i].contains(needle) { return true }
+    }
+    false
+}
+
+priv fn ed_step(app: LauncherApp, mut w: ui.Scene<LauncherMsg>, mut shell: ui.FakeShell) {
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, ui.OutlineText {}, draw_launcher)
+}
+
+priv fn ed_press(mut app: LauncherApp, mut w: ui.Scene<LauncherMsg>, mut shell: ui.FakeShell, key: ui.KeyIn) {
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, ui.OutlineText {}, draw_launcher)
+    w.input_with(mut app, .Key { key, mods: ui.Mods {} }, draw_launcher, on_launcher_msg)
+}
+
+test "detail draws header without query field, page, metadata and footer at settings height" {
+    let app = ed_app()
+    let meta: Vec<ExtMeta> = [
+        ed_meta("Author", "alex")
+        ed_meta("Notes", "A very long metadata value that should wrap over several lines in the right column of the detail metadata block so that scrolling reaches all of it.")
+    ]
+    let actions: Vec<ExtAction> = [ed_act("open", "Open in browser", .Some([.Open { target: "https://example.com" }]))]
+    let _ = ed_open_detail(mut app, "# Issue Body\n\nFirst paragraph with **bold** and [a link](https://example.com/link).\n", move meta, move actions)
+    assert compute_panel_height(app.state) == SETTINGS_H_PT
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, SETTINGS_H_PT)
+    let shell = ui.FakeShell {}
+    ed_step(app, mut w, mut shell)
+    let root = ui.key("root")
+    let header = root.child("search_bar")
+    assert ed_realized(w, header.child("ext_title"))
+    assert !ed_realized(w, header.child("query"))
+    assert ed_decl_text(w, header.child("ext_title")) == "Issue Detail"
+    assert ed_realized(w, root.child("footer").child("hints"))
+    assert ed_has_text(w, "Issue Body")
+    assert ed_has_text(w, "First paragraph")
+}
+
+
+priv fn ed_send_key(mut app: LauncherApp, mut w: ui.Scene<LauncherMsg>, key: ui.KeyIn, mods: ui.Mods) {
+    w.input_with(mut app, ui.Input.Key { key, mods }, draw_launcher, on_launcher_msg)
+}
+
+priv fn ed_send_wheel(mut app: LauncherApp, mut w: ui.Scene<LauncherMsg>, dy: f32) {
+    w.input_with(mut app, ui.Input.Wheel { x: 120.0, y: 120.0, dy }, draw_launcher, on_launcher_msg)
+}
+
+priv fn ed_detail_scroll(app: LauncherApp) -> f32 {
+    ext_detail_scroll_of(app.state.ext_views.views[0u64])
+}
+
+priv fn ed_builds(app: LauncherApp) -> u64 {
+    ext_detail_layout_builds(app.state.ext_views.views[0u64])
+}
+
+priv fn ed_parse_count(app: LauncherApp) -> u64 {
+    app.state.ext_views.views[0u64].detail_parse_count
+}
+
+priv fn ed_total_height(view: ExtensionView) -> f32 {
+    if view.detail_cache == 0u64 { return 0.0 }
+    std.hot.with_box<ExtDetailCache, f32>(view.detail_cache, |cache| cache.layout.total_height)
+}
+
+test "detail scrolls by keys and wheel with clamping, keeps cache and scrolls metadata with page" {
+    let md = ""
+    for i in 0..40u64 {
+        md.push("Paragraph number ${i} with enough ordinary words to wrap across a couple of lines in the detail page so the page is taller than the viewport.\n\n")
+    }
+    let meta: Vec<ExtMeta> = [
+        ed_meta("Author", "alex")
+        ed_meta("Notes", "A very long metadata value that should wrap over several lines in the right column of the detail metadata block so that scrolling reaches every part of it cleanly.")
+    ]
+    let app = ed_app()
+    let _ = ed_open_detail(mut app, md, move meta, [])
+    assert compute_panel_height(app.state) == SETTINGS_H_PT
+    assert ed_parse_count(app) == 1u64
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, SETTINGS_H_PT)
+    let shell = ui.FakeShell {}
+    ed_step(app, mut w, mut shell)
+    assert ed_builds(app) == 1u64
+    assert ed_detail_scroll(app) == 0.0
+    assert ed_has_text(w, "Paragraph number 0")
+    assert !ed_has_text(w, "Author")
+    let max_s = ed_total_height(app.state.ext_views.views[0u64]) - EXT_DETAIL_VIEWPORT_H_PT
+    assert max_s > 300.0
+
+    ed_send_key(mut app, mut w, .Down, ui.Mods {})
+    assert ed_detail_scroll(app) == EXT_DETAIL_STEP_PT
+    ed_send_key(mut app, mut w, .Up, ui.Mods {})
+    assert ed_detail_scroll(app) == 0.0
+    ed_send_key(mut app, mut w, .Up, ui.Mods {})
+    assert ed_detail_scroll(app) == 0.0
+    ed_send_key(mut app, mut w, .PageDown, ui.Mods {})
+    assert ed_detail_scroll(app) == EXT_DETAIL_PAGE_PT
+    ed_send_key(mut app, mut w, .PageUp, ui.Mods {})
+    assert ed_detail_scroll(app) == 0.0
+    ed_send_key(mut app, mut w, .Space, ui.Mods {})
+    assert ed_detail_scroll(app) == EXT_DETAIL_PAGE_PT
+    ed_send_key(mut app, mut w, .Space, ui.Mods { shift: true })
+    assert ed_detail_scroll(app) == 0.0
+    ed_send_key(mut app, mut w, .End, ui.Mods {})
+    assert ed_detail_scroll(app) == max_s
+    ed_send_key(mut app, mut w, .Home, ui.Mods {})
+    assert ed_detail_scroll(app) == 0.0
+    ed_send_key(mut app, mut w, .Down, ui.Mods { cmd: true })
+    assert ed_detail_scroll(app) == max_s
+    ed_send_key(mut app, mut w, .Up, ui.Mods { cmd: true })
+    assert ed_detail_scroll(app) == 0.0
+
+    ed_send_wheel(mut app, mut w, 13.5)
+    assert ed_detail_scroll(app) == 13.5
+    ed_send_wheel(mut app, mut w, -100.0)
+    assert ed_detail_scroll(app) == 0.0
+    ed_send_wheel(mut app, mut w, 1_000_000.0)
+    assert ed_detail_scroll(app) == max_s
+
+    ed_step(app, mut w, mut shell)
+    assert ed_has_text(w, "Author")
+    assert ed_has_text(w, "alex")
+    assert ed_has_text(w, "metadata")
+    assert ed_detail_scroll(app) == max_s
+    assert ed_builds(app) == 1u64
+    assert ed_parse_count(app) == 1u64
+
+    // Metadata wraps: adding the long metadata increases the content height by several lines.
+    let app2 = ed_app()
+    let _ = ed_open_detail(mut app2, md, [], [])
+    let w2 = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, SETTINGS_H_PT)
+    ed_step(app2, mut w2, mut shell)
+    let h_plain = ed_total_height(app2.state.ext_views.views[0u64])
+    assert ed_total_height(app.state.ext_views.views[0u64]) > h_plain + 40.0
+}
+
+test "detail cache survives theme and resize, rebuilds layout on width and scale, parses once" {
+    let md = ""
+    for i in 0..30u64 {
+        md.push("Cache paragraph ${i} with some words so the page is taller than the viewport and scrollable.\n\n")
+    }
+    let app = ed_app()
+    let _ = ed_open_detail(mut app, md, [], [])
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, SETTINGS_H_PT)
+    let shell = ui.FakeShell {}
+    ed_step(app, mut w, mut shell)
+    assert ed_parse_count(app) == 1u64
+    assert ed_builds(app) == 1u64
+    ed_send_wheel(mut app, mut w, 120.0)
+    assert ed_detail_scroll(app) == 120.0
+
+    // Theme change only changes colors.
+    let _ = ed_reduce(mut app, .SelectTheme(2u64))
+    assert app.state.effective_theme is .Light
+    ed_step(app, mut w, mut shell)
+    assert ed_parse_count(app) == 1u64
+    assert ed_builds(app) == 1u64
+    assert ed_detail_scroll(app) == 120.0
+
+    // Scale key: same width/scale reuses layout; a new scale rebuilds layout only.
+    let v = ui.View.new<LauncherMsg>(16u64, EXT_DETAIL_CONTENT_W_PT, 100.0)
+    ext_detail_ensure_layout(app.state.ext_views.views[0u64], EXT_DETAIL_CONTENT_W_PT, 1.25, mut v)
+    assert ed_builds(app) == 2u64
+    ext_detail_ensure_layout(app.state.ext_views.views[0u64], EXT_DETAIL_CONTENT_W_PT, 1.25, mut v)
+    assert ed_builds(app) == 2u64
+    ext_detail_ensure_layout(app.state.ext_views.views[0u64], EXT_DETAIL_CONTENT_W_PT, 1.0, mut v)
+    assert ed_builds(app) == 3u64
+    assert ed_parse_count(app) == 1u64
+
+    // Width resize rebuilds layout once without reparsing; scroll stays clamped.
+    w.input_with(mut app, ui.Input.Resize { width: 560.0, height: SETTINGS_H_PT }, draw_launcher, on_launcher_msg)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, ui.OutlineText {}, draw_launcher)
+    assert ed_builds(app) == 4u64
+    assert ed_parse_count(app) == 1u64
+    let new_max = ed_total_height(app.state.ext_views.views[0u64]) - EXT_DETAIL_VIEWPORT_H_PT
+    let want_scroll = if 120.0 > new_max { new_max } else { 120.0 }
+    assert ed_detail_scroll(app) == want_scroll
+}
+
+priv fn ed_menu_selected(app: LauncherApp) -> u64 {
+    match app.state.ext_views.views[0u64].menu {
+        .Some(m) => m.selected
+        .None => 0u64
+    }
+}
+
+priv fn ed_has_pending_open(app: LauncherApp, target: str) -> bool {
+    for i in 0..app.pending_actions.len() {
+        if app.pending_actions[i] is .OpenTarget { target: url } {
+            if url == target { return true }
+        }
+    }
+    false
+}
+
+priv fn ed_pending_request(app: LauncherApp) -> Option<ExtRequest> {
+    for i in 0..app.pending_actions.len() {
+        match app.pending_actions[i] {
+            .SendExtRequest { req, .. } => return .Some(req.clone())
+            _ => ()
+        }
+    }
+    .None
+}
+
+test "detail Enter runs actions, opens one link directly, or opens the action/link menu" {
+    // Enter runs the first action; a local toast effect is shown and expires on the timer.
+    let app = ed_app()
+    let toast_effects: Vec<ExtEffect> = [.Toast { message: "Pong", tone: .Success }]
+    let actions: Vec<ExtAction> = [ed_act("ping", "Ping", .Some(toast_effects))]
+    let _ = ed_open_detail(mut app, "# Actions\n\nBody text.\n", [], move actions)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, SETTINGS_H_PT)
+    let shell = ui.FakeShell {}
+    ed_step(app, mut w, mut shell)
+    ed_send_key(mut app, mut w, .Enter, ui.Mods {})
+    assert app.state.ext_views.views[0u64].toast is .Some { .. }
+    ed_step(app, mut w, mut shell)
+    let footer = ui.key("root").child("footer")
+    assert ed_decl_text(w, footer.child("footer_right").child("toast")) == "Pong"
+    w.input_with(mut app, ui.Input.Tick { now_ns: 3_100_000_000u64 }, draw_launcher, on_launcher_msg)
+    ed_step(app, mut w, mut shell)
+    assert app.state.ext_views.views[0u64].toast is .None
+
+    // Menu lists reply actions first, then document links; moving and Enter opens the link.
+    let app2 = ed_app()
+    let actions2: Vec<ExtAction> = [ed_act("first", "First Action", .None)]
+    let _ = ed_open_detail(
+        mut app2,
+        "# Doc\n\nLinks [One](https://one.example) and [Two](mailto:two@example) and [Dup](https://one.example).\n",
+        [],
+        move actions2,
+    )
+    let w2 = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, SETTINGS_H_PT)
+    ed_step(app2, mut w2, mut shell)
+    ed_send_key(mut app2, mut w2, .Char { ch: 107u32 }, ui.Mods { cmd: true })
+    ed_step(app2, mut w2, mut shell)
+    assert app2.state.ext_views.views[0u64].menu is .Some { .. }
+    assert ed_menu_selected(app2) == 0u64
+    assert ext_detail_link_count(app2.state.ext_views.views[0u64]) == 2u64
+    let menu = ui.key("root").child("ext_body").child("menu_overlay").child("menu_place").child("action_menu")
+    assert ed_decl_text(w2, menu.index(0u64).child("menu_txt")) == "First Action"
+    assert ed_decl_text(w2, menu.index(1u64).child("menu_txt")) == "Open One"
+    assert ed_decl_text(w2, menu.index(2u64).child("menu_txt")) == "Open Two"
+    ed_send_key(mut app2, mut w2, .Down, ui.Mods {})
+    ed_send_key(mut app2, mut w2, .Down, ui.Mods {})
+    assert ed_menu_selected(app2) == 2u64
+    ed_send_key(mut app2, mut w2, .Enter, ui.Mods {})
+    assert app2.state.mode is .Search && app2.state.ext_views.views.is_empty()
+    assert ed_has_pending_open(app2, "mailto:two@example")
+
+    // No actions and one link: Enter opens it directly.
+    let app3 = ed_app()
+    let _ = ed_open_detail(mut app3, "Only [Only Link](https://only.example) here.\n", [], [])
+    let w3 = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, SETTINGS_H_PT)
+    ed_step(app3, mut w3, mut shell)
+    ed_send_key(mut app3, mut w3, .Enter, ui.Mods {})
+    assert app3.state.mode is .Search && app3.state.ext_views.views.is_empty()
+    assert ed_has_pending_open(app3, "https://only.example")
+
+    // No actions and several links: Enter opens the menu; Escape closes it.
+    let app4 = ed_app()
+    let _ = ed_open_detail(mut app4, "[A](https://a.example) and [B](https://b.example)\n", [], [])
+    let w4 = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, SETTINGS_H_PT)
+    ed_step(app4, mut w4, mut shell)
+    ed_send_key(mut app4, mut w4, .Enter, ui.Mods {})
+    assert app4.state.ext_views.views[0u64].menu is .Some { .. }
+    assert ed_menu_selected(app4) == 0u64
+    assert !ed_has_pending_open(app4, "https://a.example")
+    ed_send_key(mut app4, mut w4, .Escape, ui.Mods {})
+    assert app4.state.ext_views.views[0u64].menu is .None
+    assert app4.state.mode is .Extension
+
+    // Action without effects sends an action request and keeps the page readable while loading.
+    let app5 = ed_app()
+    let actions5: Vec<ExtAction> = [ed_act("refresh", "Refresh", .None)]
+    let _ = ed_open_detail(mut app5, "# Reloadable\n\nStill readable.\n", [], move actions5)
+    let w5 = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, SETTINGS_H_PT)
+    ed_step(app5, mut w5, mut shell)
+    ed_send_key(mut app5, mut w5, .Enter, ui.Mods {})
+    assert app5.state.ext_views.views[0u64].status is .Loading
+    assert app5.state.ext_views.views[0u64].body is .Some { .. }
+    let req_opt = ed_pending_request(app5)
+    assert req_opt is .Some { .. }
+    if req_opt is .Some(req) {
+        match req {
+            .Action { action, item, .. } => {
+                assert action == "refresh"
+                assert item is .None
+            }
+            _ => assert false
+        }
+    }
+    ed_step(app5, mut w5, mut shell)
+    assert ed_has_text(w5, "Still readable")
+
+    // Links in the menu are capped at 20.
+    let app6 = ed_app()
+    let links_md = ""
+    for i in 0..25u64 {
+        links_md.push("[L${i}](https://e.example/${i}) ")
+    }
+    let _ = ed_open_detail(mut app6, links_md, [], [])
+    ed_step(app6, mut w, mut shell)
+    assert ext_detail_link_count(app6.state.ext_views.views[0u64]) == 20u64
+    assert target_action_count(app6.state.ext_views.views[0u64]) == 20u64
+    // The cap is for the menu only: links past the 20th are still clickable.
+    assert ext_detail_link_action_at(app6.state.ext_views.views[0u64], 20u64) is .Some { .. }
+    assert target_action_at(app6.state.ext_views.views[0u64], 20u64) is .Some { .. }
+    assert target_action_at(app6.state.ext_views.views[0u64], 24u64) is .Some { .. }
+}
+
+
+priv fn ed_push_detail() -> ExtReply {
+    let child_md = "# Child Page\n\nChild body text.\n\n"
+    for i in 0..30u64 {
+        child_md.push("Child paragraph ${i} with words to make the pushed detail page scrollable too.\n\n")
+    }
+    ExtReply {
+        view: .None
+        effects: [.Push { view: std.Box.new(.Detail { markdown: child_md, metadata: [], actions: [] }) }]
+    }
+}
+
+priv fn ed_has_action_kind(actions: Vec<LauncherAction>, kind: str) -> bool {
+    for act in actions {
+        if kind == "resize" && act is .ResizePanel { .. } { return true }
+        if kind == "focus" && act is .FocusSearch { return true }
+        if kind == "send" && act is .SendExtRequest { .. } { return true }
+    }
+    false
+}
+
+test "detail reuses loading, failed, retry and keeps the page readable" {
+    let app = ed_app()
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, SETTINGS_H_PT)
+    let shell = ui.FakeShell {}
+    deliver_ext_msg(mut w, mut app, .QueryChanged("detail"))
+    deliver_ext_msg(mut w, mut app, .ActivateSelected)
+    assert app.state.mode is .Extension
+    assert app.state.ext_views.views[0u64].view_kind is .Detail
+    assert app.state.ext_views.views[0u64].body is .None
+    assert app.state.ext_views.views[0u64].status is .Loading
+    assert compute_panel_height(app.state) == SETTINGS_H_PT
+    ed_step(app, mut w, mut shell)
+    let root = ui.key("root")
+    let detail = root.child("ext_body").child("ext_detail")
+    assert !ed_realized(w, detail.child("ext_loading"))
+    w.input_with(mut app, ui.Input.Tick { now_ns: 300_000_001u64 }, draw_launcher, on_launcher_msg)
+    ed_step(app, mut w, mut shell)
+    assert app.state.ext_views.views[0u64].show_spinner
+    assert ed_realized(w, detail.child("ext_loading").child("ext_spin"))
+    let token = app.state.ext_views.views[0u64].token
+    deliver_ext_msg(mut w, mut app, .ExtFailed { token, reason: "detail crashed", log_tail: "stderr detail tail" })
+    ed_step(app, mut w, mut shell)
+    let failed = detail.child("ext_failed")
+    assert ed_realized(w, failed)
+    assert std.text.contains(ed_decl_text(w, failed.child("err_msg")), "detail crashed")
+    assert std.text.contains(ed_decl_text(w, failed.child("err_log")), "stderr detail tail")
+    assert ed_realized(w, failed.child("err_actions").child("retry_btn"))
+    assert ed_realized(w, failed.child("err_actions").child("log_btn"))
+
+    // Failed with a body keeps the page readable and puts the error in the footer.
+    let app2 = ed_app()
+    let body_actions: Vec<ExtAction> = [ed_act("refresh", "Refresh", .None)]
+    let _ = ed_open_detail(mut app2, "# Readable\n\nPage text survives failure.", [], move body_actions)
+    let w2 = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, SETTINGS_H_PT)
+    ed_step(app2, mut w2, mut shell)
+    assert ed_has_text(w2, "Readable")
+    let token2 = app2.state.ext_views.views[0u64].token
+    deliver_ext_msg(mut w2, mut app2, .ExtFailed { token: token2, reason: "refresh failed", log_tail: "tail" })
+    ed_step(app2, mut w2, mut shell)
+    assert ed_has_text(w2, "Readable")
+    let footer = ui.key("root").child("footer")
+    assert ed_decl_text(w2, footer.child("footer_error")) == "refresh failed"
+    assert ed_realized(w2, footer.child("retry_btn"))
+    assert ed_realized(w2, footer.child("log_btn"))
+    assert !ed_realized(w2, footer.child("hints"))
+
+    // Cmd+R retries and keeps the page readable while loading.
+    ed_send_key(mut app2, mut w2, .Char { ch: 114u32 }, ui.Mods { cmd: true })
+    assert app2.state.ext_views.views[0u64].status is .Loading
+    assert app2.state.ext_views.views[0u64].body is .Some { .. }
+    let req_opt = ed_pending_request(app2)
+    if req_opt is .Some(req) {
+        match req {
+            .Open { command, .. } => assert command == "detail"
+            _ => assert false
+        }
+    } else { assert false }
+    ed_step(app2, mut w2, mut shell)
+    assert ed_has_text(w2, "Readable")
+    w2.input_with(mut app2, ui.Input.Tick { now_ns: 400_000_000u64 }, draw_launcher, on_launcher_msg)
+    ed_step(app2, mut w2, mut shell)
+    assert app2.state.ext_views.views[0u64].show_spinner
+    assert ed_realized(w2, footer.child("footer_right").child("ext_prog"))
+}
+
+test "detail reload keeps or clamps position, push and pop keeps position, and Escape returns to search" {
+    let md = ""
+    for i in 0..50u64 {
+        md.push("Reload paragraph ${i} with enough words to make a scrollable page in the detail view.\n\n")
+    }
+    let app = ed_app()
+    let _ = ed_open_detail(mut app, md, [], [])
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, SETTINGS_H_PT)
+    let shell = ui.FakeShell {}
+    ed_step(app, mut w, mut shell)
+    ed_send_wheel(mut app, mut w, 300.0)
+    assert ed_detail_scroll(app) == 300.0
+    let parent_token = app.state.ext_views.views[0u64].token
+
+    // Pushing a child starts at the top; popping back keeps the parent position and cache.
+    let _ = ed_reduce(mut app, .ExtReplied { token: parent_token, reply: ed_push_detail() })
+    assert app.state.ext_views.views.len() == 2u64
+    ed_step(app, mut w, mut shell)
+    assert ed_has_text(w, "Child")
+    assert ext_detail_scroll_of(app.state.ext_views.views[1u64]) == 0.0
+    assert ext_detail_scroll_of(app.state.ext_views.views[0u64]) == 300.0
+    ed_send_wheel(mut app, mut w, 90.0)
+    assert ext_detail_scroll_of(app.state.ext_views.views[1u64]) == 90.0
+    ed_send_key(mut app, mut w, .Escape, ui.Mods {})
+    assert app.state.ext_views.views.len() == 1u64
+    assert app.state.mode is .Extension
+    assert ed_detail_scroll(app) == 300.0
+    let parent_builds = ed_builds(app)
+    let parent_parses = ed_parse_count(app)
+    ed_step(app, mut w, mut shell)
+    assert ed_builds(app) == parent_builds
+    assert ed_parse_count(app) == parent_parses
+    assert ed_has_text(w, "Reload paragraph")
+
+    // Reloading the same view keeps scroll when the new page still has room.
+    let parent_token2 = app.state.ext_views.views[0u64].token
+    let long_reply = ExtReply { view: .Some(.Detail { markdown: md.clone(), metadata: [], actions: [] }), effects: [] }
+    let _ = ed_reduce(mut app, .ExtReplied { token: parent_token2, reply: long_reply })
+    ed_step(app, mut w, mut shell)
+    assert ed_parse_count(app) == 2u64
+    assert ed_detail_scroll(app) == 300.0
+    assert ed_builds(app) == parent_builds + 1u64
+
+    // Reloading with a shorter page clamps scroll to the new maximum.
+    let parent_token3 = app.state.ext_views.views[0u64].token
+    let short_reply = ExtReply { view: .Some(.Detail { markdown: "# Tiny\n\nShort.", metadata: [], actions: [] }), effects: [] }
+    let _ = ed_reduce(mut app, .ExtReplied { token: parent_token3, reply: short_reply })
+    ed_step(app, mut w, mut shell)
+    let short_max = ed_total_height(app.state.ext_views.views[0u64]) - EXT_DETAIL_VIEWPORT_H_PT
+    assert short_max <= 0.0
+    assert ed_detail_scroll(app) == 0.0
+    assert ed_parse_count(app) == 3u64
+    assert !ed_has_scrollbar(w)
+
+    // Escape at the root returns to search like the list view.
+    app.pending_actions.clear()
+    ed_send_key(mut app, mut w, .Escape, ui.Mods {})
+    assert app.state.mode is .Search
+    assert app.state.ext_views.views.is_empty()
+    let with_resize = ed_has_action_kind(app.pending_actions, "resize")
+    let with_focus = ed_has_action_kind(app.pending_actions, "focus")
+    assert with_resize && with_focus
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ed_scroll_key_warm(
+    mut app: LauncherApp,
+    mut w: ui.Scene<LauncherMsg>,
+    mut shell: ui.FakeShell,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+) {
+    w.input_with(mut app, ui.Input.Key { key, mods }, draw_launcher, on_launcher_msg)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, ui.OutlineText {}, draw_launcher)
+}
+
+test "detail 200KB page scrolls by keys with no new parse or layout and zero allocations per warm frame" {
+    let unit = "## Section heading\n\nParagraph with **bold** and *italic* words, a [link](https://example.com/page) and enough ordinary English prose to wrap across the detail pane width while scrolling.\n\n- first list item with text\n- second list item with code\n\n| Name | Value |\n|---|---|\n| alpha | 12 |\n| beta | 345 |\n\n"
+    let copies = 200_000u64 / unit.len() + 1u64
+    let md = std.text.repeat(unit, copies)
+    assert md.len() > 200_000u64
+    let meta: Vec<ExtMeta> = [ed_meta("Author", "alex")]
+    let app = ed_app()
+    let _ = ed_open_detail(mut app, md, move meta, [])
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, SETTINGS_H_PT)
+    let shell = ui.FakeShell {}
+    ed_step(app, mut w, mut shell)
+    ed_step(app, mut w, mut shell)
+    assert ed_parse_count(app) == 1u64
+    assert ed_builds(app) == 1u64
+    let max_s = ed_total_height(app.state.ext_views.views[0u64]) - EXT_DETAIL_VIEWPORT_H_PT
+    assert max_s > EXT_DETAIL_PAGE_PT * 20.0
+
+    // Warm pass: scroll all the way down and back up so node/byte buffer capacity is high-water.
+    while ed_detail_scroll(app) < max_s - 0.01 {
+        ed_send_key(mut app, mut w, .PageDown, ui.Mods {})
+        w.invalidate()
+        let _ = w.step_outline_with(app, mut shell, ui.OutlineText {}, draw_launcher)
+    }
+    ed_send_key(mut app, mut w, .End, ui.Mods {})
+    ed_send_key(mut app, mut w, .Home, ui.Mods {})
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, ui.OutlineText {}, draw_launcher)
+    assert ed_detail_scroll(app) == 0.0
+    assert ed_parse_count(app) == 1u64
+    assert ed_builds(app) == 1u64
+
+    // Measured pass: each key + drawn frame allocates nothing on a warm scene.
+    let steps = 0u64
+    while ed_detail_scroll(app) < max_s - 0.01 {
+        ed_scroll_key_warm(mut app, mut w, mut shell, .PageDown, ui.Mods {})
+        steps = steps + 1u64
+        assert steps < 2000u64
+    }
+    assert ed_detail_scroll(app) == max_s
+    ed_scroll_key_warm(mut app, mut w, mut shell, .Up, ui.Mods {})
+    ed_scroll_key_warm(mut app, mut w, mut shell, .Down, ui.Mods {})
+    ed_scroll_key_warm(mut app, mut w, mut shell, .End, ui.Mods {})
+    ed_scroll_key_warm(mut app, mut w, mut shell, .Home, ui.Mods {})
+    assert ed_detail_scroll(app) == 0.0
+    assert ed_parse_count(app) == 1u64
+    assert ed_builds(app) == 1u64
+}
+
+test "detail links are clickable over the painted text" {
+    let app = ed_app()
+    let _ = ed_open_detail(mut app, "# Links\n\nClick [Here](https://click.example/page) now.\n", [], [])
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, SETTINGS_H_PT)
+    let shell = ui.FakeShell {}
+    ed_step(app, mut w, mut shell)
+    let fb = ed_encode(w)
+    let bytes = w.slab.v.decl.bytes.view_of()
+    let hit_x: f32 = -1.0
+    let hit_y: f32 = -1.0
+    for i in 0..fb.runs.len() {
+        let r = fb.runs[i]
+        if r.rgba[3] == 0u8 { continue }
+        let off = r.byte_off.to_u64()
+        let len = r.byte_len.to_u64()
+        let txt = std.text.from_utf8_lossy(bytes[off..off + len])
+        if txt == "Here" {
+            let rect = std.simd.f32x4.to_array(r.rect)
+            hit_x = rect[0u64] + rect[2u64] * 0.5
+            hit_y = rect[1u64] + rect[3u64] * 0.5
+        }
+    }
+    assert hit_x > 0.0 && hit_y > 0.0
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, ui.OutlineText {}, draw_launcher)
+    w.input_with(mut app, .Move { x: hit_x, y: hit_y }, draw_launcher, on_launcher_msg)
+    w.input_with(mut app, .Down { x: hit_x, y: hit_y }, draw_launcher, on_launcher_msg)
+    w.input_with(mut app, .Up { x: hit_x, y: hit_y }, draw_launcher, on_launcher_msg)
+    assert ed_has_pending_open(app, "https://click.example/page")
+    assert app.state.mode is .Search
+}
+
+test "detail links past the menu cap stay clickable and form bodies drop the cache" {
+    let md = "# Links\n\n"
+    for i in 0..21u64 {
+        md.push("[L${i}](https://e.example/${i}) ")
+    }
+    let app = ed_app()
+    let _ = ed_open_detail(mut app, md, [], [])
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, SETTINGS_H_PT)
+    let shell = ui.FakeShell {}
+    ed_step(app, mut w, mut shell)
+    let fb = ed_encode(w)
+    let bytes = w.slab.v.decl.bytes.view_of()
+    let hit_x: f32 = -1.0
+    let hit_y: f32 = -1.0
+    for i in 0..fb.runs.len() {
+        let r = fb.runs[i]
+        if r.rgba[3] == 0u8 { continue }
+        let off = r.byte_off.to_u64()
+        let len = r.byte_len.to_u64()
+        let txt = std.text.from_utf8_lossy(bytes[off..off + len])
+        if txt == "L20" {
+            let rect = std.simd.f32x4.to_array(r.rect)
+            hit_x = rect[0u64] + rect[2u64] * 0.5
+            hit_y = rect[1u64] + rect[3u64] * 0.5
+        }
+    }
+    assert hit_x > 0.0 && hit_y > 0.0
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, ui.OutlineText {}, draw_launcher)
+    w.input_with(mut app, .Move { x: hit_x, y: hit_y }, draw_launcher, on_launcher_msg)
+    w.input_with(mut app, .Down { x: hit_x, y: hit_y }, draw_launcher, on_launcher_msg)
+    w.input_with(mut app, .Up { x: hit_x, y: hit_y }, draw_launcher, on_launcher_msg)
+    assert ed_has_pending_open(app, "https://e.example/20")
+
+    let app2 = ed_app()
+    let _ = ed_open_detail(mut app2, "# Body\n\nText.", [], [])
+    ed_step(app2, mut w, mut shell)
+    assert app2.state.ext_views.views[0u64].detail_cache != 0u64
+    app2.state.ext_views.views[0u64].set_body(.Form { id: "f", fields: [], submit_title: "Save" })
+    assert app2.state.ext_views.views[0u64].detail_cache == 0u64
+    assert app2.state.ext_views.views[0u64].detail_doc is .None
+}
+
+priv fn ext_detail_scroll_of(view: ExtensionView) -> f32 {
+    if view.detail_cache == 0u64 { return 0.0 }
+    std.hot.with_box<ExtDetailCache, f32>(view.detail_cache, |cache| ext_detail_clamp_scroll(cache))
+}
+
+priv fn ext_detail_layout_builds(view: ExtensionView) -> u64 {
+    if view.detail_cache == 0u64 { return 0u64 }
+    std.hot.with_box<ExtDetailCache, u64>(view.detail_cache, |cache| cache.layout_builds)
+}
+
+priv fn ext_detail_ensure_layout(
+    view: ExtensionView,
+    width: f32,
+    scale: f32,
+    mut v: ui.View<LauncherMsg>,
+) {
+    if view.detail_cache == 0u64 { return }
+    std.hot.with_box_mut<ExtDetailCache, ()>(view.detail_cache, |mut cache| {
+        ext_detail_build_layout(mut cache, view, width, scale, mut v)
+    })
+}

@@ -109,10 +109,12 @@ pub struct HemePalette {
     pub accent: ui.Color
     pub pill_bg: ui.Color
     pub pill_text: ui.Color
+    pub code_bg: ui.Color
     pub field_bg: ui.Color
     pub on_accent: ui.Color
     pub control_off: ui.Color
     pub danger: ui.Color
+    pub success: ui.Color
     pub panel_border_w: f32
     pub row_selected_text: ui.Color
 }
@@ -133,10 +135,12 @@ priv fn glass_palette(theme: ui.tokens.Theme) -> HemePalette {
             accent: ui.Color.srgb(0u8, 122u8, 255u8, 1.0)
             pill_bg: ui.Color.srgb(0u8, 0u8, 0u8, 0.06)
             pill_text: ui.Color.srgb(60u8, 60u8, 67u8, 0.72)
+            code_bg: ui.Color.srgb(0u8, 0u8, 0u8, 0.045)
             field_bg: ui.Color.clear()
             on_accent: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
             control_off: ui.Color.srgb(0u8, 0u8, 0u8, 0.06)
-            danger: ui.Color.srgb(255u8, 69u8, 58u8, 1.0)
+            danger: ui.Color.srgb(235u8, 76u8, 66u8, 1.0)
+            success: ui.Color.srgb(48u8, 185u8, 96u8, 1.0)
             panel_border_w: 1.0
             row_selected_text: ui.Color.srgb(22u8, 22u8, 26u8, 0.96)
         }
@@ -155,10 +159,12 @@ priv fn glass_palette(theme: ui.tokens.Theme) -> HemePalette {
             accent: ui.Color.srgb(10u8, 132u8, 255u8, 1.0)
             pill_bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.08)
             pill_text: ui.Color.srgb(220u8, 220u8, 230u8, 0.68)
+            code_bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.008)
             field_bg: ui.Color.clear()
             on_accent: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
             control_off: ui.Color.srgb(255u8, 255u8, 255u8, 0.08)
-            danger: ui.Color.srgb(255u8, 69u8, 58u8, 1.0)
+            danger: ui.Color.srgb(235u8, 76u8, 66u8, 1.0)
+            success: ui.Color.srgb(48u8, 185u8, 96u8, 1.0)
             panel_border_w: 1.0
             row_selected_text: ui.Color.srgb(245u8, 245u8, 248u8, 0.96)
         }
@@ -182,10 +188,12 @@ pub fn palette_for(id: ThemeId, base: ui.tokens.Theme) -> HemePalette {
             accent: ui.Color.srgb(226u8, 24u8, 52u8, 1.0)
             pill_bg: ui.Color.srgb(255u8, 60u8, 78u8, 0.08)
             pill_text: ui.Color.srgb(255u8, 201u8, 198u8, 1.0)
+            code_bg: ui.Color.srgb(255u8, 60u8, 78u8, 0.08)
             field_bg: ui.Color.clear()
             on_accent: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
             control_off: ui.Color.srgb(255u8, 120u8, 130u8, 0.24)
             danger: ui.Color.srgb(255u8, 120u8, 96u8, 1.0)
+            success: ui.Color.srgb(118u8, 224u8, 146u8, 1.0)
             panel_border_w: 1.5
             row_selected_text: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
         }
@@ -203,10 +211,12 @@ pub fn palette_for(id: ThemeId, base: ui.tokens.Theme) -> HemePalette {
             accent: ui.Color.srgb(214u8, 32u8, 142u8, 1.0)
             pill_bg: ui.Color.srgb(140u8, 110u8, 255u8, 0.11)
             pill_text: ui.Color.srgb(111u8, 245u8, 255u8, 1.0)
+            code_bg: ui.Color.srgb(140u8, 110u8, 255u8, 0.11)
             field_bg: ui.Color.clear()
             on_accent: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
             control_off: ui.Color.srgb(140u8, 110u8, 255u8, 0.30)
             danger: ui.Color.srgb(255u8, 107u8, 129u8, 1.0)
+            success: ui.Color.srgb(96u8, 240u8, 170u8, 1.0)
             panel_border_w: 1.5
             row_selected_text: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
         }
@@ -224,10 +234,12 @@ pub fn palette_for(id: ThemeId, base: ui.tokens.Theme) -> HemePalette {
             accent: ui.Color.srgb(76u8, 120u8, 50u8, 1.0)
             pill_bg: ui.Color.srgb(110u8, 145u8, 80u8, 0.14)
             pill_text: ui.Color.srgb(70u8, 88u8, 52u8, 1.0)
+            code_bg: ui.Color.srgb(110u8, 145u8, 80u8, 0.14)
             field_bg: ui.Color.clear()
             on_accent: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
             control_off: ui.Color.srgb(110u8, 125u8, 90u8, 0.34)
             danger: ui.Color.srgb(176u8, 58u8, 40u8, 1.0)
+            success: ui.Color.srgb(62u8, 112u8, 38u8, 1.0)
             panel_border_w: 2.0
             row_selected_text: ui.Color.srgb(36u8, 48u8, 28u8, 1.0)
         }
@@ -245,10 +257,12 @@ pub fn palette_for(id: ThemeId, base: ui.tokens.Theme) -> HemePalette {
             accent: ui.Color.srgb(58u8, 92u8, 214u8, 1.0)
             pill_bg: ui.Color.srgb(10u8, 16u8, 60u8, 0.70)
             pill_text: ui.Color.srgb(255u8, 213u8, 82u8, 1.0)
+            code_bg: ui.Color.srgb(10u8, 16u8, 60u8, 0.70)
             field_bg: ui.Color.clear()
             on_accent: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
             control_off: ui.Color.srgb(10u8, 16u8, 60u8, 0.90)
             danger: ui.Color.srgb(255u8, 120u8, 120u8, 1.0)
+            success: ui.Color.srgb(93u8, 255u8, 143u8, 1.0)
             panel_border_w: 0.0
             row_selected_text: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
         }

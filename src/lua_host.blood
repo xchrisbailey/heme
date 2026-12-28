@@ -1,0 +1,627 @@
+namespace heme
+
+pub const LUA_MAX_STEPS: u64 = 50_000_000u64
+pub const LUA_MAX_MEMORY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+
+pub const LUA_HOST_NAMES: [str; 13] = [
+    "run",
+    "http",
+    "read_file",
+    "write_file",
+    "list_dir",
+    "json_encode",
+    "json_decode",
+    "env",
+    "now",
+    "log",
+    "settings",
+    "data_dir",
+    "cache_dir",
+]
+
+priv fn lua_prelude_source() -> str {
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("local names = {")
+    for i in 0..LUA_HOST_NAMES.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str("\"")
+        out.push_str(LUA_HOST_NAMES[i])
+        out.push_str("\"")
+    }
+    out.push_str("}\n")
+    out.push_str("heme = {}\n")
+    out.push_str("for i = 1, #names do\n")
+    out.push_str("  local name = names[i]\n")
+    out.push_str("  local global = \"__heme_\" .. name\n")
+    out.push_str("  heme[name] = _G[global]\n")
+    out.push_str("  _G[global] = nil\n")
+    out.push_str("end\n")
+    out.push_str("local raw_log = heme.log\n")
+    out.push_str("heme.log = function(...)\n")
+    out.push_str("  local parts = {}\n")
+    out.push_str("  local n = select('#', ...)\n")
+    out.push_str("  for i = 1, n do\n")
+    out.push_str("    parts[#parts + 1] = tostring(select(i, ...))\n")
+    out.push_str("  end\n")
+    out.push_str("  raw_log(table.concat(parts, string.char(9)))\n")
+    out.push_str("end\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub struct LuaHost {
+    pub dir: str
+    pub entry: str
+    pub entry_path: str
+    pub vm: Option<lua.Vm>
+    pub initialized: bool
+    pub extension_id: str
+    pub settings_json: str
+    pub data_dir: str
+    pub cache_dir: str
+    pub should_exit: bool
+}
+
+priv struct RpcErrorOut {
+    pub code: i32
+    pub message: str
+}
+
+priv struct InitParams {
+    extension_id: str
+    settings_json: str
+    data_dir: str
+    cache_dir: str
+}
+
+priv fn rpc_fail(code: i32, message: str) -> RpcErrorOut {
+    RpcErrorOut { code, message: message.clone() }
+}
+
+priv fn dir_leaf(dir: str) -> str {
+    let end = dir.len()
+    let e = end
+    while e > 1u64 && dir.byte(e - 1u64) == 47u8 {
+        e -= 1u64
+    }
+    let s = e
+    while s > 0u64 && dir.byte(s - 1u64) != 47u8 {
+        s -= 1u64
+    }
+    dir[s..e].clone()
+}
+
+pub fn LuaHost.open(dir: str) -> LuaHost needs { std.sys.Fs } fails { ManifestError } {
+    let folder = dir_leaf(dir)
+    let manifest_path = std.path.join(dir, "extension.toml")
+    let text = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { .. } => fail ManifestError {
+            id: folder.clone()
+            dir: dir.clone()
+            message: "could not read extension.toml"
+        }
+        std.Malformed { .. } => fail ManifestError {
+            id: folder.clone()
+            dir: dir.clone()
+            message: "extension.toml is not valid UTF-8 text"
+        }
+    }
+    let manifest = parse_manifest(text, folder, dir)?
+    let entry_path = std.path.join(dir, manifest.entry)
+    LuaHost {
+        dir: dir.clone()
+        entry: manifest.entry
+        entry_path
+        vm: .None
+        initialized: false
+        extension_id: ""
+        settings_json: "{}"
+        data_dir: ""
+        cache_dir: ""
+        should_exit: false
+    }
+}
+
+pub fn lua_host_cli(args: [str]) -> Option<u8> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    if args.is_empty() || args[0] != "--extension-host" {
+        return .None
+    }
+    if args.len() != 3u64 || args[1] != "lua" || args[2].is_empty() {
+        std.sys.Stdio.eprintln("usage: heme --extension-host lua <folder>")
+        return .Some(2u8)
+    }
+    let host = try {
+        LuaHost.open(args[2])?
+    } catch {
+        ManifestError { message, .. } => {
+            std.sys.Stdio.eprintln("heme: ${message}")
+            return .Some(2u8)
+        }
+    }
+    .Some(run_lua_host_stdio(mut host))
+}
+
+pub fn run_lua_host_stdio(mut host: LuaHost) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let chunk = std.bytes.Bytes.with_capacity(65_536u64)
+    let line = std.bytes.Bytes.with_capacity(512u64)
+    let discarding = false
+    loop {
+        chunk.clear()
+        let n = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        if n == 0u64 {
+            break
+        }
+        let bytes = chunk.view_of()
+        let start = 0u64
+        let i = 0u64
+        while i < bytes.len() {
+            if bytes[i] == 10u8 {
+                if discarding {
+                    discarding = false
+                } else {
+                    let extra = i - start
+                    if line.len() + extra > MAX_MESSAGE_BYTES {
+                        line.clear()
+                        std.sys.Stdio.eprintln("heme: extension protocol line is larger than 4 MiB")
+                    } else {
+                        line.push_bytes(bytes[start..i])
+                        let outputs = host.handle_line(line.view_of())
+                        line.clear()
+                        if !write_protocol_lines(outputs) {
+                            return 1u8
+                        }
+                        if host.should_exit {
+                            return 0u8
+                        }
+                    }
+                }
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+        if start < bytes.len() && !discarding {
+            let extra = bytes.len() - start
+            if line.len() + extra > MAX_MESSAGE_BYTES {
+                line.clear()
+                discarding = true
+                std.sys.Stdio.eprintln("heme: extension protocol line is larger than 4 MiB")
+            } else {
+                line.push_bytes(bytes[start..bytes.len()])
+            }
+        }
+    }
+    if !discarding && line.len() > 0u64 {
+        let outputs = host.handle_line(line.view_of())
+        let _ = write_protocol_lines(outputs)
+    }
+    0u8
+}
+
+priv fn write_protocol_lines(lines: Vec<str>) -> bool needs { std.sys.Stdio } {
+    for line in lines {
+        let bytes = std.bytes.of_str(line)
+        try {
+            std.sys.Stdio.write_out(bytes.view_of())?
+        } catch {
+            std.sys.IoError { .. } => return false
+        }
+    }
+    true
+}
+
+priv fn trim_line_end(line: [u8]) -> u64 {
+    let end = line.len()
+    while end > 0u64 && (line[end - 1u64] == 10u8 || line[end - 1u64] == 13u8) {
+        end -= 1u64
+    }
+    end
+}
+
+pub fn LuaHost.handle_line(mut host: LuaHost, line: [u8]) -> Vec<str> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let out: Vec<str> = []
+    let end = trim_line_end(line)
+    if end == 0u64 {
+        return move out
+    }
+    if end > MAX_MESSAGE_BYTES {
+        std.sys.Stdio.eprintln("heme: extension protocol line is larger than 4 MiB")
+        return move out
+    }
+    let payload = line[0u64..end]
+    let incoming: jsonrpc.Incoming = try {
+        jsonrpc.parse_incoming_bytes(payload)?
+    } catch {
+        jsonrpc.Error { .. } => {
+            std.sys.Stdio.eprintln("heme: lua host ignoring invalid JSON (${end} bytes)")
+            return move out
+        }
+    }
+    match incoming {
+        .Single { item } => match item {
+            .Request { request } => {
+                let encoded = host.handle_request(move request)
+                out.push(encoded)
+            }
+            .Notification { notification } => {
+                host.handle_notification(notification.method)
+            }
+            .Invalid { id, error } => {
+                out.push(encode_error_line(id, error.code, error.message))
+            }
+        }
+        .Batch { .. } => {
+            std.sys.Stdio.eprintln("heme: lua host ignoring batch request")
+        }
+    }
+    move out
+}
+
+priv fn LuaHost.handle_notification(mut host: LuaHost, method: str) {
+    if method == "shutdown" {
+        host.should_exit = true
+    }
+}
+
+priv fn LuaHost.handle_request(mut host: LuaHost, move request: jsonrpc.Request) -> str needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    let id = request.id
+    let method = request.method
+    let params = request.params
+    if method == "initialize" {
+        return host.handle_initialize(id, params)
+    }
+    if method == "open" || method == "query" || method == "action" || method == "submit" {
+        if !host.initialized {
+            return encode_error_line(id, jsonrpc.ERR_INVALID_REQUEST, "the extension is not initialized")
+        }
+        let result = try {
+            host.run_callback(method, params)?
+        } catch {
+            RpcErrorOut { code, message } => return encode_error_line(id, code, message)
+        }
+        return encode_result_checked_line(id, result)
+    }
+    encode_error_line(id, jsonrpc.ERR_METHOD_NOT_FOUND, "method \"${method}\" is not known")
+}
+
+priv fn LuaHost.handle_initialize(mut host: LuaHost, id: jsonrpc.Id, params: Option<str>) -> str needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} {
+    if host.initialized {
+        return encode_error_line(id, jsonrpc.ERR_INVALID_REQUEST, "the extension is already initialized")
+    }
+    let parsed = try {
+        init_params(params)?
+    } catch {
+        RpcErrorOut { code, message } => return encode_error_line(id, code, message)
+    }
+    host.extension_id = parsed.extension_id
+    host.settings_json = parsed.settings_json
+    host.data_dir = parsed.data_dir
+    host.cache_dir = parsed.cache_dir
+
+    let key = try {
+        std.crypto.SipKey.random()?
+    } catch {
+        std.os.Errno { .. } => return encode_error_line(id, jsonrpc.ERR_INTERNAL_ERROR, "${host.entry}: could not seed the Lua VM")
+    }
+    let limits = lua.Limits { max_steps: LUA_MAX_STEPS, max_mem_bytes: LUA_MAX_MEMORY_BYTES }
+    let vm: lua.Vm = try {
+        lua.Vm.with_hash_key(key, limits)?
+    } catch {
+        lua.Error { .. } => return encode_error_line(id, jsonrpc.ERR_INTERNAL_ERROR, "${host.entry}: could not create the Lua VM")
+    }
+    for name in LUA_HOST_NAMES {
+        try {
+            vm.register_fn("__heme_${name}")?
+        } catch {
+            lua.Error { message, .. } => return encode_error_line(id, jsonrpc.ERR_INTERNAL_ERROR, "${host.entry}: ${message}")
+        }
+    }
+    let settings_lua = try {
+        parse_settings_lua(host.settings_json)?
+    } catch {
+        JsonFailure { message } => return encode_error_line(id, jsonrpc.ERR_INTERNAL_ERROR, "${host.entry}: ${message}")
+    }
+    try {
+        vm.set_global("__heme_settings", settings_lua)?
+    } catch {
+        lua.Error { message, .. } => return encode_error_line(id, jsonrpc.ERR_INTERNAL_ERROR, "${host.entry}: ${message}")
+    }
+    try {
+        vm.set_global("__heme_data_dir", .Str(std.bytes.of_str(host.data_dir)))?
+    } catch {
+        lua.Error { message, .. } => return encode_error_line(id, jsonrpc.ERR_INTERNAL_ERROR, "${host.entry}: ${message}")
+    }
+    try {
+        vm.set_global("__heme_cache_dir", .Str(std.bytes.of_str(host.cache_dir)))?
+    } catch {
+        lua.Error { message, .. } => return encode_error_line(id, jsonrpc.ERR_INTERNAL_ERROR, "${host.entry}: ${message}")
+    }
+    let prelude = lua_prelude_source()
+    let prelude_bytes = std.bytes.of_str(prelude)
+    let _prelude_value = try {
+        vm.eval(prelude_bytes.view_of())?
+    } catch {
+        lua.Error { message, .. } => return encode_error_line(id, jsonrpc.ERR_INTERNAL_ERROR, "${host.entry}: ${message}")
+    }
+    let _ = vm.take_output()
+    vm.collect()
+
+    let source = try {
+        std.sys.Fs.read_regular_bounded(host.entry_path, LUA_MAX_FILE_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return encode_error_line(id, jsonrpc.ERR_INTERNAL_ERROR, "${host.entry}: could not read the entry file")
+    }
+    let load_outcome: Result<lua.Value, lua.Error> = provide { LuaCallHost() } {
+        try { vm.eval_with_host(source.view_of())? }
+    }
+    let _ = vm.take_output()
+    vm.collect()
+    match load_outcome {
+        .Ok(_) => {
+            host.vm = .Some(vm)
+            host.initialized = true
+            encode_result_line(id, "{}")
+        }
+        .Err(err) => encode_error_line(id, jsonrpc.ERR_INTERNAL_ERROR, "${host.entry}: ${err.message}")
+    }
+}
+
+priv fn init_params(params: Option<str>) -> InitParams fails { RpcErrorOut } {
+    let raw = match params {
+        .Some(s) => s
+        .None => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params are missing")
+    }
+    let root = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params are not valid JSON")
+    }
+    if !root.is_object() {
+        fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params must be an object")
+    }
+    let api = match root.get_view("api") {
+        .None => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params.api is missing")
+        .Some(v) => match v.as_i64() {
+            .Some(n) => n
+            .None => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params.api must be an integer")
+        }
+    }
+    if api != PROTOCOL_API {
+        fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "unsupported api ${api}; this Lua host supports api = ${PROTOCOL_API}")
+    }
+    let extension_id = init_opt_str(root, "extension_id")? ?? ""
+    let data_dir = init_opt_str(root, "data_dir")? ?? ""
+    let cache_dir = init_opt_str(root, "cache_dir")? ?? ""
+    let settings_json = init_opt_settings(root)?
+    InitParams { extension_id, settings_json, data_dir, cache_dir }
+}
+
+priv fn init_opt_str(root: std.json.Value, key: str) -> Option<str> fails { RpcErrorOut } {
+    match root.get_view(key) {
+        .None => .None
+        .Some(v) => if v.is_null() {
+            .None
+        } else {
+            match v.as_str() {
+                .Some(s) => .Some(s)
+                .None => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params.${key} must be a string")
+            }
+        }
+    }
+}
+
+priv fn init_opt_settings(root: std.json.Value) -> str fails { RpcErrorOut } {
+    match root.get_view("settings") {
+        .None => "{}"
+        .Some(v) => if v.is_null() {
+            "{}"
+        } else if v.is_object() {
+            std.json.Value.encode(v)
+        } else {
+            fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params.settings must be an object")
+        }
+    }
+}
+
+priv fn parse_settings_lua(settings_json: str) -> lua.Value fails { JsonFailure } {
+    let root = std.json.Value.parse(settings_json) catch {
+        std.json.Bad { .. } => fail JsonFailure { message: "settings are not valid JSON" }
+    }
+    json_to_lua_value(root, "settings", 0u64)?
+}
+
+priv fn req_param_str(obj: std.json.Value, key: str) -> str fails { RpcErrorOut } {
+    match obj.get_view(key) {
+        .None => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params.${key} is missing")
+        .Some(v) => match v.as_str() {
+            .Some(s) => s
+            .None => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params.${key} must be a string")
+        }
+    }
+}
+
+priv fn callback_signature(method: str) -> str {
+    if method == "open" { return "open(command, query)" }
+    if method == "query" { return "query(command, text)" }
+    if method == "action" { return "action(command, action, item)" }
+    if method == "submit" { return "submit(command, form, values)" }
+    ""
+}
+
+priv fn LuaHost.run_callback(mut host: LuaHost, method: str, params: Option<str>) -> str needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+} fails { RpcErrorOut } {
+    let raw = match params {
+        .Some(s) => s
+        .None => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params are missing")
+    }
+    let root = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params are not valid JSON")
+    }
+    if !root.is_object() {
+        fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params must be an object")
+    }
+    let args: Vec<lua.Value> = []
+    let fn_name = method.clone()
+    let signature = callback_signature(method)
+    if method == "open" {
+        args.push(.Str(std.bytes.of_str(req_param_str(root, "command")?)))
+        args.push(.Str(std.bytes.of_str(req_param_str(root, "query")?)))
+    } else if method == "query" {
+        args.push(.Str(std.bytes.of_str(req_param_str(root, "command")?)))
+        args.push(.Str(std.bytes.of_str(req_param_str(root, "text")?)))
+    } else if method == "action" {
+        args.push(.Str(std.bytes.of_str(req_param_str(root, "command")?)))
+        args.push(.Str(std.bytes.of_str(req_param_str(root, "action")?)))
+        let item_value: lua.Value = match root.get_view("item") {
+            .None => .Nil
+            .Some(v) => if v.is_null() {
+                .Nil
+            } else {
+                match v.as_str() {
+                    .Some(s) => .Str(std.bytes.of_str(s))
+                    .None => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params.item must be a string")
+                }
+            }
+        }
+        args.push(item_value)
+    } else if method == "submit" {
+        args.push(.Str(std.bytes.of_str(req_param_str(root, "command")?)))
+        args.push(.Str(std.bytes.of_str(req_param_str(root, "form")?)))
+        let values = match root.get_view("values") {
+            .None => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params.values is missing")
+            .Some(v) => {
+                if !v.is_object() {
+                    fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "params.values must be an object")
+                }
+                try {
+                    json_to_lua_value(v, "params.values", 0u64)?
+                } catch {
+                    JsonFailure { message } => fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, message)
+                }
+            }
+        }
+        args.push(values)
+    }
+    let entry = host.entry.clone()
+    let .Some(vm) = std.mem.take(mut host.vm) else {
+        fail rpc_fail(jsonrpc.ERR_INVALID_REQUEST, "the extension is not initialized")
+    }
+    let existing: lua.Value = try {
+        vm.get_global(fn_name)?
+    } catch {
+        lua.Error { .. } => {
+            host.vm = .Some(vm)
+            fail rpc_fail(jsonrpc.ERR_INTERNAL_ERROR, "${entry}: could not read global")
+        }
+    }
+    if !(existing is .Function) {
+        host.vm = .Some(vm)
+        fail rpc_fail(jsonrpc.ERR_INTERNAL_ERROR, "${entry} does not define ${signature}")
+    }
+    let outcome: Result<lua.Value, lua.Error> = provide { LuaCallHost() } {
+        try { vm.call_with_host(fn_name, args.view_of())? }
+    }
+    let _ = vm.take_output()
+    vm.collect()
+    host.vm = .Some(vm)
+    match outcome {
+        .Err(err) => fail rpc_fail(jsonrpc.ERR_INTERNAL_ERROR, "${entry}: ${err.message}")
+        .Ok(value) => {
+            if value is .Nil {
+                if method == "action" || method == "submit" {
+                    return "{}"
+                }
+                fail rpc_fail(jsonrpc.ERR_INTERNAL_ERROR, "${entry}: ${method} must return a table; did you forget a return?")
+            }
+            if !(value is .Table(_)) {
+                fail rpc_fail(jsonrpc.ERR_INTERNAL_ERROR, "${entry}: ${method} must return a table")
+            }
+            let encoded = try {
+                lua_value_to_json(value)?
+            } catch {
+                JsonFailure { message } => fail rpc_fail(jsonrpc.ERR_INTERNAL_ERROR, "${entry}: ${message}")
+            }
+            encoded
+        }
+    }
+}
+
+priv fn encode_response_line(response: jsonrpc.Response) -> str {
+    let encoded = try {
+        jsonrpc.encode_response(response)?
+    } catch {
+        jsonrpc.Error { .. } => return "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32603,\"message\":\"internal error\"},\"id\":null}\n"
+    }
+    "${encoded}\n"
+}
+
+priv fn encode_error_line(id: jsonrpc.Id, code: i32, message: str) -> str {
+    let response = jsonrpc.Response.err(id.clone(), jsonrpc.RpcError { code, message: message.clone() })
+    encode_response_line(response)
+}
+
+priv fn encode_result_line(id: jsonrpc.Id, raw: str) -> str {
+    let response = try {
+        jsonrpc.Response.ok_raw(id.clone(), raw.clone())?
+    } catch {
+        jsonrpc.Error { .. } => return encode_error_line(jsonrpc.Id.Null, jsonrpc.ERR_INTERNAL_ERROR, "could not encode the result")
+    }
+    encode_response_line(response)
+}
+
+priv fn encode_result_checked_line(id: jsonrpc.Id, raw: str) -> str {
+    let response = try {
+        jsonrpc.Response.ok_raw(id.clone(), raw.clone())?
+    } catch {
+        jsonrpc.Error { .. } => return encode_error_line(id, jsonrpc.ERR_INTERNAL_ERROR, "could not encode the result")
+    }
+    let encoded = try {
+        jsonrpc.encode_response(response)?
+    } catch {
+        jsonrpc.Error { .. } => return encode_error_line(id, jsonrpc.ERR_INTERNAL_ERROR, "could not encode the result")
+    }
+    if encoded.len() > MAX_MESSAGE_BYTES {
+        return encode_error_line(id, jsonrpc.ERR_INTERNAL_ERROR, "reply is larger than 4 MiB")
+    }
+    "${encoded}\n"
+}

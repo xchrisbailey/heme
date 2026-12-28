@@ -6,6 +6,8 @@ pub enum Mode {
         pub recording_hotkey: bool
         pub status_note: Option<str>
     }
+    Extension
+    ExtensionSettings
 }
 
 pub enum LauncherMsg {
@@ -29,6 +31,26 @@ pub enum LauncherMsg {
     RevealStagedUpdate
     SelectTheme(u64)
     QuitRequested
+    ExtReplied { pub token: u64, pub reply: ExtReply }
+    ExtFailed { pub token: u64, pub reason: str, pub log_tail: str }
+    ActivateSecondary
+    RunAction(u64)
+    OpenActionMenu
+    Retry
+    OpenLog
+    Back
+    Dismiss
+    ExtScroll { pub dy: f32 }
+    ExtSpinnerDue { pub token: u64 }
+    ExtToastExpired { pub token: u64, pub seq: u64 }
+    OpenExtensionSettings
+    ToggleExtension { pub id: str }
+    SelectExtensionRow { pub row: u64 }
+    ExtSettingsTab { pub backward: bool }
+    ReloadExtensions
+    OpenExtensionsFolder
+    ExtForm { pub msg: ExtFormMsg }
+    ExtActionFailed { pub message: str, pub ext_id: str }
 }
 
 pub enum LauncherAction {
@@ -49,10 +71,23 @@ pub enum LauncherAction {
     UpdateTheme { pub theme: ui.tokens.Theme, pub id: ThemeId }
     FocusSearch
     Quit
+    SendExtRequest { pub token: u64, pub ext_id: str, pub req: ExtRequest }
+    ScheduleExtQuery { pub token: u64, pub ext_id: str, pub command_id: str, pub text: str }
+    CopyText { pub text: str }
+    OpenTarget { pub target: str }
+    RevealPath { pub path: str }
+    OpenLog { pub ext_id: str }
+    SetExtensionEnabled { pub id: str, pub dir: str, pub on: bool }
+    RescanExtensions
+    OpenExtensionsFolder
+    FocusFormField { pub id: ui.Id }
+    PasteFormText { pub field: u64 }
 }
 
 pub struct LauncherState {
     pub visible: bool
+    pub app_active: bool
+    pub panel_on_screen: bool
     pub mode: Mode
     pub query: str
     pub results: Vec<RankedResult>
@@ -72,6 +107,17 @@ pub struct LauncherState {
     pub prewarm_paths: Vec<str>
     pub prewarm_active: bool
     pub hotkey_display: str
+    pub ext_views: ViewStack
+    pub ext_action_tokens: Set<u64>
+    pub ext_noview_pending: Vec<ExtNoViewPending>
+    pub ext_noview_failed: Option<ExtNoViewPending>
+    pub ext_note: Option<ExtNotice>
+    pub deferred_ext_note: Option<ExtNotice>
+    pub home: str
+    pub ext_settings: ExtSettingsState
+    pub ext_store: ExtensionStore
+    pub ext_snapshot: ExtScanSnapshot
+    pub ext_scan: ExtensionScan
 }
 
 pub fn LauncherState.theme_id(state: LauncherState) -> ThemeId {
@@ -142,6 +188,8 @@ pub fn LauncherState.new(
     let cap = cfg.max_results
     LauncherState {
         visible: false
+        app_active: true
+        panel_on_screen: false
         mode: .Search
         query: ""
         results: Vec.with_capacity(cap)
@@ -161,6 +209,17 @@ pub fn LauncherState.new(
         prewarm_paths: []
         prewarm_active: false
         hotkey_display: hk_disp
+        ext_views: ViewStack.new()
+        ext_action_tokens: Set.new()
+        ext_noview_pending: []
+        ext_noview_failed: .None
+        ext_note: .None
+        deferred_ext_note: .None
+        home: ""
+        ext_settings: ExtSettingsState.empty("")
+        ext_store: ExtensionStore.new()
+        ext_snapshot: ExtScanSnapshot.empty()
+        ext_scan: ExtensionScan { loaded: [], failed: [] }
     }
 }
 
@@ -175,15 +234,27 @@ pub fn has_active_query(q: str) -> bool {
 }
 
 pub fn compute_panel_height(state: LauncherState) -> f32 {
-    if state.mode is .Settings { .. } {
+    if state.mode is .Settings { .. } || state.mode is .ExtensionSettings {
         return SETTINGS_H_PT
     }
+    if state.mode is .Extension {
+        let n = state.ext_views.views.len()
+        if n > 0u64 && state.ext_views.views[n - 1u64].view_kind is .Detail {
+            return SETTINGS_H_PT
+        }
+        let rows = state.config.max_results
+        if state.ext_views.views.len() > 0u64 && state.ext_views.views[state.ext_views.views.len() - 1u64].body is .Some(.Form { .. }) {
+            return ext_form_panel_height(rows)
+        }
+        return SEARCH_BAR_H_PT + 1.0 + 8.0 + rows.to_f32() * ROW_H_PT + 8.0 + 1.0 + FOOTER_H_PT
+    }
+    let note_h = if state.ext_note is .Some(_) { EXT_NOTE_H_PT } else { 0.0 }
     if !has_active_query(state.query) {
-        return SEARCH_BAR_H_PT
+        return SEARCH_BAR_H_PT + note_h
     }
     let raw_rows = if state.results.is_empty() { 1u64 } else { state.results.len() }
     let rows = std.num.min(raw_rows, state.config.max_results)
-    SEARCH_BAR_H_PT + 1.0 + 8.0 + rows.to_f32() * ROW_H_PT + 8.0 + 1.0 + FOOTER_H_PT
+    SEARCH_BAR_H_PT + note_h + 1.0 + 8.0 + rows.to_f32() * ROW_H_PT + 8.0 + 1.0 + FOOTER_H_PT
 }
 
 pub fn build_prewarm_paths(
@@ -197,7 +268,10 @@ pub fn build_prewarm_paths(
     let ranked = ranker.rank("", index, frecency, empty_run, now_s, limit)
     let out: Vec<str> = Vec.with_capacity(ranked.len())
     for item in ranked {
-        out.push(index.apps[item.app_idx].path.clone())
+        let entry = index.apps[item.app_idx]
+        if entry.kind is .App { path, .. } {
+            out.push(path.clone())
+        }
     }
     move out
 }
@@ -240,7 +314,29 @@ pub fn LauncherState.on_summon(
     frecency: FrecencyStore,
     now_s: u64,
 ) -> Vec<LauncherAction> {
+    if hidden_changed_form(state) {
+        state.visible = true
+        state.app_active = true
+        state.prev_app_pid = prev_pid
+        state.system_is_dark = system_dark
+        state.effective_theme = resolve_theme(state.config.theme, system_dark)
+        state.running_bundle_ids = move running
+        state.rerank(index, mut ranker, frecency, now_s)
+        let acts: Vec<LauncherAction> = [
+            .UpdateTheme { theme: state.effective_theme, id: ThemeId.of(state.config.theme) }
+            .ResizePanel { height_pt: compute_panel_height(state) }
+            .ShowPanel
+        ]
+        match top_focus_target(state) {
+            .Some(id) => acts.push(.FocusFormField { id })
+            .None => ()
+        }
+        return move acts
+    }
+    state.clear_extension_on_hide()
+    let deferred = std.mem.take(mut state.deferred_ext_note)
     state.visible = true
+    state.app_active = true
     state.mode = .Search
     state.query = ""
     state.selected = 0u64
@@ -249,6 +345,10 @@ pub fn LauncherState.on_summon(
     state.effective_theme = resolve_theme(state.config.theme, system_dark)
     state.running_bundle_ids = move running
     state.rerank(index, mut ranker, frecency, now_s)
+    match deferred {
+        .Some(note) => state.ext_note = .Some(note)
+        .None => ()
+    }
     [
         .UpdateTheme { theme: state.effective_theme, id: ThemeId.of(state.config.theme) }
         .ResizePanel { height_pt: compute_panel_height(state) }
@@ -267,7 +367,9 @@ pub fn LauncherState.on_summon_settings(
     frecency: FrecencyStore,
     now_s: u64,
 ) -> Vec<LauncherAction> {
+    state.clear_extension_on_hide()
     state.visible = true
+    state.app_active = true
     state.mode = .Settings { recording_hotkey: false, status_note: .None }
     state.query = ""
     state.selected = 0u64
@@ -284,6 +386,7 @@ pub fn LauncherState.on_summon_settings(
 }
 
 pub fn LauncherState.on_blur(mut state: LauncherState) -> Vec<LauncherAction> {
+    state.app_active = false
     if !state.visible {
         return []
     }
@@ -291,6 +394,10 @@ pub fn LauncherState.on_blur(mut state: LauncherState) -> Vec<LauncherAction> {
     if state.mode is .Settings { .. } {
         state.mode = .Settings { recording_hotkey: false, status_note: .None }
     }
+    if hidden_changed_form(state) {
+        return [.HidePanel { restore_pid: 0 }]
+    }
+    state.clear_extension_on_hide()
     [.HidePanel { restore_pid: 0 }]
 }
 
@@ -314,6 +421,27 @@ pub fn LauncherState.on_hotkey_rebind_result(
         }
         []
     }
+}
+
+pub const CONFIG_BROKEN_NOTE: str = "config.toml has an error, so this change was not saved. Fix it, then restart Heme."
+pub const CONFIG_IO_NOTE: str = "config.toml could not be written, so this change was not saved"
+
+pub fn config_save_error_note(err: ConfigSaveError) -> str {
+    match err {
+        .BrokenConfig => CONFIG_BROKEN_NOTE
+        .Io => CONFIG_IO_NOTE
+    }
+}
+
+pub fn LauncherState.note_config_save_error(mut state: LauncherState, err: ConfigSaveError) -> bool {
+    if state.mode is .Settings { .. } {
+        state.mode = .Settings {
+            recording_hotkey: false
+            status_note: .Some(config_save_error_note(err))
+        }
+        return true
+    }
+    false
 }
 
 pub fn LauncherState.on_login_item_result(
@@ -367,18 +495,38 @@ priv fn launch_action_for(
     if ix >= state.results.len() {
         return []
     }
-    let app = index.apps[state.results[ix].app_idx]
-    frecency.record_launch(app.id, now_s)
-    state.visible = false
-    [
-        .LaunchApp {
-            path: app.path.clone()
-            bundle_id: app.bundle_id.clone()
-            app_id: app.id.clone()
+    let entry = index.apps[state.results[ix].app_idx]
+    match entry.kind {
+        .App { path, bundle_id, .. } => {
+            frecency.record_launch(entry.id, now_s)
+            state.visible = false
+            state.clear_extension_on_hide()
+            [
+                .LaunchApp {
+                    path: path.clone()
+                    bundle_id: bundle_id.clone()
+                    app_id: entry.id.clone()
+                }
+                .SaveFrecency
+                .HidePanel { restore_pid: 0 }
+            ]
         }
-        .SaveFrecency
-        .HidePanel { restore_pid: 0 }
-    ]
+        .Command { ext_id, command_id, ext_dir, view, filter, .. } => {
+            frecency.record_launch(entry.id, now_s)
+            let info = ExtViewIdentity {
+                ext_id: ext_id.clone()
+                command_id: command_id.clone()
+                title: entry.name.clone()
+                ext_dir: ext_dir.clone()
+            }
+            let acts = state.start_extension_command(info, view, filter, "")
+            acts.push(.SaveFrecency)
+            if state.mode is .Extension {
+                acts.push(.ResizePanel { height_pt: compute_panel_height(state) })
+            }
+            move acts
+        }
+    }
 }
 
 pub fn LauncherState.reduce(
@@ -389,14 +537,46 @@ pub fn LauncherState.reduce(
     mut frecency: FrecencyStore,
     now_s: u64,
 ) -> Vec<LauncherAction> {
+    if !(msg is .ExtReplied { .. } || msg is .ExtFailed { .. } || msg is .ExtSpinnerDue { .. } || msg is .ExtToastExpired { .. } || msg is .ExtActionFailed { .. }) {
+        state.clear_active_toast()
+    }
     match move msg {
         .QueryChanged(q) => {
+            if state.mode is .Extension {
+                return state.reduce_ext_query(move q)
+            }
+            if state.mode is .ExtensionSettings {
+                return []
+            }
+            if state.ext_note is .Some(_) {
+                state.ext_note = .None
+            }
+            let old_query = state.query.clone()
+            let keyword_actions_opt = state.try_keyword_open(
+                old_query,
+                q,
+                index,
+                mut ranker,
+                mut frecency,
+                now_s,
+            )
+            if keyword_actions_opt is .Some(actions) {
+                return move actions
+            }
             state.query = move q
             state.selected = 0u64
             state.rerank(index, mut ranker, frecency, now_s)
             [.ResizePanel { height_pt: compute_panel_height(state) }]
         }
         .MoveNext => {
+            if state.mode is .Extension {
+                return state.reduce_ext_move(true)
+            }
+            if state.mode is .ExtensionSettings {
+                state.ext_settings.move_selection(true)
+                state.clear_extension_note()
+                return []
+            }
             let n = state.results.len()
             if n > 0u64 {
                 state.selected = (state.selected + 1u64) % n
@@ -404,26 +584,59 @@ pub fn LauncherState.reduce(
             []
         }
         .MovePrev => {
+            if state.mode is .Extension {
+                return state.reduce_ext_move(false)
+            }
+            if state.mode is .ExtensionSettings {
+                state.ext_settings.move_selection(false)
+                state.clear_extension_note()
+                return []
+            }
             let n = state.results.len()
             if n > 0u64 {
                 state.selected = if state.selected == 0u64 { n - 1u64 } else { state.selected - 1u64 }
             }
             []
         }
-        .ActivateSelected => launch_action_for(mut state, state.selected, index, mut frecency, now_s)
-        .ActivateIndex(ix) => launch_action_for(mut state, ix, index, mut frecency, now_s)
+        .ActivateSelected => {
+            if state.mode is .Extension {
+                return state.reduce_ext_activate_selected()
+            }
+            if state.mode is .ExtensionSettings {
+                return state.reduce_ext_settings_activate_selected()
+            }
+            launch_action_for(mut state, state.selected, index, mut frecency, now_s)
+        }
+        .ActivateIndex(ix) => {
+            if state.mode is .Extension {
+                return state.reduce_ext_activate_index(ix)
+            }
+            if state.mode is .ExtensionSettings {
+                return state.reduce_ext_settings_toggle_index(ix)
+            }
+            launch_action_for(mut state, ix, index, mut frecency, now_s)
+        }
         .RevealSelected => {
             if state.selected >= state.results.len() {
                 return []
             }
-            let app = index.apps[state.results[state.selected].app_idx]
+            let entry = index.apps[state.results[state.selected].app_idx]
+            let .App { path, .. } = entry.kind else { return [] }
             state.visible = false
+            state.clear_extension_on_hide()
             [
-                .RevealApp { path: app.path.clone() }
+                .RevealApp { path: path.clone() }
                 .HidePanel { restore_pid: 0 }
             ]
         }
         .EscapePressed => {
+            if state.mode is .Extension {
+                return state.reduce_ext_escape()
+            }
+            if state.mode is .ExtensionSettings {
+                state.mode = .Settings { recording_hotkey: false, status_note: .None }
+                return []
+            }
             if state.mode is .Settings { recording_hotkey, .. } {
                 if recording_hotkey {
                     state.mode = .Settings { recording_hotkey: false, status_note: .None }
@@ -445,17 +658,20 @@ pub fn LauncherState.reduce(
                 ]
             } else {
                 state.visible = false
+                state.clear_extension_on_hide()
                 [.HidePanel { restore_pid: state.prev_app_pid }]
             }
         }
         .ToggleSettings => {
-            if state.mode is .Settings { .. } {
+            if state.mode is .Settings { .. } || state.mode is .ExtensionSettings {
+                state.clear_extension_on_hide()
                 state.mode = .Search
                 [
                     .ResizePanel { height_pt: compute_panel_height(state) }
                     .FocusSearch
                 ]
             } else {
+                state.clear_extension_on_hide()
                 state.mode = .Settings { recording_hotkey: false, status_note: .None }
                 [.ResizePanel { height_pt: compute_panel_height(state) }]
             }
@@ -500,6 +716,67 @@ pub fn LauncherState.reduce(
                 []
             }
         }
+        .ExtReplied { token, reply } => state.reduce_ext_replied(token, move reply)
+        .ExtFailed { token, reason, log_tail } => state.reduce_ext_failed(token, reason, log_tail)
+        .ActivateSecondary => {
+            if state.mode is .Extension {
+                state.reduce_ext_activate_secondary()
+            } else {
+                []
+            }
+        }
+        .RunAction(ix) => {
+            if state.mode is .Extension {
+                state.reduce_ext_run_action(ix)
+            } else {
+                []
+            }
+        }
+        .OpenActionMenu => {
+            if state.mode is .Extension {
+                state.reduce_ext_open_menu()
+            } else {
+                []
+            }
+        }
+        .Retry => state.reduce_ext_retry()
+        .OpenLog => {
+            if state.mode is .ExtensionSettings {
+                state.reduce_ext_settings_open_log()
+            } else {
+                state.reduce_ext_open_log()
+            }
+        }
+        .Back => {
+            if state.mode is .Extension {
+                state.reduce_ext_back()
+            } else {
+                []
+            }
+        }
+        .ExtScroll { dy } => {
+            if state.mode is .ExtensionSettings {
+                state.ext_settings.scroll_by(dy)
+                []
+            } else {
+                state.reduce_ext_scroll(dy)
+            }
+        }
+        .ExtSpinnerDue { token } => state.reduce_ext_spinner_due(token)
+        .ExtToastExpired { token, seq } => state.reduce_ext_toast_expired(token, seq)
+        .ExtForm { msg: form_msg } => state.reduce_ext_form(form_msg)
+        .ExtActionFailed { message, ext_id } => state.reduce_ext_action_failed(message, ext_id)
+        .Dismiss => {
+            if !state.visible {
+                return []
+            }
+            state.visible = false
+            if hidden_changed_form(state) {
+                return [.HidePanel { restore_pid: state.prev_app_pid }]
+            }
+            state.clear_extension_on_hide()
+            [.HidePanel { restore_pid: state.prev_app_pid }]
+        }
         .SelectTheme(ix) => {
             let next_mode = theme_from_segment_index(ix)
             state.config.theme = next_mode
@@ -510,5 +787,44 @@ pub fn LauncherState.reduce(
             ]
         }
         .QuitRequested => [.Quit]
+        .OpenExtensionSettings => {
+            state.mode = .ExtensionSettings
+            state.ext_settings.tab_stop = 0u64
+            state.clear_extension_note()
+            [.RescanExtensions]
+        }
+        .ReloadExtensions => {
+            if state.mode is .ExtensionSettings {
+                state.clear_extension_note()
+            }
+            [.RescanExtensions]
+        }
+        .OpenExtensionsFolder => {
+            if state.mode is .ExtensionSettings {
+                state.clear_extension_note()
+            }
+            [.OpenExtensionsFolder]
+        }
+        .ToggleExtension { id } => {
+            if state.mode is .ExtensionSettings {
+                state.reduce_ext_settings_toggle(id)
+            } else {
+                []
+            }
+        }
+        .SelectExtensionRow { row } => {
+            if state.mode is .ExtensionSettings {
+                state.ext_settings.select_row(row)
+                state.clear_extension_note()
+            }
+            []
+        }
+        .ExtSettingsTab { backward } => {
+            if state.mode is .ExtensionSettings {
+                state.ext_settings.tab(backward)
+                state.clear_extension_note()
+            }
+            []
+        }
     }
 }

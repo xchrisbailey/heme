@@ -1,6 +1,7 @@
 #include "heme_mac.h"
 
 #import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreServices/CoreServices.h>
 #import <Foundation/Foundation.h>
@@ -256,6 +257,37 @@ int32_t heme_mac_reveal_in_finder(const uint8_t *path, size_t path_len) {
     }
 }
 
+int32_t heme_mac_open_target(const uint8_t *target, size_t target_len) {
+    @autoreleasepool {
+        NSString *nsTarget = ns_string_from_bytes(target, target_len);
+        if (!nsTarget || nsTarget.length == 0) {
+            return 0;
+        }
+        NSURL *url = nil;
+        if ([nsTarget hasPrefix:@"/"] || [nsTarget isEqualToString:@"~"] || [nsTarget hasPrefix:@"~/"]) {
+            url = [NSURL fileURLWithPath:[nsTarget stringByExpandingTildeInPath]];
+        } else {
+            url = [NSURL URLWithString:nsTarget];
+            if (url.scheme.length == 0) {
+                return 0;
+            }
+        }
+        if (!url) {
+            return 0;
+        }
+        NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+        NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
+        cfg.activates = YES;
+        [ws openURL:url
+            configuration:cfg
+        completionHandler:^(NSRunningApplication *opened, NSError *err) {
+            (void)opened;
+            (void)err;
+        }];
+        return 1;
+    }
+}
+
 int32_t heme_mac_is_running(const uint8_t *bundle_id, size_t bundle_id_len) {
     @autoreleasepool {
         NSString *nsBid = ns_string_from_bytes(bundle_id, bundle_id_len);
@@ -384,6 +416,70 @@ static bool set_nonblock_cloexec(int fd) {
         return false;
     }
     return true;
+}
+
+int32_t heme_mac_pipe_create(int32_t *out_rd, int32_t *out_wr) {
+    if (out_rd) {
+        *out_rd = -1;
+    }
+    if (out_wr) {
+        *out_wr = -1;
+    }
+    if (!out_rd || !out_wr) {
+        return -1;
+    }
+    int fds[2] = { -1, -1 };
+    if (pipe(fds) != 0) {
+        return -1;
+    }
+    if (!set_nonblock_cloexec(fds[0]) || !set_nonblock_cloexec(fds[1])) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+    *out_rd = fds[0];
+    *out_wr = fds[1];
+    return 0;
+}
+
+void heme_mac_pipe_notify(int32_t wr_fd) {
+    if (wr_fd < 0) {
+        return;
+    }
+    uint8_t byte = 1u;
+    for (;;) {
+        ssize_t rc = write(wr_fd, &byte, 1u);
+        if (rc >= 0) {
+            return;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        // EAGAIN means the pipe is already readable; one pending wake is enough.
+        return;
+    }
+}
+
+void heme_mac_pipe_drain(int32_t rd_fd) {
+    if (rd_fd < 0) {
+        return;
+    }
+    uint8_t buf[256];
+    for (;;) {
+        ssize_t n = read(rd_fd, buf, sizeof(buf));
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+    }
+}
+
+void heme_mac_pipe_close(int32_t fd) {
+    if (fd >= 0) {
+        close(fd);
+    }
 }
 
 uint64_t heme_mac_watch_start(const uint8_t *paths_nul, size_t len, int32_t *out_pipe_fd) {
@@ -758,6 +854,155 @@ size_t heme_mac_app_version(uint8_t *out_buf, size_t out_cap) {
     return heme_mac_info_string(key, sizeof(key) - 1u, out_buf, out_cap);
 }
 
+// CoreGraphics only renders premultiplied alpha; ui.Window.upload_image expects straight RGBA.
+static void unpremultiply_rgba(uint8_t *px, size_t count) {
+    for (size_t i = 0; i < count; i++) {
+        uint8_t *p = px + i * 4u;
+        uint32_t a = p[3];
+        if (a == 0u) {
+            p[0] = 0u;
+            p[1] = 0u;
+            p[2] = 0u;
+        } else if (a < 255u) {
+            for (size_t c = 0; c < 3u; c++) {
+                uint32_t v = ((uint32_t)p[c] * 255u + a / 2u) / a;
+                p[c] = (uint8_t)(v > 255u ? 255u : v);
+            }
+        }
+    }
+}
+
+uint64_t heme_mac_decode_icon(const uint8_t *path, size_t path_len,
+                              uint8_t *out_rgba, size_t out_cap) {
+    const size_t need = (size_t)HEME_ICON_PX * (size_t)HEME_ICON_PX * 4u;
+    if (!path || path_len == 0 || !out_rgba || out_cap < need) {
+        return 0u;
+    }
+    @autoreleasepool {
+        NSString *nsPath = ns_string_from_bytes(path, path_len);
+        if (!nsPath) {
+            return 0u;
+        }
+        if ([nsPath hasPrefix:@"~/"]) {
+            nsPath = [nsPath stringByExpandingTildeInPath];
+        }
+        struct stat st;
+        const char *cPath = [nsPath fileSystemRepresentation];
+        if (!cPath || stat(cPath, &st) != 0 || !S_ISREG(st.st_mode)) {
+            return 0u;
+        }
+        if (st.st_size <= 0 || (uint64_t)st.st_size > (uint64_t)HEME_ICON_MAX_FILE_BYTES) {
+            return 0u;
+        }
+
+        NSURL *url = [NSURL fileURLWithPath:nsPath];
+        CGImageSourceRef src = url ? CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL) : NULL;
+        CGImageRef cg = NULL;
+        if (src) {
+            CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+            if (props) {
+                CFNumberRef wnum = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
+                CFNumberRef hnum = (CFNumberRef)CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
+                long long pw = 0, ph = 0;
+                if (wnum && CFNumberGetValue(wnum, kCFNumberLongLongType, &pw) &&
+                    hnum && CFNumberGetValue(hnum, kCFNumberLongLongType, &ph)) {
+                    CFRelease(props);
+                    if (pw <= 0 || ph <= 0 ||
+                        (unsigned long long)pw > (unsigned long long)HEME_ICON_MAX_SOURCE_PX ||
+                        (unsigned long long)ph > (unsigned long long)HEME_ICON_MAX_SOURCE_PX) {
+                        CFRelease(src);
+                        return 0u;
+                    }
+                } else {
+                    CFRelease(props);
+                }
+            }
+            CFStringRef type = CGImageSourceGetType(src);
+            bool is_svg = type && [(__bridge NSString *)type rangeOfString:@"svg" options:NSCaseInsensitiveSearch].location != NSNotFound;
+            if (!is_svg) {
+                NSDictionary *opts = @{
+                    (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                    (id)kCGImageSourceThumbnailMaxPixelSize: @(HEME_ICON_PX),
+                    (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                };
+                cg = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+            }
+        }
+        if (!cg) {
+            // ImageIO cannot rasterize SVG (and a few other vector formats); NSImage may.
+            NSImage *img = [[NSImage alloc] initWithContentsOfFile:nsPath];
+            if (img && img.isValid) {
+                NSSize sz = img.size;
+                if (sz.width <= 0.0 || sz.height <= 0.0 ||
+                    sz.width > (CGFloat)HEME_ICON_MAX_SOURCE_PX ||
+                    sz.height > (CGFloat)HEME_ICON_MAX_SOURCE_PX) {
+                    if (src) CFRelease(src);
+                    return 0u;
+                }
+                cg = [img CGImageForProposedRect:NULL context:nil hints:nil];
+                if (cg) {
+                    CFRetain(cg);
+                }
+            }
+        }
+        if (src) {
+            CFRelease(src);
+        }
+        if (!cg) {
+            return 0u;
+        }
+        size_t iw = CGImageGetWidth(cg);
+        size_t ih = CGImageGetHeight(cg);
+        if (iw == 0u || ih == 0u ||
+            iw > (size_t)HEME_ICON_MAX_SOURCE_PX || ih > (size_t)HEME_ICON_MAX_SOURCE_PX) {
+            CGImageRelease(cg);
+            return 0u;
+        }
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) {
+            CGImageRelease(cg);
+            return 0u;
+        }
+        CGContextRef ctx = CGBitmapContextCreate(out_rgba, HEME_ICON_PX, HEME_ICON_PX, 8u,
+                                                 HEME_ICON_PX * 4u, cs,
+                                                 (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big));
+        CGColorSpaceRelease(cs);
+        if (!ctx) {
+            CGImageRelease(cg);
+            return 0u;
+        }
+        CGContextClearRect(ctx, CGRectMake(0.0, 0.0, HEME_ICON_PX, HEME_ICON_PX));
+        const CGFloat side = (CGFloat)HEME_ICON_PX;
+        CGFloat fw = (CGFloat)iw;
+        CGFloat fh = (CGFloat)ih;
+        CGFloat scale = side / (fw > fh ? fw : fh);
+        CGFloat dw = fw * scale;
+        CGFloat dh = fh * scale;
+        CGFloat dx = (side - dw) * 0.5;
+        CGFloat dy = (side - dh) * 0.5;
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        CGContextDrawImage(ctx, CGRectMake(dx, dy, dw, dh), cg);
+        CGContextRelease(ctx);
+        CGImageRelease(cg);
+        unpremultiply_rgba(out_rgba, (size_t)HEME_ICON_PX * (size_t)HEME_ICON_PX);
+        return ((uint64_t)HEME_ICON_PX << 32) | (uint64_t)HEME_ICON_PX;
+    }
+}
+
+static bool heme_secure_input_enabled = false;
+
+void heme_mac_secure_input(int32_t on) {
+    if (on) {
+        if (!heme_secure_input_enabled) {
+            (void)EnableSecureEventInput();
+            heme_secure_input_enabled = true;
+        }
+    } else if (heme_secure_input_enabled) {
+        (void)DisableSecureEventInput();
+        heme_secure_input_enabled = false;
+    }
+}
+
 size_t heme_mac_decode_image(const uint8_t *path, size_t path_len,
                              uint8_t *out_buf, size_t out_cap,
                              int32_t *out_dims) {
@@ -821,21 +1066,7 @@ size_t heme_mac_decode_image(const uint8_t *path, size_t path_len,
         CGContextRelease(ctx);
         CGImageRelease(image);
 
-        // CoreGraphics only renders premultiplied alpha; callers expect straight RGBA.
-        for (size_t i = 0; i < w * h; i++) {
-            uint8_t *p = px + i * 4u;
-            uint32_t a = p[3];
-            if (a == 0u) {
-                p[0] = 0u;
-                p[1] = 0u;
-                p[2] = 0u;
-            } else if (a < 255u) {
-                for (size_t c = 0; c < 3u; c++) {
-                    uint32_t v = ((uint32_t)p[c] * 255u + a / 2u) / a;
-                    p[c] = (uint8_t)(v > 255u ? 255u : v);
-                }
-            }
-        }
+        unpremultiply_rgba(px, w * h);
         memcpy(out_buf, px, needed);
         free(px);
         return needed;

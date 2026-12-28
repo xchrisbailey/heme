@@ -151,6 +151,52 @@ pub fn heme_switch<Msg>(
     })
 }
 
+// ui.kit keeps these private; they match its own checkbox so rows line up in every theme.
+priv const CHECKBOX_SIZE: f32 = 16.0
+priv const CHECKBOX_ROW_H: f32 = 28.0
+priv const CHECKBOX_GAP: f32 = 8.0
+
+pub fn heme_checkbox<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    checked: bool,
+    move msg: Msg,
+    theme: ui.tokens.Theme,
+    id: ThemeId,
+    pal: HemePalette,
+) {
+    if !id.is_custom() {
+        ui.kit.checkbox(mut v, key, label, if checked { .Checked } else { .Unchecked }, move msg, theme)
+        return
+    }
+    v.stack(key, ui.Box { h: .Fixed { pt: CHECKBOX_ROW_H } }, |mut v| {
+        let owner = v.scope_id().child("action")
+        let action_st = v.style(ui.Style {
+            pad: ui.Insets { left: CHECKBOX_SIZE + CHECKBOX_GAP, top: 6.0, right: 8.0, bottom: 6.0 }
+            bg: .Some(ui.Color.clear())
+            color: .Some(pal.text_primary)
+        })
+        v.button_box("action", label, .Fill, .Fill, action_st, move msg)
+        v.describe_switch(checked)
+        v.row("overlay", ui.Box { h: .Fill, align: .Center }, |mut v| {
+            v.decorative()
+            let box_st = v.style(ui.Style {
+                radius: 4.0
+                corners: .Rounded
+                border_w: if checked { 0.0 } else { 1.5 }
+                bg: .Some(if checked { pal.accent } else { pal.pill_bg })
+                border: if checked { .None } else { .Some(pal.text_muted) }
+                focus_for: owner
+            })
+            v.stack("box", ui.Box { style: box_st, w: .Fixed { pt: CHECKBOX_SIZE }, h: .Fixed { pt: CHECKBOX_SIZE } }, |mut v| {
+                let mark_st = v.style(ui.Style { opacity: if checked { 1.0 } else { 0.0 } })
+                v.system_symbol_styled("mark", "checkmark", CHECKBOX_SIZE, 11.0, 2, .Color { color: pal.on_accent }, mark_st)
+            })
+        })
+    })
+}
+
 pub fn heme_segments<Msg>(
     mut v: ui.View<Msg>,
     key: str,

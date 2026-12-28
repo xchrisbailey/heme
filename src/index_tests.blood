@@ -89,9 +89,13 @@ test "indexer scans depth 2, includes LSUIElement apps, skips app internals, ded
         assert idx.apps[1].name == "Finder"
         assert idx.apps[2].name == "MenuAgent"
         assert idx.apps[3].name == "Safari"
-        assert idx.apps[3].path == "/Applications/Safari.app"
+        if idx.apps[3].kind is .App { path, .. } {
+            assert path == "/Applications/Safari.app"
+        } else {
+            assert false
+        }
         assert idx.apps[4].name == "Terminal Tool"
-        assert idx.apps[4].dir_label == "Utilities"
+        assert idx.apps[4].label == "Utilities"
         assert idx.apps[5].name == "Visual Studio Code"
         assert idx.apps[5].alt_name == "Code"
     }
@@ -128,8 +132,10 @@ test "indexer live macOS scan finds Finder and deduplicated Safari" {
         let safari_count: u64 = 0u64
         let found_finder = false
         for app in idx.apps {
-            if app.bundle_id == "com.apple.Safari" { safari_count = safari_count + 1u64 }
-            if app.bundle_id == "com.apple.finder" { found_finder = true }
+            if app.kind is .App { bundle_id, .. } {
+                if bundle_id == "com.apple.Safari" { safari_count = safari_count + 1u64 }
+                if bundle_id == "com.apple.finder" { found_finder = true }
+            }
         }
         assert found_finder
         assert safari_count == 1u64

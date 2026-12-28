@@ -4,12 +4,24 @@ pub const HOTKEY_SUMMON_ID: u32 = 1u32
 pub const EV_APP_DIR_CHANGED: u32 = 0x4001u32
 pub const EV_MENUBAR_ACTION: u32 = 0x4002u32
 pub const EV_UPDATER_EVENT: u32 = 0x4003u32
+pub const EV_EXTENSION_HOST: u32 = 0x4004u32
+pub const EV_EXTENSION_DIR_CHANGED: u32 = 0x4005u32
 pub const PREWARM_LIMIT: u64 = 32u64
 
 pub const DEFAULT_BUNDLE_ID: str = "com.xchrisbailey.heme"
 pub const DEFAULT_APP_VERSION: str = "0.2.1"
 pub const DEFAULT_UPDATE_FEED_URL: str = "https://github.com/xchrisbailey/heme/releases/latest/download/update.json"
 pub const DEFAULT_UPDATE_PUBLIC_KEY: str = "nflK5tEyFGjT8CPH3mqEsdBCHDhWu/w5sI0cyslu+QM="
+
+pub service HostClipboard {
+    fn write(sh: ui.Window, text: str) -> bool
+}
+
+pub layer HostClipboard.Live: HostClipboard needs { ui.WindowHost } {
+    fn write(sh: ui.Window, text: str) -> bool {
+        sh.clipboard_write(text)
+    }
+}
 
 priv fn position_panel_on_active_display(mut sh: ui.Window, panel_w: f32, panel_h: f32) needs { ui.WindowHost } {
     let dm_opt = sh.display_at_pointer()
@@ -66,6 +78,212 @@ priv fn focus_search_field(
     w.invalidate()
 }
 
+priv fn focus_scene_field(
+    mut app: LauncherApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<LauncherMsg>,
+    id: ui.Id,
+) needs { ui.WindowHost } {
+    if w.control(id).is_none() {
+        let _ = w.step_host_with(app, mut sh, draw_launcher)
+    }
+    w.input_with(mut app, ui.Input.Focus { id }, draw_launcher, on_launcher_msg)
+    w.invalidate()
+}
+
+priv fn apply_secure_input(secure_on: bool, state: LauncherState) -> bool needs { MacPlatform } {
+    let want = wants_secure_input(state)
+    if want != secure_on {
+        MacPlatform.secure_input(want)
+        return want
+    }
+    secure_on
+}
+
+priv fn report_action_error(
+    mut app: LauncherApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<LauncherMsg>,
+    mut host: ExtensionHost,
+    message: str,
+    ext_id: str,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    deliver_ext_msg(mut w, mut app, .ExtActionFailed { message: message.clone(), ext_id: ext_id.clone() })
+    let follow = std.mem.take(mut app.pending_actions)
+    for next in move follow {
+        let rest_opt = execute_extension_action(move next, mut app, mut sh, mut w, mut host)
+        match move rest_opt {
+            .Some(rest) => app.pending_actions.push(move rest)
+            .None => ()
+        }
+    }
+}
+
+pub fn execute_extension_action(
+    move act: LauncherAction,
+    mut app: LauncherApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<LauncherMsg>,
+    mut host: ExtensionHost,
+) -> Option<LauncherAction> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    match move act {
+        .ShowPanel => {
+            let h = compute_panel_height(app.state)
+            sync_scene_resize(mut app, mut sh, mut w, h)
+            position_panel_on_active_display(mut sh, PANEL_WIDTH_PT, h)
+            if app.state.mode is .Search {
+                focus_search_field(mut app, mut sh, mut w)
+            }
+            let kind = w.step_host_with(app, mut sh, draw_launcher)
+            let _ = sh.present(mut w, kind, w.wants_frame())
+            sh.set_visible(true)
+            app.state.panel_on_screen = true
+            if ext_form_top_focus_id(app.state) is .Some(id) {
+                focus_scene_field(mut app, mut sh, mut w, id)
+            }
+            .None
+        }
+        .HidePanel { restore_pid } => {
+            if !app.state.visible {
+                host.cancel_scheduled()
+                if restore_pid > 0 {
+                    let _ = sh.hide_to_app(restore_pid)
+                } else {
+                    sh.set_visible(false)
+                }
+                app.state.panel_on_screen = false
+            }
+            .None
+        }
+        .ResizePanel { height_pt } => {
+            sync_scene_resize(mut app, mut sh, mut w, height_pt)
+            .None
+        }
+        .FocusSearch => {
+            focus_search_field(mut app, mut sh, mut w)
+            .None
+        }
+        .Quit => .Some(.Quit)
+        .SendExtRequest { token, ext_id, req } => {
+            host.submit(token, ext_id, move req)
+            .None
+        }
+        .ScheduleExtQuery { token, ext_id, command_id, text } => {
+            host.schedule_query(token, ext_id, command_id, text, std.sys.Clock.now())
+            .None
+        }
+        .CopyText { text } => {
+            if !HostClipboard.write(sh, text) {
+                report_action_error(mut app, mut sh, mut w, mut host, "Could not copy to the clipboard", "")
+            }
+            .None
+        }
+        .OpenTarget { target } => {
+            if !is_valid_open_target(target) {
+                report_action_error(mut app, mut sh, mut w, mut host, "Cannot open ${target}: not a URL or absolute path", "")
+            } else if !MacPlatform.open_target(target) {
+                report_action_error(mut app, mut sh, mut w, mut host, "Could not open ${target}", "")
+            }
+            .None
+        }
+        .RevealPath { path } => {
+            if !is_valid_local_path(path) {
+                report_action_error(mut app, mut sh, mut w, mut host, "Cannot reveal ${path}: not an absolute path", "")
+            } else if !MacPlatform.reveal_in_finder(path) {
+                report_action_error(mut app, mut sh, mut w, mut host, "Could not reveal ${path}", "")
+            }
+            .None
+        }
+        .OpenLog { ext_id } => {
+            let home = std.sys.Env.var("HOME") ?? ""
+            let paths = extension_paths(home, ext_id)
+            let exists = std.sys.Fs.exists(paths.log) catch {
+                std.sys.IoError { .. } => false
+            }
+            if !exists {
+                report_action_error(mut app, mut sh, mut w, mut host, "No log file for '${ext_id}' yet", ext_id)
+            } else if !MacPlatform.open_target(paths.log) {
+                report_action_error(mut app, mut sh, mut w, mut host, "Could not open the log file for '${ext_id}'", ext_id)
+            }
+            .None
+        }
+        .FocusFormField { id } => {
+            focus_scene_field(mut app, mut sh, mut w, id)
+            .None
+        }
+        .PasteFormText { field } => {
+            let text = sh.clipboard_read() ?? ""
+            if !text.is_empty() {
+                deliver_ext_msg(mut w, mut app, .ExtForm { msg: .DocPaste { field, text } })
+            }
+            .None
+        }
+        .SetExtensionEnabled { id, dir, on } => {
+            let root = extension_root_for(app.state)
+            let appearance = extension_appearance(app.state)
+            let store_path = extension_store_path()
+            let _ = set_extension_enabled(mut app, mut host, store_path, id, dir, on, root, appearance)
+            if app.state.visible {
+                sync_scene_resize(mut app, mut sh, mut w, compute_panel_height(app.state))
+            }
+            w.invalidate()
+            .None
+        }
+        .RescanExtensions => {
+            let root = extension_root_for(app.state)
+            let appearance = extension_appearance(app.state)
+            rescan_extensions(mut app, mut host, root, appearance)
+            if app.state.visible {
+                sync_scene_resize(mut app, mut sh, mut w, compute_panel_height(app.state))
+            }
+            w.invalidate()
+            .None
+        }
+        .OpenExtensionsFolder => {
+            let root = extension_root_for(app.state)
+            let _ = apply_open_extensions_folder(mut app.state, root)
+            w.invalidate()
+            .None
+        }
+        other => .Some(move other)
+    }
+}
+
+pub fn pump_extension_events(
+    mut app: LauncherApp,
+    mut w: ui.Scene<LauncherMsg>,
+    mut host: ExtensionHost,
+) -> Vec<LauncherAction> {
+    let out: Vec<LauncherAction> = Vec.new<LauncherAction>()
+    let hevents = host.drain_events()
+    for hev in move hevents {
+        let msg: LauncherMsg = match move hev {
+            .Replied { token, reply } => .ExtReplied { token, reply }
+            .Failed { token, reason, log_tail } => .ExtFailed { token, reason, log_tail }
+        }
+        deliver_ext_msg(mut w, mut app, move msg)
+        let drained = std.mem.take(mut app.pending_actions)
+        for act in move drained {
+            out.push(move act)
+        }
+    }
+    move out
+}
+
 priv fn execute_actions(
     move actions: Vec<LauncherAction>,
     mut app: LauncherApp,
@@ -73,28 +291,13 @@ priv fn execute_actions(
     mut w: ui.Scene<LauncherMsg>,
     mb_handle: Option<MenuBarHandle>,
     upd_client: bsparkle.ClientHandle,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.WindowHost, MacPlatform } {
+    mut host: ExtensionHost,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, MacPlatform, HostClipboard } {
     let keep_running = true
     for act in move actions {
-        match move act {
-            .ShowPanel => {
-                let h = compute_panel_height(app.state)
-                sync_scene_resize(mut app, mut sh, mut w, h)
-                position_panel_on_active_display(mut sh, PANEL_WIDTH_PT, h)
-                if app.state.mode is .Search {
-                    focus_search_field(mut app, mut sh, mut w)
-                }
-                let kind = w.step_host_with(app, mut sh, draw_launcher)
-                let _ = sh.present(mut w, kind, w.wants_frame())
-                sh.set_visible(true)
-            }
-            .HidePanel { restore_pid } => {
-                if restore_pid > 0 {
-                    let _ = sh.hide_to_app(restore_pid)
-                } else {
-                    sh.set_visible(false)
-                }
-            }
+        let rest_opt = execute_extension_action(move act, mut app, mut sh, mut w, mut host)
+        let .Some(rest) = move rest_opt else { continue }
+        match move rest {
             .LaunchApp { path, bundle_id, app_id } => {
                 let _ = app_id
                 let _ = MacPlatform.launch_or_focus(path, bundle_id)
@@ -102,14 +305,11 @@ priv fn execute_actions(
             .RevealApp { path } => {
                 let _ = MacPlatform.reveal_in_finder(path)
             }
-            .ResizePanel { height_pt } => {
-                sync_scene_resize(mut app, mut sh, mut w, height_pt)
-            }
             .RebindHotkey { chord } => {
                 let ok = sh.register_hotkey(HOTKEY_SUMMON_ID, chord.key_code, chord.mods)
                 let follow = app.state.on_hotkey_rebind_result(chord, ok)
                 if !follow.is_empty() {
-                    let still = execute_actions(move follow, mut app, mut sh, mut w, mb_handle, upd_client)
+                    let still = execute_actions(move follow, mut app, mut sh, mut w, mb_handle, upd_client, mut host)
                     if !still { keep_running = false }
                 }
                 w.invalidate()
@@ -118,7 +318,7 @@ priv fn execute_actions(
                 let status = MacPlatform.set_login_item(enabled)
                 let follow = app.state.on_login_item_result(status)
                 if !follow.is_empty() {
-                    let still = execute_actions(move follow, mut app, mut sh, mut w, mb_handle, upd_client)
+                    let still = execute_actions(move follow, mut app, mut sh, mut w, mb_handle, upd_client, mut host)
                     if !still { keep_running = false }
                 }
                 w.invalidate()
@@ -145,7 +345,12 @@ priv fn execute_actions(
             }
             .SaveConfig => {
                 try { app.state.config.save()? } catch {
-                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("heme: failed to save config")
+                    err => {
+                        std.sys.Stdio.eprintln(config_save_error_note(err))
+                        if app.state.note_config_save_error(err) {
+                            w.invalidate()
+                        }
+                    }
                 }
             }
             .SaveFrecency => {
@@ -156,6 +361,7 @@ priv fn execute_actions(
             .UpdateTheme { theme, id } => {
                 let _ = sh.set_theme(theme)
                 let _ = sh.set_glass(glass_knobs_for(id, theme))
+                host.update_appearance(if theme is .Light { "light" } else { "dark" })
                 if id != app.art.id {
                     let prev_art = app.art
                     app.art = load_theme_art(mut sh, id)
@@ -163,12 +369,11 @@ priv fn execute_actions(
                 }
                 w.invalidate()
             }
-            .FocusSearch => {
-                focus_search_field(mut app, mut sh, mut w)
-            }
             .Quit => {
+                host.shutdown()
                 keep_running = false
             }
+            _ => {}
         }
     }
     keep_running
@@ -208,21 +413,28 @@ priv fn run_launcher() -> u8 needs {
     bsparkle.Platform,
     ui.WindowHost,
     MacPlatform,
+    HostClipboard,
 } {
     let cfg = Config.load()
     let (upd_cfg, bundle_ver) = build_updater_config(cfg.auto_check_updates)
 
     bsparkle.with_client(upd_cfg, |upd_client| -> u8 {
         let frec = FrecencyStore.load()
-        let index = AppIndex.scan(cfg)
         let now_s = now_epoch_s()
         let sys_dark = MacPlatform.system_is_dark()
+        let host_home = std.sys.Env.var("HOME") ?? ""
+        let host_theme = resolve_theme(cfg.theme, sys_dark)
+        let host_appearance = if host_theme is .Light { "light" } else { "dark" }
+        let host_version = if bundle_ver.is_empty() { DEFAULT_APP_VERSION.clone() } else { bundle_ver.clone() }
+        let host_cfg = HostConfig.new(Vec.new<ExtensionManifest>(), cfg.extension_settings, host_version, host_appearance, host_home)
+        with_extension_host(host_cfg, |mut host| -> u8 {
         let login_st = MacPlatform.login_item_status()
         let init_running = MacPlatform.running_bundle_ids()
 
+        let base_apps = AppIndex.scan(cfg)
         let state = LauncherState.new(move cfg, sys_dark, login_st)
+        state.ext_store = ExtensionStore.load()
         state.running_bundle_ids = move init_running
-        state.prewarm_paths = build_prewarm_paths(index, frec, now_s, PREWARM_LIMIT)
         state.set_install_capability(upd_client.install_capability())
         let prev_err = upd_client.last_install_error()
         if !prev_err.is_empty() {
@@ -231,11 +443,22 @@ priv fn run_launcher() -> u8 needs {
         state.set_app_version(bundle_ver.clone())
 
         let ranker = Ranker.new()
-        state.rerank(index, mut ranker, frec, now_s)
+        let app = LauncherApp {
+            state: move state
+            index: base_apps
+            ranker
+            frecency: frec
+            now_s
+            pending_actions: []
+        }
+        let ext_root = extensions_root()
+        rescan_extensions(mut app, mut host, ext_root, host_appearance)
+        app.state.prewarm_paths = build_prewarm_paths(app.index, app.frecency, now_s, PREWARM_LIMIT)
+        app.state.rerank(app.index, mut app.ranker, app.frecency, now_s)
 
-        let init_theme = state.effective_theme
-        let init_hk = state.config.hotkey
-        let init_h = compute_panel_height(state)
+        let init_theme = app.state.effective_theme
+        let init_hk = app.state.config.hotkey
+        let init_h = compute_panel_height(app.state)
         let sh = ui.Window.open(
             PANEL_WIDTH_PT,
             init_h,
@@ -249,7 +472,7 @@ priv fn run_launcher() -> u8 needs {
         defer sh.close()
 
         let _ = sh.set_dock_icon_visible(false)
-        let _ = sh.set_glass(glass_knobs_for(state.theme_id(), init_theme))
+        let _ = sh.set_glass(glass_knobs_for(app.state.theme_id(), init_theme))
         let _ = sh.register_hotkey(HOTKEY_SUMMON_ID, init_hk.key_code, init_hk.mods)
 
         let upd_wake: Option<ui.FdWake> = if upd_client.wake_fd() >= 0 {
@@ -265,7 +488,20 @@ priv fn run_launcher() -> u8 needs {
             }
         }
 
-        let mb_handle = MacPlatform.menubar_create(state.config.show_menu_bar_icon)
+        let host_wake: Option<ui.FdWake> = if host.wake_fd() >= 0 {
+            sh.watch_fd(host.wake_fd(), EV_EXTENSION_HOST)
+        } else {
+            .None
+        }
+        defer {
+            let taken = std.mem.take(mut host_wake)
+            if taken is .Some(fw) {
+                let fw_mut = fw
+                fw_mut.close()
+            }
+        }
+
+        let mb_handle = MacPlatform.menubar_create(app.state.config.show_menu_bar_icon)
         defer {
             if mb_handle is .Some(mb) {
                 MacPlatform.menubar_destroy(mb)
@@ -285,7 +521,8 @@ priv fn run_launcher() -> u8 needs {
         }
 
         let home = std.sys.Env.var("HOME") ?? ""
-        let watch_dirs = watch_root_dirs(home, state.config.extra_dirs.view_of())
+        app.state.home = home.clone()
+        let watch_dirs = watch_root_dirs(home, app.state.config.extra_dirs.view_of())
         let watch_handle = MacPlatform.watch_start(watch_dirs.view_of())
         defer {
             if watch_handle is .Some(wh) {
@@ -305,16 +542,11 @@ priv fn run_launcher() -> u8 needs {
             }
         }
 
-        let initial_art = load_theme_art(mut sh, ThemeId.of(state.config.theme))
-        let app = LauncherApp {
-            state: move state
-            index: move index
-            ranker: move ranker
-            frecency: move frec
-            now_s
-            pending_actions: []
-            art: initial_art
-        }
+        app.art = load_theme_art(mut sh, app.state.theme_id())
+        let ext_config_dir = config_dir()
+        let extension_watcher = ExtensionWatcher.start(mut sh, ext_root, ext_config_dir, home, EV_EXTENSION_DIR_CHANGED)
+        defer { extension_watcher.stop() }
+        let extension_watch_debounce = ExtensionWatchDebounce.new()
 
         let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, init_h)
 
@@ -329,13 +561,25 @@ priv fn run_launcher() -> u8 needs {
         let outline = ui.OutlineText {}
 
         let running = true
+        let secure_on = false
         while running {
+            let wait_now = std.sys.Clock.now()
             let wait_ms: u64 = if !app.state.visible {
                 60_000u64
-            } else if w.wants_frame() {
+            } else if w.wants_frame() || extension_images_pending(app) {
                 16u64
             } else {
                 60_000u64
+            }
+            if host.next_wait_ms(wait_now) is .Some(host_ms) {
+                if host_ms < wait_ms {
+                    wait_ms = host_ms
+                }
+            }
+            if extension_watch_debounce.next_wait_ms(wait_now) is .Some(ext_ms) {
+                if ext_ms < wait_ms {
+                    wait_ms = ext_ms
+                }
             }
             let n = sh.poll_window(wait_ms, mut ev_buf.items.slice_mut(0u64, 32u64), mut w, outline)
             app.now_s = now_epoch_s()
@@ -367,6 +611,16 @@ priv fn run_launcher() -> u8 needs {
                     if !running {
                         break
                     }
+                } else if ev.kind == EV_EXTENSION_HOST {
+                    host.ack_wake()
+                    if host_wake is .Some(fw) {
+                        let _ = fw.rearm()
+                    }
+                    let acts = pump_extension_events(mut app, mut w, mut host)
+                    if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
+                        running = false
+                        break
+                    }
                 } else if ev.kind == EV_APP_DIR_CHANGED {
                     if watch_handle is .Some(wh) {
                         MacPlatform.watch_drain(wh.pipe_fd)
@@ -374,19 +628,26 @@ priv fn run_launcher() -> u8 needs {
                     if fd_wake is .Some(fw) {
                         let _ = fw.rearm()
                     }
-                    let next_idx = AppIndex.scan(app.state.config)
-                    let diff = AppIndex.diff(app.index, next_idx)
+                    let next_apps = AppIndex.scan(app.state.config)
+                    let diff = AppIndex.diff(app.index, next_apps)
                     for mp in diff.modified_paths {
                         let _ = sh.evict_icon(mp)
                     }
                     for rp in diff.removed {
                         let _ = sh.evict_icon(rp)
                     }
-                    app.index = move next_idx
+                    app.index = build_catalog(next_apps, app.state.ext_scan, app.state.ext_store)
                     if app.state.visible {
                         app.state.rerank(app.index, mut app.ranker, app.frecency, app.now_s)
                         sync_scene_resize(mut app, mut sh, mut w, compute_panel_height(app.state))
                     }
+                } else if ev.kind == EV_EXTENSION_DIR_CHANGED {
+                    extension_watcher_drain(extension_watcher)
+                    let moved = extension_watcher.retarget(mut sh, ext_root, ext_config_dir, home, EV_EXTENSION_DIR_CHANGED)
+                    if !moved {
+                        extension_watcher_rearm(extension_watcher)
+                    }
+                    extension_watch_debounce.mark(std.sys.Clock.now())
                 } else if ev.kind == EV_MENUBAR_ACTION {
                     if mb_handle is .Some(mb) {
                         while true {
@@ -406,7 +667,7 @@ priv fn run_launcher() -> u8 needs {
                                     app.frecency,
                                     app.now_s,
                                 )
-                                if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client) {
+                                if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
                                     running = false
                                     break
                                 }
@@ -423,7 +684,7 @@ priv fn run_launcher() -> u8 needs {
                                     app.frecency,
                                     app.now_s,
                                 )
-                                if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client) {
+                                if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
                                     running = false
                                     break
                                 }
@@ -442,7 +703,7 @@ priv fn run_launcher() -> u8 needs {
                                 )
                                 app.state.set_update_state(.Checking)
                                 acts.push(.CheckForUpdates)
-                                if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client) {
+                                if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
                                     running = false
                                     break
                                 }
@@ -460,12 +721,10 @@ priv fn run_launcher() -> u8 needs {
                     }
                 } else if ev.kind == ui.engine.EV_HOTKEY && ev.a.to_u32() == HOTKEY_SUMMON_ID {
                     if app.state.visible {
-                        let prev_pid = app.state.prev_app_pid
-                        app.state.visible = false
-                        if prev_pid > 0 {
-                            let _ = sh.hide_to_app(prev_pid)
-                        } else {
-                            sh.set_visible(false)
+                        let acts = app.state.reduce(.Dismiss, app.index, mut app.ranker, mut app.frecency, app.now_s)
+                        if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
+                            running = false
+                            break
                         }
                     } else {
                         let prev_pid = MacPlatform.frontmost_pid()
@@ -480,33 +739,43 @@ priv fn run_launcher() -> u8 needs {
                             app.frecency,
                             app.now_s,
                         )
-                        if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client) {
+                        if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
                             running = false
                             break
                         }
                     }
                 } else if ev.kind == ui.engine.EV_BLUR {
                     let acts = app.state.on_blur()
-                    if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client) {
+                    if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
                         running = false
                         break
                     }
                 } else if ev.kind == ui.engine.EV_FOCUS {
-                    if app.state.visible && (app.state.mode is .Search) && w.focused() != search_field_id() {
-                        focus_search_field(mut app, mut sh, mut w)
+                    app.state.app_active = true
+                    if app.state.visible {
+                        match top_focus_target(app.state) {
+                            .Some(id) => if w.focused() != id {
+                                if id == search_field_id() {
+                                    focus_search_field(mut app, mut sh, mut w)
+                                } else {
+                                    focus_scene_field(mut app, mut sh, mut w, id)
+                                }
+                            },
+                            .None => ()
+                        }
                     }
                 } else if ev.kind == ui.engine.EV_KEY && (app.state.mode is .Settings { recording_hotkey: true, .. }) {
                     if ev.input(0.0, 0.0) is .Some(.Key { key, mods }) {
                         if key is .Escape {
                             let acts = app.state.reduce(.CancelRecordHotkey, app.index, mut app.ranker, mut app.frecency, app.now_s)
-                            if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client) {
+                            if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
                                 running = false
                                 break
                             }
                             w.invalidate()
                         } else if HotkeyChord.from_key_event(key, mods) is .Some(chord) {
                             let acts = app.state.reduce(.RecordedHotkey(chord), app.index, mut app.ranker, mut app.frecency, app.now_s)
-                            if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client) {
+                            if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
                                 running = false
                                 break
                             }
@@ -516,7 +785,7 @@ priv fn run_launcher() -> u8 needs {
                     let alive = sh.route_event_with(ev, mut w, mut app, draw_launcher, on_launcher_msg)
                     if !app.pending_actions.is_empty() {
                         let drained = std.mem.take(mut app.pending_actions)
-                        if !execute_actions(move drained, mut app, mut sh, mut w, mb_handle, upd_client) {
+                        if !execute_actions(move drained, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
                             running = false
                             break
                         }
@@ -528,20 +797,49 @@ priv fn run_launcher() -> u8 needs {
                 }
             }
 
+            if running {
+                let due_now = std.sys.Clock.now()
+                if extension_watch_debounce.take_due(due_now) {
+                    let appearance = extension_appearance(app.state)
+                    rescan_extensions(mut app, mut host, ext_root, appearance)
+                    let _ = extension_watcher.retarget(mut sh, ext_root, ext_config_dir, home, EV_EXTENSION_DIR_CHANGED)
+                    if app.state.visible {
+                        sync_scene_resize(mut app, mut sh, mut w, compute_panel_height(app.state))
+                    } else {
+                        w.invalidate()
+                    }
+                }
+                host.flush_due(due_now, app.state.ext_views)
+            }
+
+            ext_form_flush_ops(mut w, mut app)
+            secure_on = apply_secure_input(secure_on, app.state)
             if running && app.state.visible {
+                if prepare_extension_images(mut app, mut sh) {
+                    w.invalidate()
+                }
                 let kind = w.step_host_with(app, mut sh, draw_launcher)
                 if !(kind is .Idle) || sh.has_pending_submit() {
                     let _ = sh.present(mut w, kind, w.wants_frame())
                 }
             }
         }
+        if secure_on {
+            MacPlatform.secure_input(false)
+        }
 
+        host.shutdown()
         0u8
+        })
     })
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, bsparkle.Live, ui.WindowHost, HemeMacSys, MacPlatformLive } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bsparkle.Live, ui.WindowHost, HemeMacSys, MacPlatformLive, HostClipboard.Live } {
+        let args = std.os.args()
+        if lua_host_cli(args.view_of()) is .Some(code) {
+            return code
+        }
         if bsparkle.maybe_run_apply_helper() is .Some(code) {
             return code
         }

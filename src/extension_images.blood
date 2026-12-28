@@ -1,0 +1,187 @@
+namespace heme
+
+/// Decoded (or already uploaded) extension item icons, keyed by resolved file path.
+/// Decoding happens outside reduce/draw, only for visible rows, a few files per frame.
+pub const EXT_IMAGE_CACHE_CAP: u64 = 256u64
+pub const EXT_IMAGE_BATCH_PER_FRAME: u64 = 4u64
+
+pub enum ExtImageEntryState {
+    Decoded { pub width: u32, pub height: u32, pub rgba: Vec<u8> }
+    Ready { pub id: ui.ImageId, pub width: u32, pub height: u32 }
+    Failed
+}
+
+pub struct ExtImageEntry {
+    pub path: str
+    pub state: ExtImageEntryState
+    pub last_used: u64
+}
+
+pub struct ExtImageCache {
+    pub entries: Vec<ExtImageEntry>
+    pub cap: u64
+    pub tick: u64
+    pub decode_attempts: u64
+    pub pending_release: Vec<ui.ImageId>
+}
+
+pub fn ExtImageCache.new() -> ExtImageCache {
+    ExtImageCache {
+        entries: []
+        cap: EXT_IMAGE_CACHE_CAP
+        tick: 0u64
+        decode_attempts: 0u64
+        pending_release: []
+    }
+}
+
+pub fn ExtImageCache.find(cache: ExtImageCache, path: str) -> Option<u64> {
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].path == path {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn ExtImageCache.ready_id(cache: ExtImageCache, path: str) -> Option<ui.ImageId> {
+    match cache.find(path) {
+        .Some(ix) => match cache.entries[ix].state {
+            .Ready { id, .. } => .Some(id)
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+priv fn ExtImageCache.evict_one(mut cache: ExtImageCache) {
+    if cache.entries.is_empty() { return }
+    let oldest: u64 = 0u64
+    for i in 1u64..cache.entries.len() {
+        if cache.entries[i].last_used < cache.entries[oldest].last_used {
+            oldest = i
+        }
+    }
+    let old_opt: Option<ExtImageEntry> = try {
+        .Some(cache.entries.remove(oldest)?)
+    } catch {
+        std.NotFound { .. } => .None
+    }
+    if old_opt is .Some(old) {
+        let entry = old
+        match entry.state {
+            .Ready { id, .. } => {
+                if !id.is_none() {
+                    cache.pending_release.push(id)
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Decodes path into the cache once. Failures stay cached so a bad file is never retried while it
+/// remains at the head of the cache.
+pub fn ExtImageCache.ensure_decoded(mut cache: ExtImageCache, path: str) needs { MacPlatform } {
+    match cache.find(path) {
+        .Some(ix) => {
+            cache.tick = cache.tick + 1u64
+            cache.entries[ix].last_used = cache.tick
+            return
+        }
+        .None => ()
+    }
+    let cap = if cache.cap == 0u64 { 1u64 } else { cache.cap }
+    while cache.entries.len() >= cap {
+        cache.evict_one()
+    }
+    cache.tick = cache.tick + 1u64
+    cache.decode_attempts = cache.decode_attempts + 1u64
+    match MacPlatform.decode_icon(path) {
+        .Some(img) => {
+            cache.entries.push(ExtImageEntry {
+                path: path.clone()
+                state: .Decoded { width: img.w.to_u32(), height: img.h.to_u32(), rgba: img.rgba }
+                last_used: cache.tick
+            })
+        }
+        .None => {
+            cache.entries.push(ExtImageEntry {
+                path: path.clone()
+                state: .Failed
+                last_used: cache.tick
+            })
+        }
+    }
+}
+
+/// Uploads newly decoded images and releases evicted GPU images. Returns true when a visible
+/// image id changed, so the caller can invalidate the scene.
+pub fn ExtImageCache.flush(mut cache: ExtImageCache, mut sh: ui.Window) -> bool needs { ui.WindowHost } {
+    for i in 0..cache.pending_release.len() {
+        sh.release_image(cache.pending_release[i])
+    }
+    cache.pending_release.clear()
+    let changed = false
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].state is .Decoded { .. } {
+            let old = std.mem.replace(mut cache.entries[i].state, .Failed)
+            match move old {
+                .Decoded { width, height, rgba } => {
+                    let id = sh.upload_image(rgba.view_of(), width.to_u64(), height.to_u64())
+                    if id.is_none() {
+                        cache.entries[i].state = .Failed
+                    } else {
+                        cache.entries[i].state = .Ready { id, width, height }
+                        changed = true
+                    }
+                }
+                .Ready { id, width, height } => {
+                    cache.entries[i].state = .Ready { id, width, height }
+                }
+                .Failed => ()
+            }
+        }
+    }
+    changed
+}
+
+pub fn ext_icon_ends_with(name: str, suffix: str) -> bool {
+    let n = name.len()
+    let s = suffix.len()
+    if s > n { return false }
+    for i in 0..s {
+        let a = name.byte(n - s + i)
+        let b = suffix.byte(i)
+        let af = if a >= 65u8 && a <= 90u8 { a + 32u8 } else { a }
+        if af != b { return false }
+    }
+    true
+}
+
+pub fn ext_image_path(path: str) -> bool {
+    ext_icon_ends_with(path, ".png")
+        || ext_icon_ends_with(path, ".jpg")
+        || ext_icon_ends_with(path, ".jpeg")
+        || ext_icon_ends_with(path, ".gif")
+        || ext_icon_ends_with(path, ".icns")
+        || ext_icon_ends_with(path, ".svg")
+        || ext_icon_ends_with(path, ".webp")
+        || ext_icon_ends_with(path, ".tiff")
+        || ext_icon_ends_with(path, ".tif")
+}
+
+pub fn ext_path_has_dotdot(path: str) -> bool {
+    let start: u64 = 0u64
+    let n = path.len()
+    for i in 0..(n + 1u64) {
+        if i == n || path.byte(i) == 47u8 {
+            if i - start == 2u64 && path.byte(start) == 46u8 && path.byte(start + 1u64) == 46u8 {
+                return true
+            }
+            start = i + 1u64
+        }
+    }
+    false
+}
+

@@ -10,6 +10,8 @@ test "config defaults and clamping" {
     assert c.max_results == 8u64
     assert c.extra_dirs.is_empty()
     assert c.excluded_apps.is_empty()
+    assert c.extension_settings.len() == 0u64
+    assert !c.load_failed
 
     assert clamp_max_results(0i64) == 4u64
     assert clamp_max_results(-10i64) == 4u64
@@ -30,6 +32,53 @@ test "config parse_toml reads all fields and clamps max_results" {
     assert cfg.extra_dirs[0] == "/opt/apps"
     assert cfg.excluded_apps.len() == 1u64
     assert cfg.excluded_apps[0] == "com.example.helper"
+}
+
+@derive(std.Json, Eq)
+priv struct ConfigExtNested {
+    when: str
+    ratio: f64
+}
+
+@derive(std.Json, Eq)
+priv struct ConfigExtProbe {
+    token: str
+    limit: i64
+    enabled: bool
+    tags: Vec<str>
+    nested: ConfigExtNested
+}
+
+test "config parses extension tables into JSON settings" {
+    let raw = """
+[extensions.gh]
+token = 'say "hi"'
+limit = 42
+enabled = true
+tags = ["a", "b"]
+
+[extensions.gh.nested]
+when = 1979-05-27T07:32:00Z
+ratio = 1.5
+
+[extensions.other]
+count = 0
+"""
+    let cfg = Config.parse_toml(raw)
+    assert cfg.extension_settings.len() == 2u64
+    let .Some(gh_json) = cfg.extension_settings.get_view("gh") else { assert false }
+    let probe: ConfigExtProbe = std.json.decode(gh_json)?
+    assert probe.token == "say \"hi\""
+    assert probe.limit == 42i64
+    assert probe.enabled
+    assert probe.tags.len() == 2u64
+    assert probe.tags[0] == "a"
+    assert probe.tags[1] == "b"
+    assert probe.nested.when == "1979-05-27T07:32:00Z"
+    assert probe.nested.ratio == 1.5
+
+    let .Some(other_json) = cfg.extension_settings.get_view("other") else { assert false }
+    assert other_json == "{\"count\":0}"
 }
 
 test "config corrupt toml falls back to defaults" {
@@ -79,6 +128,155 @@ test "config save_to and load_from round-trip and preserve comments under MemFs"
     }
 }
 
+test "config save preserves extension tables and never writes them" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/heme/config.toml"
+        std.sys.Fs.make_dir_all("/cfg/heme")?
+        std.sys.write_text(
+            path,
+            "# my comment\ntheme = \"dark\"\n\n[extensions.gh]\ntoken = 'say \"hi\"'\nlimit = 42\n\n[extensions.gh.nested]\nwhen = 1979-05-27T07:32:00Z\n"
+        )?
+        let cfg = Config.load_from(path)
+        assert cfg.theme is .Dark
+        assert cfg.extension_settings.len() == 1u64
+
+        cfg.theme = .Light
+        cfg.extension_settings.insert("injected", "{}")
+        cfg.save_to(path)?
+
+        let updated = std.sys.Fs.read_text(path)?
+        assert updated.contains("# my comment")
+        assert updated.contains("[extensions.gh]")
+        assert updated.contains("limit = 42")
+        assert updated.contains("[extensions.gh.nested]")
+        assert !updated.contains("injected")
+
+        let reloaded = Config.load_from(path)
+        assert reloaded.theme is .Light
+        assert reloaded.extension_settings.len() == 1u64
+        let .Some(gh_json) = reloaded.extension_settings.get_view("gh") else { assert false }
+        assert gh_json.contains("say \\\"hi\\\"")
+
+        let only_ext = "/cfg/heme/only-ext.toml"
+        std.sys.write_text(only_ext, "[extensions.gh]\nlimit = 42\n")?
+        let only_cfg = Config.load_from(only_ext)
+        only_cfg.theme = .Light
+        only_cfg.save_to(only_ext)?
+        let only_reloaded = Config.load_from(only_ext)
+        assert only_reloaded.theme is .Light
+        assert only_reloaded.extension_settings.len() == 1u64
+        let .Some(only_json) = only_reloaded.extension_settings.get_view("gh") else { assert false }
+        assert only_json == "{\"limit\":42}"
+    }
+}
+
+test "config save leaves an invalid file byte-for-byte unchanged" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/heme/config.toml"
+        std.sys.Fs.make_dir_all("/cfg/heme")?
+        let raw = "# user config\nhotkey = [broken\n"
+        std.sys.write_text(path, raw)?
+
+        let cfg = Config.default()
+        cfg.theme = .Light
+        let outcome = ""
+        try {
+            cfg.save_to(path)?
+            outcome = "saved"
+        } catch {
+            ConfigSaveError.BrokenConfig => outcome = "broken"
+            ConfigSaveError.Io => outcome = "io"
+        }
+        assert outcome == "broken"
+        assert std.sys.Fs.read_text(path)? == raw
+        let broken_cfg = Config.load_from(path)
+        assert broken_cfg.theme is .System
+        assert broken_cfg.load_failed
+
+        let bad_utf8: [u8] = [104u8, 111u8, 116u8, 255u8]
+        std.sys.Fs.write_atomic(path, bad_utf8)?
+        let bad_outcome = ""
+        try {
+            cfg.save_to(path)?
+            bad_outcome = "saved"
+        } catch {
+            ConfigSaveError.BrokenConfig => bad_outcome = "broken"
+            ConfigSaveError.Io => bad_outcome = "io"
+        }
+        assert bad_outcome == "broken"
+        let still_bad_utf8 = false
+        let _ = try {
+            std.sys.Fs.read_text(path)?
+            still_bad_utf8 = false
+        } catch {
+            std.Malformed { .. } => still_bad_utf8 = true
+            std.sys.IoError { .. } => still_bad_utf8 = false
+        }
+        assert still_bad_utf8
+    }
+}
+
+test "config save writes defaults when the file is missing or empty" {
+    provide { std.sys.MemFs } {
+        let cfg = Config.default()
+        cfg.max_results = 10u64
+
+        let missing = "/cfg/heme/missing.toml"
+        let missing_cfg = Config.load_from(missing)
+        assert !missing_cfg.load_failed
+        cfg.save_to(missing)?
+        let missing_text = std.sys.Fs.read_text(missing)?
+        assert missing_text.contains("max_results = 10")
+        assert missing_text.contains("hotkey =")
+
+        let empty = "/cfg/heme/empty.toml"
+        std.sys.Fs.make_dir_all("/cfg/heme")?
+        std.sys.write_text(empty, "")?
+        let empty_cfg = Config.load_from(empty)
+        assert !empty_cfg.load_failed
+        cfg.save_to(empty)?
+        let empty_text = std.sys.Fs.read_text(empty)?
+        assert empty_text.contains("max_results = 10")
+        assert empty_text.contains("hotkey =")
+    }
+}
+
+test "config loaded broken blocks saving after the file is repaired" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/heme/config.toml"
+        std.sys.Fs.make_dir_all("/cfg/heme")?
+        std.sys.write_text(path, "hotkey = [broken\n")?
+        let cfg = Config.load_from(path)
+        assert cfg.load_failed
+        assert cfg.theme is .System
+
+        let repaired = "hotkey = \"opt+space\"\ntheme = \"dark\"\nmax_results = 12\n"
+        std.sys.write_text(path, repaired)?
+        cfg.theme = .Light
+        let outcome = ""
+        try {
+            cfg.save_to(path)?
+            outcome = "saved"
+        } catch {
+            ConfigSaveError.BrokenConfig => outcome = "broken"
+            ConfigSaveError.Io => outcome = "io"
+        }
+        assert outcome == "broken"
+        assert std.sys.Fs.read_text(path)? == repaired
+
+        let restarted = Config.load_from(path)
+        assert !restarted.load_failed
+        assert restarted.theme is .Dark
+        assert restarted.max_results == 12u64
+        restarted.theme = .Light
+        restarted.save_to(path)?
+        let saved = Config.load_from(path)
+        assert !saved.load_failed
+        assert saved.theme is .Light
+        assert saved.max_results == 12u64
+    }
+}
+
 test "config parses custom theme slugs case-insensitively" {
     assert ThemeMode.parse("BLOOD-RUSH") is .Some(.BloodRush)
     assert ThemeMode.parse(" neon-ronin ") is .Some(.NeonRonin)
@@ -108,5 +306,14 @@ test "config custom theme round-trips through MemFs" {
         assert saved_text.contains("theme = \"pixel-dungeon\"")
         let reloaded = Config.load_from(path)
         assert reloaded.theme is .PixelDungeon
+    }
+}
+
+/// Parses a TOML configuration string, falling back field-by-field (or wholly on syntax errors)
+/// to `Config.default()`.
+pub fn Config.parse_toml(text: str) -> Config {
+    match parse_toml_checked(text) {
+        .Some(cfg) => move cfg
+        .None => Config.default()
     }
 }

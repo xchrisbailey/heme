@@ -1,0 +1,118 @@
+namespace heme
+
+pub const EXTENSION_STORE_VERSION: u64 = 1u64
+
+@derive(std.Json, Eq)
+pub struct ExtensionEntry {
+    pub id: str
+    pub dir: str
+}
+
+@derive(std.Json)
+priv struct ExtensionStoreFile {
+    version: u64
+    enabled: Vec<ExtensionEntry>
+}
+
+pub struct ExtensionStore {
+    priv enabled: Vec<ExtensionEntry>
+}
+
+pub struct ExtensionPaths {
+    pub data: str
+    pub cache: str
+    pub log: str
+}
+
+pub fn ExtensionStore.new() -> ExtensionStore {
+    ExtensionStore { enabled: [] }
+}
+
+/// Resolves `~/Library/Application Support/heme/extensions.json`.
+pub fn extension_store_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "."
+    join_path(join_path(join_path(join_path(home, "Library"), "Application Support"), "heme"), "extensions.json")
+}
+
+pub fn ExtensionStore.load_from(path: str) -> ExtensionStore needs { std.sys.Fs } {
+    let store = ExtensionStore.new()
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    if !exists { return move store }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return move store
+        std.Malformed { .. } => return move store
+    }
+    let parsed: ExtensionStoreFile = std.json.decode(text) catch { std.json.Bad { .. } => return move store }
+    if parsed.version != EXTENSION_STORE_VERSION { return move store }
+    for entry in move parsed.enabled {
+        if entry.id.is_empty() || entry.dir.is_empty() { continue }
+        store.set_enabled(entry.id, entry.dir, true)
+    }
+    move store
+}
+
+pub fn ExtensionStore.load() -> ExtensionStore needs { std.sys.Env, std.sys.Fs } {
+    ExtensionStore.load_from(extension_store_path())
+}
+
+pub fn ExtensionStore.is_enabled(store: ExtensionStore, id: str, dir: str) -> bool {
+    for i in 0..store.enabled.len() {
+        let entry = store.enabled[i]
+        if entry.id == id && entry.dir == dir {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ExtensionStore.set_enabled(mut store: ExtensionStore, id: str, dir: str, on: bool) {
+    if !on {
+        store.enabled.retain(|entry: ExtensionEntry| -> bool { !(entry.id == id && entry.dir == dir) })
+        return
+    }
+    // An id can move between folders; only the latest folder may stay enabled.
+    store.enabled.retain(|entry: ExtensionEntry| -> bool { entry.id != id })
+    store.enabled.push(ExtensionEntry { id: id.clone(), dir: dir.clone() })
+}
+
+pub fn ExtensionStore.save_to(store: ExtensionStore, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let parent_opt: Option<str> = try { .Some(std.path.parent_in(flavor, path)?) } catch { std.NotFound { .. } => .None }
+    if parent_opt is .Some(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    let enabled: Vec<ExtensionEntry> = []
+    for i in 0..store.enabled.len() {
+        let entry = store.enabled[i]
+        enabled.push(ExtensionEntry { id: entry.id.clone(), dir: entry.dir.clone() })
+    }
+    let encoded = std.json.encode(ExtensionStoreFile { version: EXTENSION_STORE_VERSION, enabled: move enabled })
+    let bytes = std.bytes.of_str(encoded)
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}
+
+pub fn ExtensionStore.save(store: ExtensionStore) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    store.save_to(extension_store_path())?
+}
+
+pub fn extension_paths(home: str, id: str) -> ExtensionPaths {
+    let library = join_path(home, "Library")
+    let app_support = join_path(join_path(library, "Application Support"), "heme")
+    let caches = join_path(join_path(library, "Caches"), "heme")
+    let logs = join_path(join_path(library, "Logs"), "heme")
+    ExtensionPaths {
+        data: join_path(join_path(app_support, "extension-data"), id)
+        cache: join_path(join_path(caches, "extensions"), id)
+        log: join_path(join_path(logs, "extensions"), "${id}.log")
+    }
+}
+
+pub fn ExtensionPaths.ensure(paths: ExtensionPaths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(paths.data)?
+    std.sys.Fs.make_dir_all(paths.cache)?
+    let flavor = std.path.host_flavor()
+    let parent_opt: Option<str> = try { .Some(std.path.parent_in(flavor, paths.log)?) } catch { std.NotFound { .. } => .None }
+    if parent_opt is .Some(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+}

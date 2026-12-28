@@ -1,0 +1,16 @@
+api = 1
+id = "typescript-github"
+name = "GitHub Repositories"
+description = "Search public GitHub repositories and read their READMEs"
+icon = "globe"
+runtime = "typescript"
+entry = "main.ts"
+
+[[commands]]
+id = "search"
+title = "Search GitHub Repositories"
+subtitle = "Public repositories"
+keyword = "gh"
+icon = "magnifyingglass"
+view = "list"
+filter = "extension"

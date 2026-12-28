@@ -36,6 +36,47 @@ priv fn build_bench_catalog_250() -> AppIndex {
     AppIndex { apps: move apps }
 }
 
+priv fn build_bench_catalog_350_mixed() -> AppIndex {
+    let base = build_bench_catalog_250()
+    let entries: Vec<AppEntry> = Vec.with_capacity(350u64)
+    for i in 0..base.apps.len() {
+        entries.push(base.apps[i].clone())
+    }
+    let seed_titles = [
+        "Search Pull Requests"
+        "Open Settings"
+        "List Issues"
+        "Create Note"
+        "Deploy Status"
+    ]
+    for i in 0..100u64 {
+        let title = if i < seed_titles.len() {
+            seed_titles[i].clone()
+        } else {
+            "Extension Command ${i}"
+        }
+        let keyword = if i == 0u64 {
+            "pr"
+        } else if i == 1u64 {
+            "settings"
+        } else {
+            "kw${i}"
+        }
+        entries.push(AppEntry.make_command(CommandEntrySpec {
+            ext_id: "bench-ext-${i / 20u64}"
+            ext_name: "Bench Extension ${i / 20u64}"
+            command_id: "cmd${i}"
+            ext_dir: "/cfg/extensions/bench-ext-${i / 20u64}"
+            title: title.clone()
+            keyword: keyword.clone()
+            icon: .Symbol("puzzlepiece.extension")
+            view: .List
+            filter: .Heme
+        }))
+    }
+    AppIndex { apps: move entries }
+}
+
 priv fn build_bench_frecency() -> FrecencyStore {
     let frec = FrecencyStore.new()
     let now: u64 = 10_000u64
@@ -72,6 +113,21 @@ pub fn bench_rank_250_acronym(mut b: std.perf.Bencher) -> u64 {
     let acc: u64 = 0u64
     while b.step() {
         ranker.rank_into("vsc", idx, frec, running, 10_000u64, 8u64, mut out)
+        acc = acc + out.len()
+    }
+    acc
+}
+
+pub fn bench_rank_350_mixed(mut b: std.perf.Bencher) -> u64 {
+    let idx = build_bench_catalog_350_mixed()
+    let frec = build_bench_frecency()
+    let running: Set<str> = Set.new()
+    running.insert("com.heme.bench.app0")
+    let ranker = Ranker.new()
+    let out: Vec<RankedResult> = Vec.with_capacity(8u64)
+    let acc: u64 = 0u64
+    while b.step() {
+        ranker.rank_into("pr", idx, frec, running, 10_000u64, 8u64, mut out)
         acc = acc + out.len()
     }
     acc

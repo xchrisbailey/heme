@@ -1,0 +1,1712 @@
+namespace heme
+
+priv fn ex_examples_root() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let root = match std.sys.Env.var("HEME_ROOT") {
+        .Some(v) if !v.is_empty() => v.clone()
+        _ => std.sys.Env.var("PWD") ?? "."
+    }
+    let path = "${root}/examples"
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false
+    }
+    if exists { .Some(path) } else { .None }
+}
+
+priv fn ex_require_examples_root(label: str) -> str needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
+    let found = ex_examples_root()
+    let .Some(root) = found else {
+        std.r#test.skip("examples folder not found; run from the repository root (${label})")
+        return ""
+    }
+    root
+}
+
+priv fn ex_path() -> str needs { std.sys.Env } {
+    std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+}
+
+priv fn ex_is_executable(path: str) -> bool needs { std.sys.Fs } {
+    let resolved = try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let st = try {
+        std.sys.Fs.stat(resolved)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if !(st.kind is .File) {
+        return false
+    }
+    (st.mode & 0o111u16) != 0u16
+}
+
+priv fn ex_find_executable(name: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in std.path.split_paths(path) {
+        if dir.is_empty() || !std.path.is_abs(dir) {
+            continue
+        }
+        let candidate = std.path.join(dir, name)
+        if ex_is_executable(candidate) {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+priv fn ex_runtime_binary(runtime: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    ex_find_executable(runtime, ex_path())
+}
+
+priv fn ex_heme_bin() -> str needs { std.sys.Env, std.test.Asserts } {
+    let .Some(heme_bin) = std.sys.Env.var("HEME_BIN") else {
+        std.r#test.skip("HEME_BIN is not set; run scripts/test-extensions.sh")
+        return ""
+    }
+    heme_bin
+}
+
+priv fn ex_require_runtime(runtime: str) -> str needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
+    let found = ex_runtime_binary(runtime)
+    let .Some(binary) = found else {
+        let detail = "${runtime} was not found on PATH"
+        let ci = std.sys.Env.var("CI") ?? ""
+        if !ci.is_empty() {
+            std.r#test.fail_msg("${detail} (CI requires Bun, Node and Deno)")
+            return ""
+        }
+        std.r#test.skip("skipping TypeScript test: ${detail}")
+        return ""
+    }
+    binary
+}
+
+priv fn ex_bin_dir(binary: str) -> str {
+    match std.path.parent_view(binary) {
+        .Some(parent) => if parent.is_empty() {
+            "/usr/bin:/bin"
+        } else {
+            "${parent}:/usr/bin:/bin"
+        }
+        .None => "/usr/bin:/bin"
+    }
+}
+
+priv fn ex_copy_example(root: str, name: str, extensions_dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    try {
+        std.sys.Fs.make_dir_all(extensions_dir)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let cmd = std.sys.command("/bin/cp")
+    cmd.args.push("-R")
+    cmd.args.push("${root}/${name}")
+    cmd.args.push(extensions_dir.clone())
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+priv fn ex_child_env(path: str, home: str) -> Vec<str> needs { std.sys.Env } {
+    let pairs = std.sys.Env.vars()
+    let out: Vec<str> = Vec.with_capacity(pairs.len() + 4u64)
+    let replaced_path = false
+    let replaced_home = false
+    let replaced_xdg = false
+    for pair in pairs {
+        let (key, value) = pair
+        if key == "PATH" {
+            out.push("PATH=${path}")
+            replaced_path = true
+        } else if key == "HOME" {
+            out.push("HOME=${home}")
+            replaced_home = true
+        } else if key == "XDG_CONFIG_HOME" {
+            out.push("XDG_CONFIG_HOME=${home}/.config")
+            replaced_xdg = true
+        } else if key == "GH_TOKEN" || key == "GITHUB_TOKEN" || key == "GH_CONFIG_DIR" {
+            ()
+        } else {
+            out.push("${key}=${value}")
+        }
+    }
+    if !replaced_path {
+        out.push("PATH=${path}")
+    }
+    if !replaced_home {
+        out.push("HOME=${home}")
+    }
+    if !replaced_xdg {
+        out.push("XDG_CONFIG_HOME=${home}/.config")
+    }
+    move out
+}
+
+priv fn ex_extract_block(text: str, start_marker: str, fence: str) -> Option<str> {
+    let start = try {
+        std.text.find(text, start_marker)?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    let fence_start = "${fence}\n"
+    let open = try {
+        std.text.find_from(text, fence_start, start)?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    let body_start = open + fence_start.len()
+    let close = try {
+        std.text.find_from(text, "\n```", body_start)?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    .Some(text[body_start..close].clone())
+}
+priv fn ex_parse_json(text: str) -> std.json.Value {
+    let parsed: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    match parsed {
+        .Some(v) => v
+        .None => .Null
+    }
+}
+
+priv struct ExChannels {
+    cmds: std.sync.Channel<SessionCmd>
+    cmds_tx: std.sync.Sink<SessionCmd>
+    events: std.sync.Channel<SessionEnvelope>
+    ev_tx: std.sync.Sink<SessionEnvelope>
+}
+
+priv fn ex_channels() -> ExChannels {
+    let cmds = std.sync.Channel.unbounded<SessionCmd>()
+    let cmds_tx = cmds.sink()
+    let events = std.sync.Channel.unbounded<SessionEnvelope>()
+    let ev_tx = events.sink()
+    ExChannels { cmds, cmds_tx, events, ev_tx }
+}
+
+priv fn ex_close_channels(
+    move cmds: std.sync.Channel<SessionCmd>,
+    move cmds_tx: std.sync.Sink<SessionCmd>,
+    move events: std.sync.Channel<SessionEnvelope>,
+    move ev_tx: std.sync.Sink<SessionEnvelope>,
+) {
+    std.sync.Sink.release(move ev_tx)
+    std.sync.Channel.release(move events)
+    std.sync.Sink.release(move cmds_tx)
+    std.sync.Channel.release(move cmds)
+}
+
+priv fn ex_recv(events: std.sync.Channel<SessionEnvelope>, timeout_ms: u64) -> SessionEvent fails { ProtocolError } {
+    let res = events.recv_timeout(timeout_ms * 1_000_000u64)
+    let .Ok(env) = move res else {
+        fail ProtocolError { message: "timed out waiting for a session event" }
+    }
+    match move env {
+        SessionEnvelope { event, .. } => event
+    }
+}
+priv fn ex_expect_ready(events: std.sync.Channel<SessionEnvelope>) fails { ProtocolError } {
+    let ev = ex_recv(events, 15_000u64)?
+    if !(ev is .Ready) {
+        match move ev {
+            .Failed { reason, log_tail, .. } => fail ProtocolError { message: "expected Ready, got Failed: ${reason} (${log_tail})" }
+            _ => fail ProtocolError { message: "expected Ready" }
+        }
+    }
+}
+
+priv fn ex_expect_stopped(events: std.sync.Channel<SessionEnvelope>) fails { ProtocolError } {
+    let ev = ex_recv(events, 10_000u64)?
+    if !(ev is .Stopped) {
+        fail ProtocolError { message: "expected Stopped" }
+    }
+}
+
+priv fn ex_expect_replied(events: std.sync.Channel<SessionEnvelope>, want_token: u64) -> ExtReply fails { ProtocolError } {
+    let ev = ex_recv(events, 15_000u64)?
+    match move ev {
+        .Replied { token, reply } => {
+            if token != want_token {
+                fail ProtocolError { message: "reply for unexpected token ${token}, wanted ${want_token}" }
+            }
+            reply
+        }
+        .Failed { token, reason, log_tail } => fail ProtocolError {
+            message: "request ${token} failed (wanted ${want_token}): ${reason} (${log_tail})"
+        }
+        _ => fail ProtocolError { message: "expected Replied for token ${want_token}" }
+    }
+}
+
+priv fn ex_expect_failed(events: std.sync.Channel<SessionEnvelope>, want_token: u64) -> (str, str) fails { ProtocolError } {
+    let ev = ex_recv(events, 15_000u64)?
+    match move ev {
+        .Failed { token, reason, log_tail } => {
+            if token != want_token {
+                fail ProtocolError { message: "failure for unexpected token ${token}, wanted ${want_token}" }
+            }
+            (reason, log_tail)
+        }
+        .Replied { token, .. } => fail ProtocolError { message: "unexpected reply for token ${token}" }
+        _ => fail ProtocolError { message: "expected Failed for token ${want_token}" }
+    }
+}
+
+priv fn ex_write_bytes(mut c: std.sys.IoChild, bytes: [u8]) -> bool {
+    try {
+        c.write_all(bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn ex_write_text(mut c: std.sys.IoChild, text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    ex_write_bytes(mut c, bytes.view_of())
+}
+
+priv fn ex_write_split_utf8(mut c: std.sys.IoChild, text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    let len = bytes.len()
+    let cut_utf8 = 0u64
+    let i = 0u64
+    while i < len {
+        let b = bytes.byte(i)
+        if b == 0xC3u8 || b == 0xF0u8 {
+            cut_utf8 = i + 1u64
+            break
+        }
+        i += 1u64
+    }
+    if cut_utf8 == 0u64 || cut_utf8 >= len {
+        return ex_write_bytes(mut c, bytes.view_of())
+    }
+    let cut_rocket = 0u64
+    let j = cut_utf8
+    while j < len {
+        if bytes.byte(j) == 0xF0u8 {
+            cut_rocket = j + 2u64
+            break
+        }
+        j += 1u64
+    }
+    if cut_rocket == 0u64 || cut_rocket >= len {
+        cut_rocket = cut_utf8
+    }
+    if !ex_write_bytes(mut c, bytes.view_range(0u64, cut_utf8)) {
+        return false
+    }
+    if cut_rocket > cut_utf8 {
+        if !ex_write_bytes(mut c, bytes.view_range(cut_utf8, cut_rocket)) {
+            return false
+        }
+    }
+    if !ex_write_bytes(mut c, bytes.view_range(cut_rocket, len - 1u64)) {
+        return false
+    }
+    ex_write_bytes(mut c, bytes.view_range(len - 1u64, len))
+}
+
+priv fn ex_try_read_line(
+    mut c: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    timeout_ms: u64,
+) -> str needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    loop {
+        let i = 0u64
+        while i < buf.len() {
+            if buf.byte(i) == 10u8 {
+                let raw = std.text.from_utf8_lossy(buf.view_range(0u64, i))
+                buf.consume(i + 1u64)
+                return raw.trim_end()
+            }
+            i += 1u64
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            return ""
+        }
+        let n = try {
+            c.read_stdout_within(mut buf, deadline - now)?
+        } catch {
+            std.sys.IoError { .. } => return ""
+        }
+        if n == 0u64 {
+            return ""
+        }
+    }
+}
+
+priv fn ex_expect_line(
+    mut c: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    label: str,
+) -> str needs { std.sys.Clock, std.test.Asserts } {
+    let line = ex_try_read_line(mut c, mut buf, 5_000u64)
+    if line.is_empty() {
+        std.r#test.fail_msg("timed out waiting for ${label}")
+        return ""
+    }
+    line
+}
+
+priv fn ex_reply_from_line(line: str) -> ExtReply fails { ProtocolError } {
+    let bytes = std.bytes.of_str(line)
+    match decode_line(bytes.view_of()) {
+        .Reply { raw, .. } => decode_reply(raw)?
+        .RemoteError { message, .. } => fail ProtocolError { message: "expected a result, got error: ${message}" }
+        _ => fail ProtocolError { message: "expected a JSON-RPC reply line" }
+    }
+}
+
+priv fn ex_remote_error(line: str) -> (i64, str) fails { ProtocolError } {
+    let bytes = std.bytes.of_str(line)
+    match decode_line(bytes.view_of()) {
+        .RemoteError { id, message } => (id, message)
+        _ => fail ProtocolError { message: "expected a JSON-RPC error line" }
+    }
+}
+
+priv fn ex_error_code(line: str) -> i64 fails { jsonrpc.Error } {
+    let bytes = std.bytes.of_str(line)
+    let response = jsonrpc.parse_response_bytes(bytes.view_of())?
+    match response.outcome {
+        .Error { error } => error.code.to_i64()
+        .Result { .. } => {
+            assert false
+            0i64
+        }
+    }
+}
+
+priv fn ex_file_text(path: str) -> str needs { std.sys.Fs } {
+    let data = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new<u8>()
+    }
+    std.text.from_utf8_lossy(data.view_of())
+}
+
+priv fn ex_wait_file_contains(path: str, needle: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if ex_file_text(path).contains(needle) {
+            return true
+        }
+        std.time.sleep(std.time.millis(10i64))
+    }
+    false
+}
+
+priv fn ex_process_contains(needle: str) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("/bin/ps")
+    c.args.push("-ww")
+    c.args.push("-axo")
+    c.args.push("pid=,command=")
+    let out: std.sys.Output = try {
+        std.sys.Process.run(c)?
+    } catch {
+        std.sys.IoError { .. } => return false
+        std.sys.Nonzero { .. } => return false
+    }
+    out.stdout.contains(needle)
+}
+
+priv fn ex_wait_no_process(needle: str, timeout_ms: u64) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if !ex_process_contains(needle) {
+            return true
+        }
+        std.time.sleep(std.time.millis(10i64))
+    }
+    !ex_process_contains(needle)
+}
+
+priv fn ex_start_server(
+    program: str,
+    move args: Vec<str>,
+    cwd: str,
+    move env: Vec<str>,
+) -> (std.sys.IoChild, u16) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args: move args
+        cwd: cwd.clone()
+        env: .Some(env)
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0u64
+    }
+    let opts = std.sys.SpawnOptions.piped()
+    let child = std.sys.spawn_io(cmd, opts)?
+    let c = child
+    errdefer std.sys.IoChild.abort(move c)
+    std.sys.IoChild.close_stdin(mut c)
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let deadline = std.sys.Clock.now() + 8_000_000_000u64
+    let port_opt: Option<u64> = .None
+    while port_opt is .None {
+        let now = std.sys.Clock.now()
+        if now >= deadline {
+            fail std.sys.IoError { kind: .TimedOut, path: program.clone() }
+        }
+        let n = try {
+            std.sys.IoChild.read_stdout_within(mut c, mut out, deadline - now)?
+        } catch {
+            std.sys.IoError { .. } => fail std.sys.IoError { kind: .TimedOut, path: program.clone() }
+        }
+        if n == 0u64 {
+            fail std.sys.IoError { kind: .Other { code: 1 }, path: program.clone() }
+        }
+        let text = std.text.from_utf8_lossy(out.view_of())
+        if text.contains("\n") {
+            let first = std.text.split(text, "\n")[0u64].clone()
+            let trimmed = first.trim()
+            let parsed = try {
+                std.num.parse_u64(trimmed)?
+            } catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow { .. } => 0u64
+            }
+            if parsed > 0u64 {
+                port_opt = .Some(parsed)
+            }
+        }
+    }
+    let .Some(port) = port_opt else {
+        fail std.sys.IoError { kind: .Other { code: 1 }, path: program.clone() }
+    }
+    (c, port.to_u16())
+}
+
+priv fn ex_wait_path_exists(path: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let exists = std.sys.Fs.exists(path) catch {
+            std.sys.IoError { .. } => false
+        }
+        if exists {
+            return true
+        }
+        std.time.sleep(std.time.millis(10i64))
+    }
+    false
+}
+
+priv fn ex_make_executable(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args.push("+x")
+    cmd.args.push(path.clone())
+    try {
+        let _ = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+priv fn ex_runtime_args(runtime: str, script: str, extras: Vec<str>) -> Vec<str> {
+    let args: Vec<str> = if runtime == "bun" {
+        ["run", script.clone()]
+    } else if runtime == "deno" {
+        ["run", "-A", script.clone()]
+    } else {
+        [script.clone()]
+    }
+    for extra in extras {
+        args.push(extra.clone())
+    }
+    move args
+}
+
+priv fn ex_ts_fixture_source() -> str {
+    """
+import { createServer } from "node:http";
+import { appendFileSync } from "node:fs";
+
+const runtimeArgs = typeof Deno !== "undefined" && Deno.args ? Deno.args : process.argv.slice(2);
+const logPath = runtimeArgs[0];
+const encoder = new TextEncoder();
+const NL = String.fromCharCode(10);
+
+const runtimeName = process.versions && process.versions.bun ? "bun" : (typeof Deno !== "undefined" ? "deno" : "node");
+
+function record(req) {
+  const ua = req.headers["user-agent"] || "";
+  const auth = req.headers["authorization"] ? "yes" : "no";
+  appendFileSync(logPath, req.method + " " + req.url + " | ua=" + ua + " | auth=" + auth + " | runtime=" + runtimeName + NL);
+}
+
+function sendJson(res, status, obj, extraHeaders) {
+  const body = JSON.stringify(obj);
+  const headers = Object.assign({
+    "Content-Type": "application/json",
+    "Content-Length": String(encoder.encode(body).length)
+  }, extraHeaders || {});
+  res.writeHead(status, headers);
+  res.end(body);
+}
+
+const repoHello = {
+  id: 1,
+  full_name: "octo/hello",
+  name: "hello",
+  description: "Hello fixture repo",
+  html_url: "https://github.com/octo/hello",
+  stargazers_count: 42,
+  forks_count: 3,
+  language: "TypeScript",
+  updated_at: "2026-01-02T03:04:05Z",
+  default_branch: "main"
+};
+
+const repoOther = {
+  id: 2,
+  full_name: "octo/other",
+  name: "other",
+  description: "Another fixture repo",
+  html_url: "https://github.com/octo/other",
+  stargazers_count: 7,
+  forks_count: 1,
+  language: "Go",
+  updated_at: "2026-02-03T04:05:06Z",
+  default_branch: "main"
+};
+
+const server = createServer((req, res) => {
+  record(req);
+  const url = new URL(req.url || "/", "http://127.0.0.1");
+  if (url.pathname === "/search/repositories") {
+    const q = url.searchParams.get("q") || "";
+    if (q.indexOf("limit") >= 0) {
+      sendJson(res, 403, { message: "API rate limit exceeded for fixture" }, {
+        "x-ratelimit-remaining": "0",
+        "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 600)
+      });
+      return;
+    }
+    if (q === "slow") {
+      setTimeout(() => {
+        try {
+          sendJson(res, 200, { total_count: 1, incomplete_results: false, items: [repoHello] });
+        } catch (err) {}
+      }, 3000);
+      return;
+    }
+    sendJson(res, 200, { total_count: 2, incomplete_results: false, items: [repoHello, repoOther] });
+    return;
+  }
+  if (url.pathname === "/repos/octo/hello") {
+    sendJson(res, 200, repoHello);
+    return;
+  }
+  if (url.pathname === "/repos/octo/hello/readme") {
+    const body = "# Hello fixture README" + NL + NL + "This is the fixture README." + NL;
+    res.writeHead(200, { "Content-Type": "text/markdown", "Content-Length": String(encoder.encode(body).length) });
+    res.end(body);
+    return;
+  }
+  if (url.pathname === "/repos/octo/other") {
+    sendJson(res, 200, repoOther);
+    return;
+  }
+  if (url.pathname.indexOf("/repos/") === 0 && url.pathname.endsWith("/readme")) {
+    const body = "# Other" + NL;
+    res.writeHead(200, { "Content-Type": "text/markdown", "Content-Length": String(encoder.encode(body).length) });
+    res.end(body);
+    return;
+  }
+  sendJson(res, 404, { message: "Not Found" });
+});
+
+setTimeout(() => process.exit(0), 60000);
+
+server.listen(0, "127.0.0.1", () => {
+  const addr = server.address();
+  console.log(String(addr.port));
+});
+"""
+}
+
+priv fn ex_ts_example_on(root: str, runtime: str, binary: str) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    SessionWake,
+    std.test.Asserts,
+} fails { ProtocolError, std.sys.IoError, std.Malformed } {
+    let tmp = std.r#test.TempDir.with_prefix("heme-ex-ts-${runtime}-")?
+    defer { tmp.close_quiet() }
+    let home = tmp.path()
+    let extensions_dir = "${home}/.config/heme/extensions"
+    assert ex_copy_example(root, "typescript-github", extensions_dir)
+    let manifest_path = "${extensions_dir}/typescript-github/extension.toml"
+    let manifest_text = std.sys.Fs.read_text(manifest_path)?
+    let manifest_with_engine = manifest_text.replace("runtime = \"typescript\"", "runtime = \"typescript\"\nengine = \"${runtime}\"")
+    std.sys.write_text(manifest_path, manifest_with_engine)?
+    let scan = scan_extensions(extensions_dir)
+    assert scan.failed.is_empty()
+    assert scan.loaded.len() == 1u64
+    let manifest = scan.loaded[0]
+    assert manifest.id == "typescript-github"
+    assert manifest.runtime is .TypeScript
+    if runtime == "bun" {
+        assert manifest.engine is .Bun
+    } else if runtime == "node" {
+        assert manifest.engine is .Node
+    } else {
+        assert manifest.engine is .Deno
+    }
+
+    let launch_path = ex_path()
+    let launch_opt: Option<LaunchSpec> = try {
+        .Some(resolve_launch(manifest, launch_path)?)
+    } catch {
+        LaunchError { message } => {
+            let ci = std.sys.Env.var("CI") ?? ""
+            if !ci.is_empty() {
+                std.r#test.fail_msg("${runtime} cannot run TypeScript: ${message}")
+                return
+            }
+            std.r#test.skip("${runtime} cannot run TypeScript: ${message}")
+            return
+        }
+    }
+    let .Some(launch) = launch_opt else { return }
+    assert launch.program == binary
+
+    let paths = extension_paths(home, manifest.id)
+    paths.ensure()?
+    let fixture_path = "${home}/fixture.mjs"
+    std.sys.write_text(fixture_path, ex_ts_fixture_source())?
+    let fixture_log = "${home}/fixture.log"
+    let fixture_args = ex_runtime_args(runtime, fixture_path, [fixture_log.clone()])
+    let (server, port) = ex_start_server(binary, move fixture_args, home, ex_child_env(launch.path, home))?
+    let settings = ex_parse_json("{\"api_url\":\"http://127.0.0.1:${port}\"}")
+    let example_env = ex_child_env(launch.path, home)
+    example_env.push("GITHUB_TOKEN=dummy-token")
+    let cfg = SessionConfig {
+        ext_id: manifest.id.clone()
+        program: launch.program.clone()
+        args: launch.args.clone()
+        cwd: launch.cwd.clone()
+        env: .Some(example_env)
+        log_path: paths.log.clone()
+        init: ExtRequest.Initialize {
+            api: PROTOCOL_API
+            heme_version: "0.2.1"
+            extension_id: manifest.id.clone()
+            settings
+            data_dir: paths.data.clone()
+            cache_dir: paths.cache.clone()
+            appearance: "dark"
+        }
+        limits: SessionLimits.standard()
+    }
+    let ch = ex_channels()
+    let ExChannels { cmds, cmds_tx, events, ev_tx } = move ch
+    defer ex_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+    scope {
+        defer std.sys.IoChild.abort(move server)
+        scope {
+            let task = fork {
+                let waiting: Vec<PendingRequest> = []
+                run_session(cfg, mut waiting, cmds, ev_tx)
+            }
+            defer std.tasks.Task.join_ok(move task)
+            ex_expect_ready(events)?
+            let _ = cmds_tx.send(.Request { token: 1u64, ext_id: manifest.id.clone(), req: .Open { command: "search", query: "hello" } })
+            let open_reply = ex_expect_replied(events, 1u64)?
+            match open_reply.view {
+                .Some(.List { items, placeholder, empty, .. }) => {
+                    assert items.len() == 2u64
+                    assert items[0u64].id == "octo/hello"
+                    assert items[0u64].title == "octo/hello"
+                    assert items[0u64].subtitle.contains("Hello fixture repo")
+                    assert items[0u64].icon == "globe"
+                    assert items[0u64].actions.len() == 3u64
+                    assert items[0u64].actions[0u64].id == "readme"
+                    let readme_effects = items[0u64].actions[0u64].effects
+                    assert readme_effects.is_none()
+                    let open_effects = items[0u64].actions[1u64].effects
+                    let effects: Vec<ExtEffect> = match open_effects {
+                        .Some(list) => list
+                        .None => { assert false; Vec.new<ExtEffect>() }
+                    }
+                    assert effects.len() == 1u64
+                    match effects[0u64] {
+                        .Open { target } => assert target == "https://github.com/octo/hello"
+                        _ => assert false
+                    }
+                    let copy_effects = items[0u64].actions[2u64].effects
+                    let copy_list: Vec<ExtEffect> = match copy_effects {
+                        .Some(list) => list
+                        .None => { assert false; Vec.new<ExtEffect>() }
+                    }
+                    match copy_list[0u64] {
+                        .Copy { text } => assert text == "https://github.com/octo/hello"
+                        _ => assert false
+                    }
+                    assert !placeholder.is_empty()
+                    assert !empty.is_empty()
+                }
+                _ => assert false
+            }
+
+            let _ = cmds_tx.send(.Request {
+                token: 2u64
+                ext_id: manifest.id.clone()
+                req: .Action { command: "search", action: "readme", item: .Some("octo/hello") }
+            })
+            let detail_reply = ex_expect_replied(events, 2u64)?
+            assert detail_reply.view.is_none()
+            assert detail_reply.effects.len() == 1u64
+            match detail_reply.effects[0u64] {
+                .Push { view } => match std.Box.view(view) {
+                    .Detail { markdown, metadata, actions } => {
+                        assert markdown.contains("# Hello fixture README")
+                        assert markdown.contains("This is the fixture README.")
+                        let found_stars = false
+                        for meta in metadata {
+                            if meta.label == "Stars" && meta.value == "42" {
+                                found_stars = true
+                            }
+                        }
+                        assert found_stars
+                        assert actions.len() == 3u64
+                        assert actions[0u64].id == "open"
+                        assert actions[1u64].id == "copy"
+                        assert actions[2u64].id == "back"
+                        let back_effects = actions[2u64].effects
+                        let pop_list: Vec<ExtEffect> = match back_effects {
+                            .Some(list) => list
+                            .None => { assert false; Vec.new<ExtEffect>() }
+                        }
+                        match pop_list[0u64] {
+                            .Pop => ()
+                            _ => assert false
+                        }
+                    }
+                    _ => assert false
+                }
+                _ => assert false
+            }
+
+            let _ = cmds_tx.send(.Request { token: 3u64, ext_id: manifest.id.clone(), req: .Query { command: "search", text: "limit" } })
+            let (rate_reason, _tail) = ex_expect_failed(events, 3u64)?
+            assert rate_reason.contains("rate limit")
+
+            let _ = cmds_tx.send(.Request { token: 4u64, ext_id: manifest.id.clone(), req: .Query { command: "search", text: "slow" } })
+            assert ex_wait_file_contains(fixture_log, "q=slow", 3_000u64)
+            let _ = cmds_tx.send(.Request { token: 5u64, ext_id: manifest.id.clone(), req: .Query { command: "search", text: "after" } })
+            let after_reply = ex_expect_replied(events, 5u64)?
+            match after_reply.view {
+                .Some(.List { items, .. }) => assert items.len() == 2u64
+                _ => assert false
+            }
+            let request_log = ex_file_text(fixture_log)
+            assert request_log.contains("ua=heme-extension | auth=no")
+            assert request_log.contains("| runtime=${runtime}")
+            assert !request_log.contains("Authorization")
+
+            let _ = cmds_tx.send(.Stop)
+            ex_expect_stopped(events)?
+        }
+        let dir = "${extensions_dir}/typescript-github"
+        assert ex_wait_no_process(dir, 2_000u64)
+    }
+    assert ex_wait_no_process(fixture_path, 2_000u64)
+
+    let fake_bin = "${home}/fakebin"
+    std.sys.Fs.make_dir_all(fake_bin)?
+    let marker = "${home}/gh-marker"
+    let gh_path = "${fake_bin}/gh"
+    let gh_template = """
+#!/bin/sh
+if [ -f "__MARKER__" ]; then
+  echo dummy-gh-token
+  exit 0
+fi
+: > "__MARKER__"
+exec /bin/sleep 8
+"""
+    std.sys.write_text(gh_path, gh_template.replace("__MARKER__", marker))?
+    assert ex_make_executable(gh_path)
+    let offline_env = ex_child_env("${fake_bin}:${launch.path}", home)
+    let offline_cfg = SessionConfig {
+        ext_id: manifest.id.clone()
+        program: launch.program.clone()
+        args: launch.args.clone()
+        cwd: launch.cwd.clone()
+        env: .Some(offline_env)
+        log_path: paths.log.clone()
+        init: ExtRequest.Initialize {
+            api: PROTOCOL_API
+            heme_version: "0.2.1"
+            extension_id: manifest.id.clone()
+            settings: ex_parse_json("{\"api_url\":\"https://127.0.0.1:1\"}")
+            data_dir: paths.data.clone()
+            cache_dir: paths.cache.clone()
+            appearance: "dark"
+        }
+        limits: SessionLimits.standard()
+    }
+    let ch2 = ex_channels()
+    let ExChannels { cmds: cmds2, cmds_tx: cmds_tx2, events: events2, ev_tx: ev_tx2 } = move ch2
+    defer ex_close_channels(move cmds2, move cmds_tx2, move events2, move ev_tx2)
+    scope {
+        let task = fork {
+            let waiting: Vec<PendingRequest> = []
+            run_session(offline_cfg, mut waiting, cmds2, ev_tx2)
+        }
+        defer std.tasks.Task.join_ok(move task)
+        ex_expect_ready(events2)?
+        let started = std.sys.Clock.now()
+        let _ = cmds_tx2.send(.Request { token: 1u64, ext_id: manifest.id.clone(), req: .Query { command: "search", text: "gh" } })
+        assert ex_wait_path_exists(marker, 3_000u64)
+        let _ = cmds_tx2.send(.Request { token: 2u64, ext_id: manifest.id.clone(), req: .Query { command: "search", text: "after" } })
+        let (offline_reason, _) = ex_expect_failed(events2, 2u64)?
+        assert offline_reason.contains("Could not reach GitHub")
+        let elapsed = std.sys.Clock.now() - started
+        assert elapsed < 1_500_000_000u64
+        let _ = cmds_tx2.send(.Stop)
+        ex_expect_stopped(events2)?
+    }
+    assert ex_wait_no_process(fake_bin, 2_000u64)
+    assert !ex_process_contains(tmp.path())
+}
+
+test "lua bookmarks example through ExtensionSession" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
+        let root = ex_require_examples_root("lua-bookmarks")
+        let heme_bin = ex_heme_bin()
+        let bin_ok = std.sys.Fs.exists(heme_bin) catch {
+            std.sys.IoError { .. } => false
+        }
+        assert bin_ok
+        let tmp = std.r#test.TempDir.with_prefix("heme-ex-lua-")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let extensions_dir = "${home}/.config/heme/extensions"
+        assert ex_copy_example(root, "lua-bookmarks", extensions_dir)
+        let scan = scan_extensions(extensions_dir)
+        assert scan.failed.is_empty()
+        assert scan.loaded.len() == 1u64
+        let manifest = scan.loaded[0]
+        assert manifest.id == "lua-bookmarks"
+        assert manifest.runtime is .Lua
+        assert manifest.commands.len() == 2u64
+        let search_cmd = manifest.commands[0u64]
+        assert search_cmd.view is .List
+        assert search_cmd.filter is .Heme
+        let add_cmd = manifest.commands[1u64]
+        assert add_cmd.view is .Form
+        assert add_cmd.filter is .Heme
+
+        let path = ex_path()
+        let launch = resolve_launch(manifest, path)?
+        assert launch.args.len() == 3u64
+        assert launch.args[0u64] == "--extension-host"
+        assert launch.args[1u64] == "lua"
+
+        let paths = extension_paths(home, manifest.id)
+        paths.ensure()?
+        let data_file = "${paths.data}/bookmarks.json"
+        let cfg = SessionConfig {
+            ext_id: manifest.id.clone()
+            program: heme_bin.clone()
+            args: launch.args.clone()
+            cwd: launch.cwd.clone()
+            env: .Some(ex_child_env(launch.path, home))
+            log_path: paths.log.clone()
+            init: ExtRequest.Initialize {
+                api: PROTOCOL_API
+                heme_version: "0.2.1"
+                extension_id: manifest.id.clone()
+                settings: ex_parse_json("{}")
+                data_dir: paths.data.clone()
+                cache_dir: paths.cache.clone()
+                appearance: "dark"
+            }
+            limits: SessionLimits.standard()
+        }
+        let ch = ex_channels()
+        let ExChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer ex_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        scope {
+            let task = fork {
+                let waiting: Vec<PendingRequest> = []
+                run_session(cfg, mut waiting, cmds, ev_tx)
+            }
+            defer std.tasks.Task.join_ok(move task)
+            ex_expect_ready(events)?
+
+            let _ = cmds_tx.send(.Request { token: 1u64, ext_id: manifest.id.clone(), req: .Open { command: "add", query: "" } })
+            let form_reply = ex_expect_replied(events, 1u64)?
+            match form_reply.view {
+                .Some(.Form { id, fields, submit_title }) => {
+                    assert id == "bookmark"
+                    assert submit_title == "Save Bookmark"
+                    assert fields.len() == 2u64
+                    assert fields[0u64].id == "url"
+                    assert fields[0u64].kind is .Text
+                    assert fields[0u64].required
+                    assert fields[1u64].id == "title"
+                }
+                _ => assert false
+            }
+
+            let _ = cmds_tx.send(.Request {
+                token: 2u64
+                ext_id: manifest.id.clone()
+                req: .Submit {
+                    command: "add"
+                    form: "bookmark"
+                    values: [
+                        ExtFormValue { id: "url", value: .Text("ftp://not-allowed") },
+                        ExtFormValue { id: "title", value: .Text("Bad link") },
+                    ]
+                }
+            })
+            let invalid_reply = ex_expect_replied(events, 2u64)?
+            assert invalid_reply.effects.is_empty()
+            match invalid_reply.view {
+                .Some(.Form { fields, .. }) => {
+                    assert fields[0u64].error.contains("http://")
+                    match fields[0u64].value {
+                        .Some(.Text(v)) => assert v == "ftp://not-allowed"
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+            let data_exists = std.sys.Fs.exists(data_file) catch {
+                std.sys.IoError { .. } => false
+            }
+            assert !data_exists
+
+            std.sys.write_text(data_file, "not json")?
+            let _ = cmds_tx.send(.Request {
+                token: 3u64
+                ext_id: manifest.id.clone()
+                req: .Submit {
+                    command: "add"
+                    form: "bookmark"
+                    values: [
+                        ExtFormValue { id: "url", value: .Text("https://example.com/broken") },
+                        ExtFormValue { id: "title", value: .Text("Broken file") },
+                    ]
+                }
+            })
+            let broken_reply = ex_expect_replied(events, 3u64)?
+            assert broken_reply.effects.len() == 1u64
+            match broken_reply.effects[0u64] {
+                .Toast { message, tone } => {
+                    assert message.contains("Could not read bookmarks")
+                    assert tone is .Error
+                }
+                _ => assert false
+            }
+            match broken_reply.view {
+                .Some(.Form { fields, .. }) => {
+                    assert fields[0u64].error.is_empty()
+                    match fields[0u64].value {
+                        .Some(.Text(v)) => assert v == "https://example.com/broken"
+                        _ => assert false
+                    }
+                }
+                _ => assert false
+            }
+            assert ex_file_text(data_file) == "not json"
+            std.sys.write_text(data_file, "[]")?
+
+            let _ = cmds_tx.send(.Request {
+                token: 4u64
+                ext_id: manifest.id.clone()
+                req: .Submit {
+                    command: "add"
+                    form: "bookmark"
+                    values: [
+                        ExtFormValue { id: "url", value: .Text("https://example.com/docs") },
+                        ExtFormValue { id: "title", value: .Text("Example Docs") },
+                    ]
+                }
+            })
+            let saved_reply = ex_expect_replied(events, 4u64)?
+            match saved_reply.view {
+                .Some(.List { items, .. }) => {
+                    assert items.len() == 1u64
+                    assert items[0u64].id == "1"
+                    assert items[0u64].title == "Example Docs"
+                    assert items[0u64].subtitle == "https://example.com/docs"
+                    assert items[0u64].icon == "bookmark"
+                    assert items[0u64].actions.len() == 3u64
+                    match items[0u64].actions[0u64].effects {
+                        .Some(effects) => match effects[0u64] {
+                            .Open { target } => assert target == "https://example.com/docs"
+                            _ => assert false
+                        }
+                        .None => assert false
+                    }
+                    match items[0u64].actions[1u64].effects {
+                        .Some(effects) => match effects[0u64] {
+                            .Copy { text } => assert text == "https://example.com/docs"
+                            _ => assert false
+                        }
+                        .None => assert false
+                    }
+                    assert items[0u64].actions[2u64].effects.is_none()
+                }
+                _ => assert false
+            }
+            assert saved_reply.effects.len() == 1u64
+            match saved_reply.effects[0u64] {
+                .Toast { tone, .. } => assert tone is .Success
+                _ => assert false
+            }
+            let saved_text = ex_file_text(data_file)
+            assert saved_text.contains("Example Docs")
+            assert saved_text.contains("https://example.com/docs")
+            let entries = std.sys.Fs.list(paths.data)?
+            assert entries.len() == 1u64
+            assert entries[0u64].name == "bookmarks.json"
+
+            let _ = cmds_tx.send(.Request {
+                token: 5u64
+                ext_id: manifest.id.clone()
+                req: .Action { command: "search", action: "copy", item: .Some("1") }
+            })
+            let copy_reply = ex_expect_replied(events, 5u64)?
+            assert copy_reply.effects.len() == 1u64
+            match copy_reply.effects[0u64] {
+                .Copy { text } => assert text == "https://example.com/docs"
+                _ => assert false
+            }
+
+            let _ = cmds_tx.send(.Request {
+                token: 6u64
+                ext_id: manifest.id.clone()
+                req: .Action { command: "add", action: "delete", item: .Some("1") }
+            })
+            let delete_reply = ex_expect_replied(events, 6u64)?
+            match delete_reply.view {
+                .Some(.List { items, .. }) => assert items.is_empty()
+                _ => assert false
+            }
+            let after_delete = ex_parse_json(ex_file_text(data_file))
+            assert after_delete.len() == 0u64
+            assert !ex_file_text(data_file).contains("example.com/docs")
+
+            // A bookmarks file that exists but cannot be read must stop a save, not count as empty.
+            std.sys.Fs.remove(data_file)?
+            std.sys.Fs.make_dir_all(data_file)?
+            let _ = cmds_tx.send(.Request {
+                token: 7u64
+                ext_id: manifest.id.clone()
+                req: .Open { command: "search", query: "" }
+            })
+            let (unreadable, _) = ex_expect_failed(events, 7u64)?
+            assert unreadable.contains("Could not read bookmarks")
+
+            let _ = cmds_tx.send(.Stop)
+            ex_expect_stopped(events)?
+        }
+        let ext_dir = "${extensions_dir}/lua-bookmarks"
+        assert ex_wait_no_process(ext_dir, 2_000u64)
+        assert ex_wait_no_process(tmp.path(), 2_000u64)
+    }
+}
+
+test "typescript github example on bun through ExtensionSession" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
+        let root = ex_require_examples_root("typescript-github bun")
+        let binary = ex_require_runtime("bun")
+        ex_ts_example_on(root, "bun", binary)?
+    }
+}
+
+test "typescript github example on node through ExtensionSession" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
+        let root = ex_require_examples_root("typescript-github node")
+        let binary = ex_require_runtime("node")
+        ex_ts_example_on(root, "node", binary)?
+    }
+}
+
+test "typescript github example on deno through ExtensionSession" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
+        let root = ex_require_examples_root("typescript-github deno")
+        let binary = ex_require_runtime("deno")
+        ex_ts_example_on(root, "deno", binary)?
+    }
+}
+
+test "blood units example through ExtensionSession" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
+        let root = ex_require_examples_root("blood-units")
+        let binary = "${root}/blood-units/bin/heme-units"
+        let binary_ok = std.sys.Fs.exists(binary) catch {
+            std.sys.IoError { .. } => false
+        }
+        if !binary_ok {
+            std.r#test.skip("blood-units is not built; run scripts/test-extensions.sh")
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("heme-ex-units-")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let extensions_dir = "${home}/.config/heme/extensions"
+        assert ex_copy_example(root, "blood-units", extensions_dir)
+        let scan = scan_extensions(extensions_dir)
+        assert scan.failed.is_empty()
+        assert scan.loaded.len() == 1u64
+        let manifest = scan.loaded[0]
+        assert manifest.id == "blood-units"
+        assert manifest.runtime is .Exec
+        assert manifest.build.contains("bin/heme-units")
+        assert manifest.commands.len() == 2u64
+        assert manifest.commands[0u64].filter is .Extension
+        assert manifest.commands[0u64].view is .List
+        assert manifest.commands[1u64].view is .NoView
+
+        let path = ex_path()
+        let launch = resolve_launch(manifest, path)?
+        assert launch.program == "${extensions_dir}/blood-units/bin/heme-units"
+        assert launch.cwd == "${extensions_dir}/blood-units"
+        let paths = extension_paths(home, manifest.id)
+        paths.ensure()?
+        let cfg = SessionConfig {
+            ext_id: manifest.id.clone()
+            program: launch.program.clone()
+            args: launch.args.clone()
+            cwd: launch.cwd.clone()
+            env: .Some(ex_child_env(launch.path, home))
+            log_path: paths.log.clone()
+            init: ExtRequest.Initialize {
+                api: PROTOCOL_API
+                heme_version: "0.2.1"
+                extension_id: manifest.id.clone()
+                settings: ex_parse_json("{}")
+                data_dir: paths.data.clone()
+                cache_dir: paths.cache.clone()
+                appearance: "dark"
+            }
+            limits: SessionLimits.standard()
+        }
+        let ch = ex_channels()
+        let ExChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer ex_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        scope {
+            let task = fork {
+                let waiting: Vec<PendingRequest> = []
+                run_session(cfg, mut waiting, cmds, ev_tx)
+            }
+            defer std.tasks.Task.join_ok(move task)
+            ex_expect_ready(events)?
+
+            let _ = cmds_tx.send(.Request { token: 1u64, ext_id: manifest.id.clone(), req: .Open { command: "convert", query: "" } })
+            let open_reply = ex_expect_replied(events, 1u64)?
+            match open_reply.view {
+                .Some(.List { items, empty, .. }) => {
+                    assert items.is_empty()
+                    assert empty.contains("10 km to mi")
+                }
+                _ => assert false
+            }
+
+            let _ = cmds_tx.send(.Request { token: 2u64, ext_id: manifest.id.clone(), req: .Query { command: "convert", text: "10 km to mi" } })
+            let query_reply = ex_expect_replied(events, 2u64)?
+            match query_reply.view {
+                .Some(.List { items, .. }) => {
+                    assert items.len() == 1u64
+                    assert items[0u64].id == "6.21371 mi"
+                    assert items[0u64].title == "10 km = 6.21371 mi"
+                    assert items[0u64].subtitle == "length conversion"
+                    assert items[0u64].accessory == "Copy"
+                    assert items[0u64].actions.len() == 1u64
+                    assert items[0u64].actions[0u64].id == "copy"
+                    match items[0u64].actions[0u64].effects {
+                        .Some(effects) => match effects[0u64] {
+                            .Copy { text } => assert text == "6.21371 mi"
+                            _ => assert false
+                        }
+                        .None => assert false
+                    }
+                }
+                _ => assert false
+            }
+
+            for pair in [("10km to mi", 3u64), ("10 km mi", 4u64)] {
+                let (text, token) = pair
+                let _ = cmds_tx.send(.Request { token, ext_id: manifest.id.clone(), req: .Query { command: "convert", text: text.clone() } })
+                let reply = ex_expect_replied(events, token)?
+                match reply.view {
+                    .Some(.List { items, .. }) => {
+                        assert items.len() == 1u64
+                        assert items[0u64].title == "10 km = 6.21371 mi"
+                    }
+                    _ => assert false
+                }
+            }
+
+            let cases: [str; 8] = [
+                "1 mm to mi",
+                "1e300 km to m",
+                "nan km to mi",
+                "inf km to mi",
+                "-0 km to m",
+                "100 f to c",
+                "1 kg to lb",
+                "1 gb to mb",
+            ]
+            let wanted: [str; 8] = [
+                "1 mm = 6.21371e-7 mi",
+                "1e300 km = 1e303 m",
+                "is not finite",
+                "is not finite",
+                "0 km = 0 m",
+                "100 f = 37.7778 c",
+                "1 kg = 2.20462 lb",
+                "1 gb = 1000 mb",
+            ]
+            for idx in 0..cases.len() {
+                let token = 5u64 + idx
+                let text = cases[idx].clone()
+                let expected = wanted[idx].clone()
+                let _ = cmds_tx.send(.Request { token, ext_id: manifest.id.clone(), req: .Query { command: "convert", text } })
+                let reply = ex_expect_replied(events, token)?
+                match reply.view {
+                    .Some(.List { items, empty, .. }) => {
+                        if expected == "is not finite" {
+                            assert items.is_empty()
+                            assert empty.contains("not finite")
+                        } else {
+                            assert items.len() == 1u64
+                            assert items[0u64].title == expected
+                        }
+                    }
+                    _ => assert false
+                }
+            }
+
+            let _ = cmds_tx.send(.Request { token: 13u64, ext_id: manifest.id.clone(), req: .Query { command: "convert", text: "1 gib to mib" } })
+            let binary_reply = ex_expect_replied(events, 13u64)?
+            match binary_reply.view {
+                .Some(.List { items, .. }) => {
+                    assert items.len() == 1u64
+                    assert items[0u64].title == "1 gib = 1024 mib"
+                }
+                _ => assert false
+            }
+
+            let _ = cmds_tx.send(.Request { token: 14u64, ext_id: manifest.id.clone(), req: .Open { command: "hint", query: "" } })
+            let hint_reply = ex_expect_replied(events, 14u64)?
+            assert hint_reply.view.is_none()
+            assert hint_reply.effects.len() == 1u64
+            match hint_reply.effects[0u64] {
+                .Toast { message, tone } => {
+                    assert message.contains("10 km to mi")
+                    assert tone is .Info
+                }
+                _ => assert false
+            }
+
+            let _ = cmds_tx.send(.Stop)
+            ex_expect_stopped(events)?
+        }
+        assert ex_wait_no_process("${extensions_dir}/blood-units", 2_000u64)
+        assert ex_wait_no_process(tmp.path(), 2_000u64)
+    }
+}
+
+priv fn ex_sdk_fixture_source() -> str {
+    """
+import { serve } from "./heme.ts";
+await serve({
+  open(p, ctx) {
+    if (p.query === "timer") setTimeout(() => {}, 30000);
+    return {
+      view: {
+        type: "detail",
+        markdown: "open:" + p.command + ":" + p.query + ":" + ctx.settings.label + ":" + ctx.paths.data + ":" + ctx.appearance
+      }
+    };
+  },
+  async query(p, ctx) {
+    console.log("log-msg", p.text);
+    console.info("info-msg");
+    console.warn("warn-msg");
+    console.error("error-msg");
+    console.debug("debug-msg");
+    if (p.text === "throw") throw new Error("boom from callback");
+    if (p.text === "big") {
+      return { view: { type: "detail", markdown: "x".repeat(4 * 1024 * 1024 + 1000) } };
+    }
+    if (p.text === "timer") {
+      setTimeout(() => {}, 30000);
+    }
+    if (p.text === "slow") {
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => resolve(1), 5000);
+        ctx.signal.addEventListener("abort", () => {
+          clearTimeout(timer);
+          reject(new Error("aborted"));
+        });
+      });
+    }
+    return { view: { type: "detail", markdown: "text:" + p.text + String.fromCharCode(10) + "line2" } };
+  },
+  submit(p) {
+    return { effects: [{ type: "toast", message: "saved:" + String(p.values.title), tone: "success" }] };
+  }
+});
+"""
+}
+
+priv fn ex_spawn_script(
+    binary: str,
+    runtime: str,
+    script: str,
+    cwd: str,
+    move env: Vec<str>,
+    stderr_path: str,
+) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let args = ex_runtime_args(runtime, script, [])
+    let cmd = std.sys.Command {
+        program: binary.clone()
+        args
+        cwd: cwd.clone()
+        env: .Some(env)
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: 0u64
+    }
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .File { path: stderr_path.clone(), append: true }
+    std.sys.spawn_io(cmd, opts)?
+}
+
+priv fn ex_expect_exit_code(mut c: std.sys.IoChild, want: u8, timeout_ms: u64, label: str) needs {
+    std.test.Asserts,
+} {
+    let exit_opt = std.sys.IoChild.wait_within(mut c, timeout_ms * 1_000_000u64) catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(exit) = exit_opt else {
+        std.r#test.fail_msg("${label}: process did not exit within ${timeout_ms} ms")
+        return
+    }
+    match exit {
+        .Code { code } => {
+            if code != want {
+                std.r#test.fail_msg("${label}: exited with code ${code}, wanted ${want}")
+            }
+        }
+        _ => std.r#test.fail_msg("${label}: process did not exit with a code")
+    }
+}
+
+priv fn ex_sdk_on(root: str, runtime: str, binary: str) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.test.Asserts,
+} fails { ProtocolError, std.sys.IoError, jsonrpc.Error } {
+    let tmp = std.r#test.TempDir.with_prefix("heme-ex-sdk-${runtime}-")?
+    defer { tmp.close_quiet() }
+    let home = tmp.path()
+    let sdk_path = "${root}/typescript/heme.ts"
+    let copied = try {
+        std.sys.Fs.copy_file(sdk_path, "${home}/heme.ts")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    assert copied
+    let script_path = "${home}/main.ts"
+    std.sys.write_text(script_path, ex_sdk_fixture_source())?
+    let stderr_path = "${home}/child.err"
+    let env = ex_child_env("${ex_bin_dir(binary)}", home)
+    let data_dir = "${home}/data"
+
+    let init_line = "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":{\"api\":1,\"heme_version\":\"0.2.1\",\"extension_id\":\"demo\",\"settings\":{\"label\":\"ctx-ok\"},\"data_dir\":\"${data_dir}\",\"cache_dir\":\"${home}/cache\",\"appearance\":\"dark\"},\"id\":1}\n"
+
+    let c = ex_spawn_script(binary, runtime, script_path, home, env.clone(), stderr_path)?
+    defer std.sys.IoChild.abort(move c)
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let split = init_line.len() / 2u64
+    assert ex_write_text(mut c, init_line[0u64..split].clone())
+    assert ex_write_text(mut c, init_line[split..init_line.len()].clone())
+    let init_reply = ex_expect_line(mut c, mut buf, "${runtime} initialize reply")
+    assert init_reply.starts_with("{\"jsonrpc\":\"2.0\"")
+    assert init_reply.contains("\"result\":{}")
+    assert init_reply.contains("\"id\":1")
+
+    let open_line = "{\"jsonrpc\":\"2.0\",\"method\":\"open\",\"params\":{\"command\":\"search\",\"query\":\"héllo 🚀\"},\"id\":2}\n"
+    assert ex_write_split_utf8(mut c, open_line)
+    let open_reply_line = ex_expect_line(mut c, mut buf, "${runtime} open reply")
+    let open_reply = ex_reply_from_line(open_reply_line)?
+    match open_reply.view {
+        .Some(.Detail { markdown, .. }) => {
+            assert markdown == "open:search:héllo 🚀:ctx-ok:${data_dir}:dark"
+        }
+        _ => assert false
+    }
+
+    assert ex_write_text(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"query\",\"params\":{\"command\":\"search\",\"text\":\"throw\"},\"id\":3}\n")
+    let throw_line = ex_expect_line(mut c, mut buf, "${runtime} throw reply")
+    assert ex_error_code(throw_line)? == -32603i64
+    let (throw_id, throw_message) = ex_remote_error(throw_line)?
+    assert throw_id == 3i64
+    assert throw_message.contains("boom from callback")
+
+    assert ex_write_text(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"query\",\"params\":{\"command\":\"search\",\"text\":\"big\"},\"id\":4}\n")
+    let big_line = ex_expect_line(mut c, mut buf, "${runtime} big reply")
+    assert ex_error_code(big_line)? == -32603i64
+    let (big_id, big_message) = ex_remote_error(big_line)?
+    assert big_id == 4i64
+    assert big_message.contains("4 MiB")
+    assert big_line.len() < MAX_MESSAGE_BYTES
+
+    assert ex_write_text(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"submit\",\"params\":{\"command\":\"form\",\"form\":\"note\",\"values\":{\"title\":\"héllo\"}},\"id\":5}\n")
+    let submit_line = ex_expect_line(mut c, mut buf, "${runtime} submit reply")
+    let submit_reply = ex_reply_from_line(submit_line)?
+    assert submit_reply.effects.len() == 1u64
+    match submit_reply.effects[0u64] {
+        .Toast { message, tone } => {
+            assert message == "saved:héllo"
+            assert tone is .Success
+        }
+        _ => assert false
+    }
+
+    assert ex_write_text(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"query\",\"params\":{\"command\":\"search\",\"text\":\"slow\"},\"id\":6}\n")
+    assert ex_write_text(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"cancel\",\"params\":{\"id\":6}}\n")
+    let cancel_line = ex_expect_line(mut c, mut buf, "${runtime} cancel reply")
+    assert ex_error_code(cancel_line)? == -32800i64
+    let (cancel_id, cancel_message) = ex_remote_error(cancel_line)?
+    assert cancel_id == 6i64
+    assert cancel_message.contains("cancelled")
+
+    assert ex_write_text(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"query\",\"params\":{\"command\":\"search\",\"text\":\"after\"},\"id\":7}\n")
+    let after_line = ex_expect_line(mut c, mut buf, "${runtime} after-cancel reply")
+    assert after_line.contains("\"id\":7")
+    let after_reply = ex_reply_from_line(after_line)?
+    match after_reply.view {
+        .Some(.Detail { markdown, .. }) => {
+            assert markdown == "text:after\nline2"
+        }
+        _ => assert false
+    }
+    let extra = ex_try_read_line(mut c, mut buf, 200u64)
+    assert extra.is_empty()
+
+    assert ex_write_text(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"query\",\"params\":{\"command\":\"search\",\"text\":\"timer\"},\"id\":8}\n")
+    let timer_line = ex_expect_line(mut c, mut buf, "${runtime} timer reply")
+    let timer_reply = ex_reply_from_line(timer_line)?
+    match timer_reply.view {
+        .Some(.Detail { markdown, .. }) => assert markdown.contains("text:timer")
+        _ => assert false
+    }
+    assert ex_write_text(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"nope\",\"id\":9}\n")
+    let unknown_line = ex_expect_line(mut c, mut buf, "${runtime} unknown method reply")
+    assert ex_error_code(unknown_line)? == -32601i64
+    let (unknown_id, unknown_message) = ex_remote_error(unknown_line)?
+    assert unknown_id == 9i64
+    assert unknown_message.contains("nope")
+    assert ex_write_text(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}\n")
+    ex_expect_exit_code(mut c, 0u8, 2_000u64, "${runtime} shutdown with pending timer")
+    let stderr_text = ex_file_text(stderr_path)
+    assert stderr_text.contains("log-msg")
+    assert stderr_text.contains("info-msg")
+    assert stderr_text.contains("warn-msg")
+    assert stderr_text.contains("error-msg")
+    assert stderr_text.contains("debug-msg")
+    assert !stderr_text.contains("jsonrpc")
+
+    let c2 = ex_spawn_script(binary, runtime, script_path, home, env.clone(), stderr_path)?
+    defer std.sys.IoChild.abort(move c2)
+    let buf2 = std.bytes.Bytes.with_capacity(4096u64)
+    assert ex_write_text(mut c2, init_line)
+    let init2 = ex_expect_line(mut c2, mut buf2, "${runtime} second initialize reply")
+    assert init2.contains("\"id\":1")
+    assert ex_write_text(mut c2, "{\"jsonrpc\":\"2.0\",\"method\":\"open\",\"params\":{\"command\":\"search\",\"query\":\"timer\"},\"id\":2}\n")
+    let timer2_line = ex_expect_line(mut c2, mut buf2, "${runtime} second timer reply")
+    assert timer2_line.contains("\"id\":2")
+    std.sys.IoChild.close_stdin(mut c2)
+    ex_expect_exit_code(mut c2, 0u8, 2_000u64, "${runtime} stdin close with pending timer")
+
+    let c3 = ex_spawn_script(binary, runtime, script_path, home, env, stderr_path)?
+    defer std.sys.IoChild.abort(move c3)
+    let buf3 = std.bytes.Bytes.with_capacity(4096u64)
+    assert ex_write_text(mut c3, init_line)
+    assert ex_write_text(mut c3, "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}\n")
+    let flushed_line = ex_expect_line(mut c3, mut buf3, "${runtime} flushed initialize reply")
+    assert flushed_line.contains("\"result\":{}")
+    ex_expect_exit_code(mut c3, 0u8, 2_000u64, "${runtime} shutdown flush")
+
+    assert ex_wait_no_process(script_path, 2_000u64)
+    assert ex_wait_no_process(tmp.path(), 2_000u64)
+}
+
+test "typescript sdk on bun through ExtensionSession" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
+        let root = ex_require_examples_root("sdk bun")
+        let binary = ex_require_runtime("bun")
+        let sdk_root = "${root}/../sdk"
+        ex_sdk_on(sdk_root, "bun", binary)?
+    }
+}
+
+test "typescript sdk on node through ExtensionSession" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
+        let root = ex_require_examples_root("sdk node")
+        let binary = ex_require_runtime("node")
+        let sdk_root = "${root}/../sdk"
+        ex_sdk_on(sdk_root, "node", binary)?
+    }
+}
+
+test "typescript sdk on deno through ExtensionSession" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
+        let root = ex_require_examples_root("sdk deno")
+        let binary = ex_require_runtime("deno")
+        let sdk_root = "${root}/../sdk"
+        ex_sdk_on(sdk_root, "deno", binary)?
+    }
+}
+
+test "first Lua extension in docs through ExtensionSession" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
+        let root = ex_require_examples_root("docs first lua")
+        let doc = std.sys.Fs.read_text("${root}/../docs/extensions.md")?
+        let manifest_opt = ex_extract_block(doc, "<!-- first-lua-extension:start -->", "```toml")
+        let .Some(manifest_text) = manifest_opt else {
+            std.r#test.fail_msg("docs/extensions.md is missing the first Lua extension manifest")
+            return
+        }
+        let lua_opt = ex_extract_block(doc, "<!-- first-lua-extension:lua:start -->", "```lua")
+        let .Some(lua_text) = lua_opt else {
+            std.r#test.fail_msg("docs/extensions.md is missing the first Lua extension code")
+            return
+        }
+        let cfg_opt = ex_extract_block(doc, "<!-- settings-example:start -->", "```toml")
+        let .Some(cfg_text) = cfg_opt else {
+            std.r#test.fail_msg("docs/extensions.md is missing the settings example")
+            return
+        }
+        let parsed_cfg = Config.parse_toml(cfg_text)
+        assert parsed_cfg.extension_settings.len() == 1u64
+        let settings_ok = match parsed_cfg.extension_settings.get_view("typescript-github") {
+            .Some(j) => j.contains("api_url") && j.contains("https://api.github.com")
+            .None => false
+        }
+        assert settings_ok
+
+        let heme_bin = ex_heme_bin()
+        let tmp = std.r#test.TempDir.with_prefix("heme-doc-lua-")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let extensions_dir = "${home}/.config/heme/extensions"
+        let ext_dir = "${extensions_dir}/hello"
+        std.sys.Fs.make_dir_all(ext_dir)?
+        std.sys.write_text("${ext_dir}/extension.toml", manifest_text)?
+        std.sys.write_text("${ext_dir}/main.lua", lua_text)?
+        let scan = scan_extensions(extensions_dir)
+        assert scan.failed.is_empty()
+        assert scan.loaded.len() == 1u64
+        let manifest = scan.loaded[0]
+        assert manifest.id == "hello"
+        assert manifest.runtime is .Lua
+        assert manifest.commands.len() == 1u64
+        assert manifest.commands[0u64].view is .List
+        assert manifest.commands[0u64].filter is .Heme
+        let launch = resolve_launch(manifest, ex_path())?
+        let paths = extension_paths(home, manifest.id)
+        paths.ensure()?
+        let cfg = SessionConfig {
+            ext_id: manifest.id.clone()
+            program: heme_bin.clone()
+            args: launch.args.clone()
+            cwd: launch.cwd.clone()
+            env: .Some(ex_child_env(launch.path, home))
+            log_path: paths.log.clone()
+            init: ExtRequest.Initialize {
+                api: PROTOCOL_API
+                heme_version: "0.2.1"
+                extension_id: manifest.id.clone()
+                settings: ex_parse_json("{}")
+                data_dir: paths.data.clone()
+                cache_dir: paths.cache.clone()
+                appearance: "dark"
+            }
+            limits: SessionLimits.standard()
+        }
+        let ch = ex_channels()
+        let ExChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer ex_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        scope {
+            let task = fork {
+                let waiting: Vec<PendingRequest> = []
+                run_session(cfg, mut waiting, cmds, ev_tx)
+            }
+            defer std.tasks.Task.join_ok(move task)
+            ex_expect_ready(events)?
+            let _ = cmds_tx.send(.Request { token: 1u64, ext_id: manifest.id.clone(), req: .Open { command: "hello", query: "world" } })
+            let open_reply = ex_expect_replied(events, 1u64)?
+            match open_reply.view {
+                .Some(.List { items, .. }) => {
+                    assert items.len() == 1u64
+                    assert items[0u64].id == "hello"
+                    assert items[0u64].title == "Hello from Lua"
+                    assert items[0u64].actions.len() == 1u64
+                    assert items[0u64].actions[0u64].id == "copy"
+                    assert items[0u64].actions[0u64].effects.is_none()
+                }
+                _ => assert false
+            }
+            let _ = cmds_tx.send(.Request {
+                token: 2u64
+                ext_id: manifest.id.clone()
+                req: .Action { command: "hello", action: "copy", item: .Some("hello") }
+            })
+            let action_reply = ex_expect_replied(events, 2u64)?
+            assert action_reply.effects.len() == 1u64
+            match action_reply.effects[0u64] {
+                .Copy { text } => assert text == "Hello, hello"
+                _ => assert false
+            }
+            let _ = cmds_tx.send(.Stop)
+            ex_expect_stopped(events)?
+        }
+        assert ex_wait_no_process(ext_dir, 2_000u64)
+        assert ex_wait_no_process(tmp.path(), 2_000u64)
+    }
+}
+test "typescript example heme.ts matches the sdk through ExtensionSession" {
+    provide { std.sys.Host } {
+        let root = ex_require_examples_root("heme.ts copy")
+        let sdk_text = std.sys.Fs.read_text("${root}/../sdk/typescript/heme.ts")?
+        let example_text = std.sys.Fs.read_text("${root}/typescript-github/heme.ts")?
+        if sdk_text != example_text {
+            std.r#test.fail_msg("examples/typescript-github/heme.ts differs from sdk/typescript/heme.ts; copy the sdk file over")
+        }
+    }
+}

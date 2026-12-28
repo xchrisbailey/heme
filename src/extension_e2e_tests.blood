@@ -1,0 +1,1560 @@
+namespace heme
+
+priv struct E2ePlatformState {
+    calls: Vec<str>
+    open_ok: bool
+    reveal_ok: bool
+    clipboard_ok: bool
+}
+
+priv service E2eControl {
+    fn calls() -> Vec<str>
+    fn clear()
+    fn set_open_ok(ok: bool)
+    fn set_reveal_ok(ok: bool)
+    fn set_clipboard_ok(ok: bool)
+}
+
+priv layer E2ePlatform: MacPlatform, HostClipboard, E2eControl needs { HemeMacSys } {
+    let state: std.sync.Shared<std.sync.Mutex<E2ePlatformState>> = std.sync.Shared.new_mutex(E2ePlatformState {
+        calls: []
+        open_ok: true
+        reveal_ok: true
+        clipboard_ok: true
+    })
+
+    fn calls() -> Vec<str> {
+        std.sync.Shared.with_mutex<E2ePlatformState, Vec<str>>(state) { mut s => s.calls.clone() }
+    }
+
+    fn clear() {
+        std.sync.Shared.with_mutex<E2ePlatformState, ()>(state) { mut s => s.calls.clear() }
+    }
+
+    fn set_open_ok(ok: bool) {
+        std.sync.Shared.with_mutex<E2ePlatformState, ()>(state) { mut s => s.open_ok = ok }
+    }
+
+    fn set_reveal_ok(ok: bool) {
+        std.sync.Shared.with_mutex<E2ePlatformState, ()>(state) { mut s => s.reveal_ok = ok }
+    }
+
+    fn set_clipboard_ok(ok: bool) {
+        std.sync.Shared.with_mutex<E2ePlatformState, ()>(state) { mut s => s.clipboard_ok = ok }
+    }
+
+    fn write(_sh: ui.Window, text: str) -> bool {
+        std.sync.Shared.with_mutex<E2ePlatformState, bool>(state) { mut s =>
+            if !s.clipboard_ok { return false }
+            s.calls.push("copy:${text}")
+            true
+        }
+    }
+
+    fn frontmost_pid() -> i32 { 0 }
+    fn system_is_dark() -> bool { true }
+    fn bundle_meta(_path: str) -> Option<BundleMeta> { .None }
+    fn launch_or_focus(path: str, bundle_id: str) -> i32 {
+        std.sync.Shared.with_mutex<E2ePlatformState, ()>(state) { mut s =>
+            s.calls.push("launch:${path}|${bundle_id}")
+        }
+        1234
+    }
+    fn reveal_in_finder(path: str) -> bool {
+        std.sync.Shared.with_mutex<E2ePlatformState, bool>(state) { mut s =>
+            if !s.reveal_ok { return false }
+            s.calls.push("reveal:${path}")
+            true
+        }
+    }
+    fn open_target(target: str) -> bool {
+        std.sync.Shared.with_mutex<E2ePlatformState, bool>(state) { mut s =>
+            if !s.open_ok { return false }
+            s.calls.push("open:${target}")
+            true
+        }
+    }
+    fn running_bundle_ids() -> Set<str> { Set.new() }
+    fn login_item_status() -> LoginItemStatus { .Disabled }
+    fn set_login_item(_enabled: bool) -> LoginItemStatus { .Disabled }
+    fn watch_start(_dirs: [str]) -> Option<WatchHandle> { .None }
+    fn watch_drain(_pipe_fd: i32) {}
+    fn watch_stop(_handle: WatchHandle) {}
+    fn menubar_create(_visible: bool) -> Option<MenuBarHandle> { .None }
+    fn menubar_set_visible(_handle: MenuBarHandle, _visible: bool) {}
+    fn menubar_poll_action(_pipe_fd: i32) -> MenuBarAction { .None }
+    fn menubar_destroy(_handle: MenuBarHandle) {}
+    fn app_version() -> str { "0.2.1" }
+    fn info_string(_key: str) -> str { "" }
+    fn decode_icon(_path: str) -> Option<DecodedImage> { .None }
+    fn decode_image(_path: str) -> Option<DecodedImage> { .None }
+    fn resource_dir() -> str { "" }
+    fn secure_input(_on: bool) {}
+    fn pipe_create() -> Option<(i32, i32)> {
+        let rd: Vec<i32> = [-1]
+        let wr: Vec<i32> = [-1]
+        let rc = HemeMacSys.pipe_create(mut rd.items.slice_mut(0u64, 1u64), mut wr.items.slice_mut(0u64, 1u64))
+        if rc != 0 || rd[0] < 0 || wr[0] < 0 {
+            return .None
+        }
+        .Some((rd[0], wr[0]))
+    }
+    fn pipe_notify(wr_fd: i32) { HemeMacSys.pipe_notify(wr_fd) }
+    fn pipe_drain(rd_fd: i32) { HemeMacSys.pipe_drain(rd_fd) }
+    fn pipe_close(fd: i32) { HemeMacSys.pipe_close(fd) }
+}
+
+priv const E2E_FIXTURE_SCRIPT: str = r#"#!/bin/sh
+LOG="$1"
+MODE="$2"
+RELEASE="$3"
+PIDFILE="$4"
+printf '%s\n' $$ > "$PIDFILE"
+req_id() { printf '%s\n' "$1" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p' | tail -n 1; }
+mode_now() { cat "$MODE" 2>/dev/null || printf 'ok'; }
+log_line() { printf '%s\n' "$1" >> "$LOG"; }
+wait_release() {
+  printf 'seen\n' > "${RELEASE}.seen"
+  while [ ! -f "$RELEASE" ]; do sleep 0.01; done
+  rm -f "$RELEASE"
+}
+reply_result() { printf '{"jsonrpc":"2.0","result":%s,"id":%s}\n' "$1" "$2"; }
+read -r line || exit 0
+id=$(req_id "$line")
+reply_result '{}' "$id"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"shutdown"'*) exit 0 ;;
+  esac
+  id=$(req_id "$line")
+  mode=$(mode_now)
+  case "$line" in
+    *'"method":"open"'*)
+      case "$line" in
+        *'"command":"items"'*)
+          log_line "open items"
+          if [ "$mode" = "fail" ]; then
+            printf 'fixture failed: boom\n' >&2
+            exit 1
+          fi
+          if [ "$mode" = "empty" ]; then
+            reply_result '{"view":{"type":"list","placeholder":"Search demo","empty":"Nothing found","items":[]}}' "$id"
+          elif [ "$mode" = "badopen" ]; then
+            reply_result '{"view":{"type":"list","items":[{"id":"x","title":"Bad","actions":[{"id":"bad","title":"Bad Open","effects":[{"type":"open","target":"javascript:alert(1)"}]}]}]}}' "$id"
+          else
+            reply_result '{"view":{"type":"list","placeholder":"Search demo","empty":"Nothing found","items":[{"id":"alpha","title":"Alpha PR","subtitle":"first","accessory":"Open","keywords":["login","fix"],"actions":[{"id":"open","title":"Open in browser","effects":[{"type":"open","target":"https://example.com/pr/1"}]},{"id":"copy","title":"Copy link","effects":[{"type":"copy","text":"copied text"}]},{"id":"reveal","title":"Reveal file","effects":[{"type":"reveal","path":"/tmp/report.pdf"}]},{"id":"push","title":"Show nested","effects":[{"type":"push","view":{"type":"list","placeholder":"Nested","empty":"None","items":[{"id":"nested-one","title":"Nested One","actions":[{"id":"back","title":"Back","effects":[{"type":"pop"}]},{"id":"nested-toast","title":"Toast here","effects":[{"type":"toast","message":"Nested toast","tone":"success"}]}]}]}}]},{"id":"close","title":"Close panel","effects":[{"type":"close"}]},{"id":"refresh","title":"Refresh"}]},{"id":"beta","title":"Beta Issue","subtitle":"second","keywords":["bug"],"actions":[{"id":"detached","title":"Detached action"},{"id":"toast","title":"Show toast","effects":[{"type":"toast","message":"Beta toast","tone":"info"}]}]},{"id":"gamma","title":"Gamma Deploy","subtitle":"third","keywords":["deploy"],"actions":[{"id":"copy","title":"Copy id","effects":[{"type":"copy","text":"gamma-id"}]}]},{"id":"delta","title":"Delta Combo","subtitle":"fourth","keywords":["combo"],"actions":[{"id":"open-close","title":"Open then close","effects":[{"type":"open","target":"https://example.com/combo"},{"type":"close"}]},{"id":"copy-close","title":"Copy then close","effects":[{"type":"copy","text":"combo-copy"},{"type":"close"}]}]}]}}' "$id"
+          fi
+          ;;
+        *'"command":"remote"'*)
+          log_line "open remote"
+          reply_result '{"view":{"type":"list","placeholder":"Search remote","empty":"Nothing found","items":[{"id":"seed1","title":"Seed One","actions":[{"id":"open","title":"Open","effects":[{"type":"open","target":"https://example.com/seed"}]}]},{"id":"seed2","title":"Seed Two","actions":[]}]}}' "$id"
+          ;;
+        *'"command":"slow"'*)
+          log_line "open slow"
+          wait_release
+          reply_result '{"view":{"type":"list","placeholder":"Search slow","empty":"Nothing found","items":[{"id":"slow1","title":"Slow Done","actions":[{"id":"copy","title":"Copy slow","effects":[{"type":"copy","text":"slow-done"}]}]}]}}' "$id"
+          ;;
+        *'"command":"fastnone"'*)
+          log_line "open fastnone"
+          reply_result '{"effects":[{"type":"copy","text":"fast-none"}]}' "$id"
+          ;;
+        *'"command":"slownone"'*)
+          log_line "open slownone"
+          wait_release
+          reply_result '{"effects":[{"type":"copy","text":"slow-none"}]}' "$id"
+          ;;
+        *)
+          log_line "open unknown"
+          printf '{"jsonrpc":"2.0","error":{"code":-32602,"message":"Unknown command"},"id":%s}\n' "$id"
+          ;;
+      esac
+      ;;
+    *'"method":"query"'*)
+      case "$line" in
+        *'"command":"remote"'*)
+          text=$(printf '%s\n' "$line" | sed -n 's/.*"text":"\([^"]*\)".*/\1/p')
+          log_line "query remote ${text}"
+          if [ "$mode" = "crash" ]; then
+            printf 'boom from fixture\n' >&2
+            exit 1
+          fi
+          if [ "$mode" = "hold" ]; then
+            wait_release
+          fi
+          reply_result "{\"view\":{\"type\":\"list\",\"placeholder\":\"Search remote\",\"empty\":\"Nothing found\",\"items\":[{\"id\":\"q-${text}\",\"title\":\"Result: ${text}\",\"actions\":[{\"id\":\"copy\",\"title\":\"Copy\",\"effects\":[{\"type\":\"copy\",\"text\":\"remote-copy\"}]}]},{\"id\":\"keep\",\"title\":\"Kept Row\",\"actions\":[]}]}}" "$id"
+          ;;
+        *)
+          log_line "query other"
+          reply_result '{}' "$id"
+          ;;
+      esac
+      ;;
+    *'"method":"action"'*)
+      action=$(printf '%s\n' "$line" | sed -n 's/.*"action":"\([^"]*\)".*/\1/p')
+      log_line "action ${action}"
+      if [ "$action" = "refresh" ]; then
+        reply_result '{"view":{"type":"list","placeholder":"Search demo","empty":"Nothing found","items":[{"id":"alpha","title":"Refreshed Alpha","actions":[{"id":"open","title":"Open in browser","effects":[{"type":"open","target":"https://example.com/pr/1"}]}]}]},"effects":[{"type":"toast","message":"Refreshed","tone":"success"}]}' "$id"
+      elif [ "$action" = "detached" ]; then
+        if [ "$mode" = "hold" ]; then wait_release; fi
+        reply_result '{"effects":[{"type":"copy","text":"late-copy"},{"type":"open","target":"https://example.com/late"},{"type":"reveal","path":"/tmp/late.pdf"}]}' "$id"
+      else
+        reply_result '{"effects":[{"type":"toast","message":"Done","tone":"success"}]}' "$id"
+      fi
+      ;;
+    *)
+      reply_result '{}' "$id"
+      ;;
+  esac
+done
+"#;
+
+priv fn e2e_write_file(path: str, text: str) needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.write_text(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    assert ok
+}
+
+priv fn e2e_write_script(path: str, body: str) needs { std.sys.Fs, std.sys.Process } {
+    e2e_write_file(path, body)
+    let c = std.sys.command("/bin/chmod")
+    c.args.push("+x")
+    c.args.push(path.clone())
+    let ok = try {
+        let _ = std.sys.Process.run(c)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+    assert ok
+}
+
+priv fn e2e_manifest_text(log_path: str, mode_path: str, release_path: str, pid_path: str) -> str {
+    return r#"api = 1
+id = "demo"
+name = "Demo Fixture"
+description = "End to end fixture"
+icon = "star"
+runtime = "exec"
+entry = "main.sh"
+args = ["@LOG@", "@MODE@", "@RELEASE@", "@PID@"]
+
+[[commands]]
+id = "items"
+title = "Search Demo Items"
+keyword = "it"
+view = "list"
+filter = "heme"
+
+[[commands]]
+id = "remote"
+title = "Remote Items"
+keyword = "rm"
+view = "list"
+filter = "extension"
+
+[[commands]]
+id = "slow"
+title = "Slow Command"
+keyword = "sl"
+view = "list"
+filter = "heme"
+
+[[commands]]
+id = "fastnone"
+title = "Fast Silent"
+keyword = "nf"
+view = "none"
+filter = "heme"
+
+[[commands]]
+id = "slownone"
+title = "Slow Silent"
+keyword = "ns"
+view = "none"
+filter = "heme"
+"#.replace("@LOG@", log_path).replace("@MODE@", mode_path).replace("@RELEASE@", release_path).replace("@PID@", pid_path)
+}
+
+priv struct E2e {
+    app: LauncherApp
+    sh: ui.Window
+    w: ui.Scene<LauncherMsg>
+    shell: ui.FakeShell
+    outline: ui.OutlineText
+    home: str
+    log_path: str
+    mode_path: str
+    release_path: str
+    pid_path: str
+    now_ns: u64
+    event_time: u64
+}
+
+priv struct E2eSetup {
+    host_cfg: HostConfig
+    index: AppIndex
+    home: str
+    log_path: str
+    mode_path: str
+    release_path: str
+    pid_path: str
+}
+
+priv fn e2e_mkdir(path: str) needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    assert ok
+}
+
+priv fn e2e_setup(root: str) -> E2eSetup needs { std.sys.Env.TestControl, std.sys.Fs, std.sys.Process } {
+    let home = "${root}/home"
+    let config_home = "${root}/config"
+    let ext_dir = "${config_home}/heme/extensions/demo"
+    e2e_mkdir(home)
+    e2e_mkdir(ext_dir)
+    let log_path = "${root}/requests.log"
+    let mode_path = "${root}/mode"
+    let release_path = "${root}/release"
+    let pid_path = "${root}/fixture.pid"
+    e2e_write_file(mode_path, "ok")
+    e2e_write_script("${ext_dir}/main.sh", E2E_FIXTURE_SCRIPT)
+    e2e_write_file("${ext_dir}/extension.toml", e2e_manifest_text(log_path, mode_path, release_path, pid_path))
+    std.sys.Env.Test.set("HOME", home)
+    std.sys.Env.Test.set("XDG_CONFIG_HOME", config_home)
+    std.sys.Env.Test.set("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+    std.sys.Env.Test.set("SHELL", "/bin/false")
+    std.sys.Env.Test.set("USER", "tester")
+    let scan = scan_extensions("${config_home}/heme/extensions")
+    assert scan.loaded.len() == 1u64
+    assert scan.failed.is_empty()
+    let store = ExtensionStore.new()
+    store.set_enabled("demo", ext_dir, true)
+    let index = build_catalog(AppIndex { apps: [] }, scan, store)
+    let manifests = enabled_extension_manifests(scan.loaded, store)
+    let host_cfg = HostConfig.new(manifests, Map.new<str, str>(), "0.2.1", "dark", home)
+    E2eSetup {
+        host_cfg
+        index
+        home
+        log_path
+        mode_path
+        release_path
+        pid_path
+    }
+}
+
+priv fn e2e_open(move setup: E2eSetup, mut host: ExtensionHost) -> E2e needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    let cfg = Config.default()
+    let state = LauncherState.new(cfg, true, .Disabled)
+    state.home = setup.home.clone()
+    let ranker = Ranker.new()
+    let frec = FrecencyStore.new()
+    let running: Set<str> = Set.new()
+    let acts = state.on_summon(0, true, move running, setup.index, mut ranker, frec, 10_000u64)
+    let app = LauncherApp {
+        state: move state
+        index: setup.index
+        ranker
+        frecency: frec
+        now_s: 10_000u64
+        pending_actions: []
+    }
+    let h = compute_panel_height(app.state)
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let e = E2e {
+        app: move app
+        sh
+        w
+        shell: ui.FakeShell {}
+        outline: ui.OutlineText {}
+        home: setup.home
+        log_path: setup.log_path
+        mode_path: setup.mode_path
+        release_path: setup.release_path
+        pid_path: setup.pid_path
+        now_ns: 0u64
+        event_time: 0u64
+    }
+    let e_mut = e
+    e_mut.apply_actions(mut host, move acts)
+    e_mut.draw()
+    move e_mut
+}
+priv fn E2e.apply_actions(mut e: E2e, mut host: ExtensionHost, move actions: Vec<LauncherAction>) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    for act in move actions {
+        let rest = execute_extension_action(move act, mut e.app, mut e.sh, mut e.w, mut host)
+        let .Some(other) = move rest else { continue }
+        match move other {
+            .UpdateTheme { theme, .. } => {
+                let _ = e.sh.set_theme(theme)
+                e.w.invalidate()
+            }
+            .SaveFrecency => {}
+            _ => {}
+        }
+    }
+}
+
+priv fn E2e.draw(mut e: E2e) {
+    e.w.invalidate()
+    let _ = e.w.step_outline_with(e.app, mut e.shell, e.outline, draw_launcher)
+}
+
+priv fn E2e.press(mut e: E2e, mut host: ExtensionHost, ev: ui.engine.HostEvent) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    let _alive = e.sh.route_event_with(ev, mut e.w, mut e.app, draw_launcher, on_launcher_msg)
+    let acts = std.mem.take(mut e.app.pending_actions)
+    e.apply_actions(mut host, move acts)
+}
+
+priv fn E2e.next_time(mut e: E2e) -> u64 {
+    e.event_time = e.event_time + 1u64
+    e.event_time
+}
+
+priv fn E2e.key(mut e: E2e, mut host: ExtensionHost, code: i32, mods: u32) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    let ev = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods, a: code, b: 0, t_ns: e.next_time() }
+    e.press(mut host, ev)
+}
+
+priv fn E2e.type_text(mut e: E2e, mut host: ExtensionHost, text: str) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    for i in 0..text.len() {
+        let code = text.byte(i).to_i32()
+        let ev = ui.engine.HostEvent { kind: ui.engine.EV_TEXT, mods: 0u32, a: 0, b: code, t_ns: e.next_time() }
+        e.press(mut host, ev)
+    }
+}
+
+priv fn E2e.click(mut e: E2e, mut host: ExtensionHost, id: ui.Id) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    let .Some(r) = e.w.rect_of(id) else { assert false; return }
+    xst_click(mut e.w, mut e.app, r.x + r.w * 0.5, r.y + r.h * 0.5)
+    let acts = std.mem.take(mut e.app.pending_actions)
+    e.apply_actions(mut host, move acts)
+}
+
+priv fn E2e.enter(mut e: E2e, mut host: ExtensionHost) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    e.key(mut host, 13, 0u32)
+}
+
+priv fn E2e.down(mut e: E2e, mut host: ExtensionHost) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    e.key(mut host, 63233, 0u32)
+}
+
+priv fn E2e.up(mut e: E2e, mut host: ExtensionHost) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    e.key(mut host, 63232, 0u32)
+}
+
+priv fn E2e.escape(mut e: E2e, mut host: ExtensionHost) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    e.key(mut host, 27, 0u32)
+}
+
+priv fn E2e.cmd_k(mut e: E2e, mut host: ExtensionHost) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    e.key(mut host, 107, 1u32)
+}
+
+priv fn E2e.cmd_r(mut e: E2e, mut host: ExtensionHost) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    e.key(mut host, 114, 1u32)
+}
+
+priv fn E2e.cmd_enter(mut e: E2e, mut host: ExtensionHost) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    e.key(mut host, 13, 1u32)
+}
+
+priv fn E2e.tick(mut e: E2e, mut host: ExtensionHost, ms: u64) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    if e.now_ns < e.event_time { e.now_ns = e.event_time }
+    e.now_ns = e.now_ns + ms * 1_000_000u64 + 1_000u64
+    e.w.input_with(mut e.app, ui.Input.Tick { now_ns: e.now_ns }, draw_launcher, on_launcher_msg)
+    let acts = std.mem.take(mut e.app.pending_actions)
+    e.apply_actions(mut host, move acts)
+}
+
+priv fn E2e.step(mut e: E2e, mut host: ExtensionHost) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    let acts = pump_extension_events(mut e.app, mut e.w, mut host)
+    e.apply_actions(mut host, move acts)
+    host.flush_due(std.sys.Clock.now(), e.app.state.ext_views)
+    e.draw()
+}
+
+priv fn E2e.summon(mut e: E2e, mut host: ExtensionHost) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    let running: Set<str> = Set.new()
+    let acts = e.app.state.on_summon(
+        0,
+        true,
+        move running,
+        e.app.index,
+        mut e.app.ranker,
+        e.app.frecency,
+        10_000u64,
+    )
+    e.apply_actions(mut host, move acts)
+    e.draw()
+}
+
+priv fn e2e_decl_text(w: ui.Scene<LauncherMsg>, id: ui.Id) -> str {
+    let .Some(node) = w.slab.v.decl.find(id) else { return "" }
+    let at = w.slab.v.decl.text_at[node].to_u64()
+    let len = w.slab.v.decl.text_len[node].to_u64()
+    std.bytes.to_str(w.slab.v.decl.bytes[at..(at + len)]) ?? ""
+}
+
+priv fn E2e.text_at(e: E2e, id: ui.Id) -> str {
+    e2e_decl_text(e.w, id)
+}
+
+priv fn E2e.realized(e: E2e, id: ui.Id) -> bool {
+    e.w.slab.v.decl.find(id).is_some()
+}
+
+priv fn e2e_ext_row(pos: u64) -> ui.Id {
+    ui.key("root").child("ext_body").child("ext_list").index(pos)
+}
+
+priv fn e2e_recorded(prefix: str, needle: str) -> bool needs { E2eControl } {
+    for call in E2eControl.calls() {
+        if call.starts_with(prefix) && call.contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn E2e.wait_ready(mut e: E2e, mut host: ExtensionHost, timeout_ms: u64) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        e.step(mut host)
+        let n = e.app.state.ext_views.views.len()
+        if e.app.state.mode is .Extension && n > 0u64 && e.app.state.ext_views.views[n - 1u64].status is .Ready {
+            return true
+        }
+        std.time.sleep(std.time.millis(2i64))
+    }
+    e.step(mut host)
+    let n = e.app.state.ext_views.views.len()
+    e.app.state.mode is .Extension && n > 0u64 && e.app.state.ext_views.views[n - 1u64].status is .Ready
+}
+
+priv fn E2e.wait_failed(mut e: E2e, mut host: ExtensionHost, timeout_ms: u64) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        e.step(mut host)
+        let n = e.app.state.ext_views.views.len()
+        if e.app.state.mode is .Extension && n > 0u64 && e.app.state.ext_views.views[n - 1u64].status is .Failed { .. } {
+            return true
+        }
+        std.time.sleep(std.time.millis(2i64))
+    }
+    false
+}
+
+priv fn E2e.wait_condition(
+    mut e: E2e,
+    mut host: ExtensionHost,
+    kind: str,
+    needle: str,
+    timeout_ms: u64,
+) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+    E2eControl,
+} {
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        e.step(mut host)
+        if kind == "open" && e2e_recorded("open:", needle) { return true }
+        if kind == "reveal" && e2e_recorded("reveal:", needle) { return true }
+        if kind == "copy" && e2e_recorded("copy:", needle) { return true }
+        if kind == "log" && sess_file_text(e.log_path).contains(needle) { return true }
+        if kind == "hidden" && !e.app.state.visible { return true }
+        if kind == "noview" && e.app.state.ext_noview_pending.is_empty() { return true }
+        if kind == "file" {
+            let exists = std.sys.Fs.exists(needle) catch { std.sys.IoError { .. } => false }
+            if exists { return true }
+        }
+        std.time.sleep(std.time.millis(2i64))
+    }
+    false
+}
+
+test "e2e opens an extension from search by keyword and by name" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_setup(tmp.path())
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            e.type_text(mut host, "it ")
+            assert e.app.state.mode is .Extension
+            assert e.wait_ready(mut host, 3_000u64)
+            assert e.app.state.ext_views.views.len() == 1u64
+            assert e.app.state.ext_views.views[0].query.is_empty()
+            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Alpha PR"
+            assert sess_file_text(e.log_path).contains("open items")
+
+            // Enter on a command by name starts with an empty query even though the search text matched it.
+            e.escape(mut host)
+            assert e.app.state.mode is .Search
+            e.type_text(mut host, "Remote Items")
+            e.enter(mut host)
+            assert e.app.state.mode is .Extension
+            assert e.app.state.ext_views.views[0].query.is_empty()
+            assert e.wait_ready(mut host, 3_000u64)
+            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Seed One"
+        })
+    }
+}
+
+test "e2e heme filter narrows rows without sending a query request" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_setup(tmp.path())
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            e.type_text(mut host, "it ")
+            assert e.wait_ready(mut host, 3_000u64)
+            let before = sess_file_text(e.log_path)
+            e.type_text(mut host, "bug")
+            e.draw()
+            assert e.app.state.ext_views.views[0].visible.len() == 1u64
+            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Beta Issue"
+            assert sess_file_text(e.log_path) == before
+            assert !sess_file_text(e.log_path).contains("query")
+        })
+    }
+}
+priv fn e2e_count(text: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0u64 }
+    let count = 0u64
+    let i = 0u64
+    while i + needle.len() <= text.len() {
+        if std.text.matches_at(text, i, needle) {
+            count += 1u64
+            i += needle.len()
+        } else {
+            i += 1u64
+        }
+    }
+    count
+}
+
+priv fn E2e.clear_release(mut e: E2e) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(e.release_path)?; true } catch { std.sys.IoError { .. } => false }
+    let seen = "${e.release_path}.seen"
+    let _ = try { std.sys.Fs.remove(seen)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn E2e.open_keyword(mut e: E2e, mut host: ExtensionHost, keyword: str) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    e.summon(mut host)
+    let text = "${keyword} "
+    e.type_text(mut host, text)
+    e.wait_ready(mut host, 3_000u64)
+}
+
+priv fn E2e.open_items(mut e: E2e, mut host: ExtensionHost) -> bool needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    e.open_keyword(mut host, "it")
+}
+
+test "e2e extension filter debounces fast typing and keeps old rows until reply" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_setup(tmp.path())
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            assert e.open_keyword(mut host, "rm")
+            e.draw()
+            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Seed One"
+            e2e_write_file(e.mode_path, "hold")
+            e.type_text(mut host, "abc")
+            let seen = "${e.release_path}.seen"
+            assert e.wait_condition(mut host, "file", seen, 3_000u64)
+            let log = sess_file_text(e.log_path)
+            assert e2e_count(log, "query remote") == 1u64
+            assert log.contains("query remote abc")
+            assert e.app.state.ext_views.views[0].status is .Loading
+            assert e.app.state.ext_views.views[0].body is .Some { .. }
+            e.draw()
+            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Seed One"
+            assert !e.realized(ui.key("root").child("ext_body").child("ext_list").child("ext_loading"))
+            e2e_write_file(e.release_path, "go")
+            assert e.wait_ready(mut host, 3_000u64)
+            e.draw()
+            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Result: abc"
+            assert e2e_count(sess_file_text(e.log_path), "query remote") == 1u64
+        })
+    }
+}
+
+test "e2e moves selection and runs open copy reveal close and request actions" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_setup(tmp.path())
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            E2eControl.clear()
+            assert e.open_items(mut host)
+            e.down(mut host)
+            assert e.app.state.ext_views.views[0].selected == 1u64
+            e.up(mut host)
+            assert e.app.state.ext_views.views[0].selected == 0u64
+
+            // Enter runs the first action: open URL and hide.
+            e.enter(mut host)
+            assert e2e_recorded("open:", "https://example.com/pr/1")
+            assert !e.app.state.visible
+            assert e.app.state.mode is .Search
+
+            // Cmd+Enter runs the second action: copy and hide.
+            assert e.open_items(mut host)
+            e.cmd_enter(mut host)
+            assert e2e_recorded("copy:", "copied text")
+            assert !e.app.state.visible
+
+            // Cmd+K moves through the menu and runs reveal.
+            assert e.open_items(mut host)
+            e.cmd_k(mut host)
+            e.down(mut host)
+            e.down(mut host)
+            e.down(mut host)
+            match e.app.state.ext_views.views[0].menu {
+                .Some(menu) => assert menu.selected == 3u64
+                .None => assert false
+            }
+            e.up(mut host)
+            e.enter(mut host)
+            assert e2e_recorded("reveal:", "/tmp/report.pdf")
+            assert !e.app.state.visible
+
+            // Close action hides and clears the stack.
+            assert e.open_items(mut host)
+            e.cmd_k(mut host)
+            e.down(mut host)
+            e.down(mut host)
+            e.down(mut host)
+            e.down(mut host)
+            e.enter(mut host)
+            assert !e.app.state.visible
+            assert e.app.state.ext_views.views.is_empty()
+
+            // Action without effects sends a request and updates the view with a toast.
+            assert e.open_items(mut host)
+            e.cmd_k(mut host)
+            for _ in 0..5u64 {
+                e.down(mut host)
+            }
+            e.enter(mut host)
+            assert e.wait_ready(mut host, 3_000u64)
+            e.draw()
+            assert sess_file_text(e.log_path).contains("action refresh")
+            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Refreshed Alpha"
+            let toast = ui.key("root").child("footer").child("footer_right").child("toast")
+            assert e.text_at(toast) == "Refreshed"
+        })
+    }
+}
+
+test "e2e action menu pushes pops and toasts" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_setup(tmp.path())
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            assert e.open_items(mut host)
+            e.cmd_k(mut host)
+            e.draw()
+            let menu = ui.key("root").child("ext_body").child("menu_overlay").child("menu_place").child("action_menu")
+            assert e.realized(menu)
+            assert e.text_at(menu.index(0u64).child("menu_txt")) == "Open in browser"
+            e.up(mut host)
+            match e.app.state.ext_views.views[0].menu {
+                .Some(m) => assert m.selected == 5u64
+                .None => assert false
+            }
+            e.escape(mut host)
+            assert e.app.state.ext_views.views[0].menu is .None
+            assert e.app.state.mode is .Extension
+
+            e.cmd_k(mut host)
+            e.down(mut host)
+            e.down(mut host)
+            e.down(mut host)
+            e.enter(mut host)
+            assert e.app.state.ext_views.views.len() == 2u64
+            e.draw()
+            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Nested One"
+            e.enter(mut host)
+            assert e.app.state.ext_views.views.len() == 1u64
+            e.draw()
+            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Alpha PR"
+
+            // Second item action through Cmd+Enter shows a toast.
+            e.down(mut host)
+            assert e.app.state.ext_views.views[0].selected == 1u64
+            e.cmd_enter(mut host)
+            e.draw()
+            let toast = ui.key("root").child("footer").child("footer_right").child("toast")
+            assert e.text_at(toast) == "Beta toast"
+            assert e.app.state.ext_views.views.len() == 1u64
+        })
+    }
+}
+test "e2e failure shows reason and log tail and retry works after repair" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_setup(tmp.path())
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            e2e_write_file(e.mode_path, "fail")
+            e.type_text(mut host, "it ")
+            assert e.wait_failed(mut host, 3_000u64)
+            match e.app.state.ext_views.views[0].status {
+                .Failed { message, log_tail } => {
+                    assert message.contains("exit code 1")
+                    assert log_tail.contains("fixture failed: boom")
+                }
+                _ => assert false
+            }
+            e.draw()
+            let failed = ui.key("root").child("ext_body").child("ext_list").child("ext_failed")
+            assert e.text_at(failed.child("err_msg")).contains("exit code 1")
+            assert e.text_at(failed.child("err_log")).contains("fixture failed: boom")
+            e2e_write_file(e.mode_path, "ok")
+            e.cmd_r(mut host)
+            assert e.wait_ready(mut host, 3_000u64)
+            e.draw()
+            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Alpha PR"
+        })
+    }
+}
+
+test "e2e empty list shows the extension empty text" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_setup(tmp.path())
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            e2e_write_file(e.mode_path, "empty")
+            e.type_text(mut host, "it ")
+            assert e.wait_ready(mut host, 3_000u64)
+            e.draw()
+            let empty = ui.key("root").child("ext_body").child("ext_list").child("empty_row").child("empty_txt")
+            assert e.text_at(empty) == "Nothing found"
+        })
+    }
+}
+
+test "e2e crash during query keeps rows with footer error and retry recovers" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_setup(tmp.path())
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            assert e.open_keyword(mut host, "rm")
+            e2e_write_file(e.mode_path, "crash")
+            e.type_text(mut host, "boom")
+            assert e.wait_failed(mut host, 3_000u64)
+            match e.app.state.ext_views.views[0].status {
+                .Failed { message, log_tail } => {
+                    assert message.contains("exit code 1")
+                    assert log_tail.contains("boom from fixture")
+                }
+                _ => assert false
+            }
+            assert e.app.state.ext_views.views[0].body is .Some { .. }
+            e.draw()
+            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Seed One"
+            let footer_error = ui.key("root").child("footer").child("footer_error")
+            assert e.text_at(footer_error).contains("exit code 1")
+            assert sess_file_text(e.log_path).contains("query remote boom")
+
+            e2e_write_file(e.mode_path, "ok")
+            e.cmd_r(mut host)
+            assert e.wait_ready(mut host, 3_000u64)
+            e.draw()
+            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Result: boom"
+        })
+    }
+}
+
+test "e2e slow command shows spinner after 300ms and keeps panel height" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_setup(tmp.path())
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            e.type_text(mut host, "sl ")
+            assert e.app.state.mode is .Extension
+            let height_before = compute_panel_height(e.app.state)
+            e.draw()
+            assert !e.app.state.ext_views.views[0].show_spinner
+            let loading = ui.key("root").child("ext_body").child("ext_list").child("ext_loading")
+            assert !e.realized(loading)
+            e.tick(mut host, 300u64)
+            e.draw()
+            assert e.app.state.ext_views.views[0].show_spinner
+            assert e.realized(loading.child("ext_spin"))
+            assert compute_panel_height(e.app.state) == height_before
+            e2e_write_file(e.release_path, "go")
+            assert e.wait_ready(mut host, 3_000u64)
+            e.draw()
+            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Slow Done"
+            assert compute_panel_height(e.app.state) == height_before
+            assert !e.realized(loading)
+        })
+    }
+}
+
+test "e2e view none commands fast and slow show progress and apply effects" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_setup(tmp.path())
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            E2eControl.clear()
+            e.type_text(mut host, "Fast Silent")
+            e.enter(mut host)
+            assert e.wait_condition(mut host, "copy", "fast-none", 3_000u64)
+            assert e2e_recorded("copy:", "fast-none")
+            assert !e.app.state.visible
+            assert e.app.state.ext_noview_pending.is_empty()
+            e.draw()
+            assert !e.realized(ui.key("root").child("search_bar").child("ext_progress"))
+
+            e.summon(mut host)
+            e.type_text(mut host, "Slow Silent")
+            e.enter(mut host)
+            e.draw()
+            assert e.app.state.ext_noview_pending.len() == 1u64
+            assert !e.app.state.ext_noview_pending[0u64].show_spinner
+            assert !e.realized(ui.key("root").child("search_bar").child("ext_progress"))
+            e.tick(mut host, 300u64)
+            e.draw()
+            assert e.app.state.ext_noview_pending[0u64].show_spinner
+            assert e.realized(ui.key("root").child("search_bar").child("ext_progress"))
+            e2e_write_file(e.release_path, "go")
+            assert e.wait_condition(mut host, "copy", "slow-none", 3_000u64)
+            assert e2e_recorded("copy:", "slow-none")
+            assert !e.app.state.visible
+            assert e.app.state.ext_noview_pending.is_empty()
+        })
+    }
+}
+
+test "e2e hiding during an action applies detached effects without reopening" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_setup(tmp.path())
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            E2eControl.clear()
+            assert e.open_items(mut host)
+            e.down(mut host)
+            e2e_write_file(e.mode_path, "hold")
+            e.enter(mut host)
+            let seen = "${e.release_path}.seen"
+            assert e.wait_condition(mut host, "file", seen, 3_000u64)
+            assert e.app.state.ext_views.views[0].status is .Loading
+            e.escape(mut host)
+            assert e.app.state.mode is .Search
+            assert e.app.state.visible
+            e.escape(mut host)
+            assert !e.app.state.visible
+            e2e_write_file(e.release_path, "go")
+            assert e.wait_condition(mut host, "copy", "late-copy", 3_000u64)
+            assert e2e_recorded("open:", "https://example.com/late")
+            assert e2e_recorded("reveal:", "/tmp/late.pdf")
+            assert !e.app.state.visible
+            assert e.app.state.mode is .Search
+            assert e.app.state.ext_views.views.is_empty()
+            // Navigation rules clear the extension stack on hide, so summoning returns to empty search.
+            e.summon(mut host)
+            assert e.app.state.visible
+            assert e.app.state.mode is .Search
+            assert e.app.state.ext_views.views.is_empty()
+        })
+    }
+}
+
+test "e2e open and system actions show messages on invalid or failed targets" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_setup(tmp.path())
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            E2eControl.clear()
+            assert e.open_items(mut host)
+            E2eControl.set_open_ok(false)
+            e.enter(mut host)
+            assert e.app.state.visible
+            assert e.app.state.mode is .Search
+            let note = ui.key("root").child("ext_note").child("ext_note_txt")
+            assert e.text_at(note).contains("Could not open https://example.com/pr/1")
+            E2eControl.set_open_ok(true)
+
+            let bad: Vec<LauncherAction> = [.OpenTarget { target: "javascript:alert(1)" }]
+            e.apply_actions(mut host, move bad)
+            e.draw()
+            assert e.text_at(note).contains("Cannot open javascript:alert(1)")
+            let bad_reveal: Vec<LauncherAction> = [.RevealPath { path: "relative/file.pdf" }]
+            e.apply_actions(mut host, move bad_reveal)
+            e.draw()
+            assert e.text_at(note).contains("Cannot reveal relative/file.pdf")
+            let calls_before = E2eControl.calls().len()
+            let good: Vec<LauncherAction> = [
+                .OpenTarget { target: "/tmp/Report.pdf" }
+                .OpenTarget { target: "~/notes.txt" }
+            ]
+            e.apply_actions(mut host, move good)
+            assert E2eControl.calls().len() == calls_before + 2u64
+            assert e2e_recorded("open:", "/tmp/Report.pdf")
+            assert e2e_recorded("open:", "~/notes.txt")
+
+            E2eControl.set_reveal_ok(false)
+            E2eControl.clear()
+            assert e.open_items(mut host)
+            e.cmd_k(mut host)
+            e.down(mut host)
+            e.down(mut host)
+            e.enter(mut host)
+            assert e.app.state.visible
+            assert e.text_at(note).contains("Could not reveal /tmp/report.pdf")
+            E2eControl.set_reveal_ok(true)
+
+            E2eControl.set_clipboard_ok(false)
+            assert e.open_items(mut host)
+            e.cmd_enter(mut host)
+            assert e.app.state.visible
+            assert e.text_at(note).contains("Could not copy to the clipboard")
+            E2eControl.set_clipboard_ok(true)
+
+            let open_log: Vec<LauncherAction> = [.OpenLog { ext_id: "missing" }]
+            e.apply_actions(mut host, move open_log)
+            e.draw()
+            assert e.text_at(note).contains("No log file for 'missing' yet")
+
+            e2e_write_file(e.mode_path, "badopen")
+            e.summon(mut host)
+            e.type_text(mut host, "it ")
+            assert e.wait_failed(mut host, 3_000u64)
+            match e.app.state.ext_views.views[0].status {
+                .Failed { message, .. } => assert message.contains("not a valid open target")
+                _ => assert false
+            }
+            e.draw()
+            let failed = ui.key("root").child("ext_body").child("ext_list").child("ext_failed")
+            assert e.text_at(failed.child("err_msg")).contains("not a valid open target")
+        })
+    }
+}
+test "e2e error toast expires like any other toast" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_setup(tmp.path())
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            assert e.open_items(mut host)
+            assert e.app.state.mode is .Extension
+            e.apply_actions(mut host, [.OpenLog { ext_id: "missing" }])
+            e.draw()
+            assert e.app.state.ext_views.views[0].toast is .Some(_)
+            let toast = ui.key("root").child("footer").child("footer_right").child("toast")
+            assert e.text_at(toast) == "No log file for 'missing' yet"
+            e.tick(mut host, 4_000u64)
+            e.draw()
+            assert e.app.state.ext_views.views[0].toast is .None
+            assert !e.realized(toast)
+        })
+    }
+}
+
+test "e2e late failed effect stays hidden and notes the next summon" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_setup(tmp.path())
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            E2eControl.clear()
+            assert e.open_items(mut host)
+            e.down(mut host)
+            e2e_write_file(e.mode_path, "hold")
+            e.enter(mut host)
+            let seen = "${e.release_path}.seen"
+            assert e.wait_condition(mut host, "file", seen, 3_000u64)
+            assert e.app.state.ext_views.views[0].status is .Loading
+            e.escape(mut host)
+            assert e.app.state.mode is .Search
+            e.escape(mut host)
+            assert !e.app.state.visible
+            E2eControl.set_open_ok(false)
+            e2e_write_file(e.release_path, "go")
+            assert e.wait_condition(mut host, "reveal", "/tmp/late.pdf", 3_000u64)
+            assert E2eControl.calls().contains("copy:late-copy")
+            assert !e.app.state.visible
+            assert e.app.state.mode is .Search
+            E2eControl.set_open_ok(true)
+            e.summon(mut host)
+            assert e.app.state.visible
+            let note = ui.key("root").child("ext_note").child("ext_note_txt")
+            assert e.text_at(note).contains("Could not open https://example.com/late")
+        })
+    }
+}
+
+test "e2e failed effects followed by close keep an on-screen panel open" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_setup(tmp.path())
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            E2eControl.clear()
+            E2eControl.set_open_ok(false)
+            assert e.open_items(mut host)
+            e.down(mut host)
+            e.down(mut host)
+            e.down(mut host)
+            assert e.app.state.ext_views.views[0].selected == 3u64
+            e.enter(mut host)
+            assert e.app.state.visible
+            assert e.app.state.mode is .Search
+            let note = ui.key("root").child("ext_note").child("ext_note_txt")
+            assert e.text_at(note).contains("Could not open https://example.com/combo")
+            E2eControl.set_open_ok(true)
+
+            E2eControl.set_clipboard_ok(false)
+            assert e.open_items(mut host)
+            e.down(mut host)
+            e.down(mut host)
+            e.down(mut host)
+            assert e.app.state.ext_views.views[0].selected == 3u64
+            e.cmd_enter(mut host)
+            assert e.app.state.visible
+            assert e.app.state.mode is .Search
+            assert e.text_at(note).contains("Could not copy to the clipboard")
+            E2eControl.set_clipboard_ok(true)
+        })
+    }
+}
+
+test "lua list filters and runs an action through ExtensionSession" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let heme_bin = lua_e2e_heme_bin()
+        let bin_ok = try {
+            std.sys.Fs.exists(heme_bin)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        assert bin_ok
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-lua-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_lua_setup(tmp.path(), heme_bin)
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            E2eControl.clear()
+            e.type_text(mut host, "lua ")
+            assert e.app.state.mode is .Extension
+            assert e.wait_ready(mut host, 5_000u64)
+            e.draw()
+            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Lua One"
+            e.type_text(mut host, "beta")
+            e.draw()
+            assert e.app.state.ext_views.views[0].visible.len() == 1u64
+            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Lua Two"
+            e.enter(mut host)
+            assert e.wait_condition(mut host, "copy", "lua:two", 5_000u64)
+            assert e2e_recorded("copy:", "lua:two")
+            assert !e.app.state.visible
+        })
+    }
+}
+
+priv fn e2e_lua_setup(root: str, heme_bin: str) -> E2eSetup needs { std.sys.Fs, std.sys.Process } {
+    let home = "${root}/home"
+    let config_home = "${root}/config"
+    let ext_dir = "${config_home}/heme/extensions/lua-demo"
+    let inner_dir = "${root}/lua/lua-demo"
+    e2e_mkdir(home)
+    e2e_mkdir(ext_dir)
+    e2e_mkdir(inner_dir)
+    let inner_manifest = r#"api = 1
+id = "lua-demo"
+name = "Lua Demo"
+description = "Lua end to end"
+icon = "star"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "search"
+title = "Lua Search"
+keyword = "lua"
+view = "list"
+filter = "heme"
+"#
+    let outer_manifest = r#"api = 1
+id = "lua-demo"
+name = "Lua Demo"
+description = "Lua end to end"
+icon = "star"
+runtime = "exec"
+entry = "host.sh"
+
+[[commands]]
+id = "search"
+title = "Lua Search"
+keyword = "lua"
+view = "list"
+filter = "heme"
+"#
+    let wrapper_template = r#"#!/bin/sh
+exec '@BIN@' --extension-host lua '@DIR@'
+"#
+    let wrapper0 = std.text.replace(wrapper_template, "@BIN@", heme_bin)
+    let wrapper = std.text.replace(wrapper0, "@DIR@", inner_dir)
+    let lua_source = r#"function open(command, query)
+  return {
+    view = {
+      type = "list",
+      placeholder = "Search lua",
+      empty = "No lua items",
+      items = {
+        { id = "one", title = "Lua One", keywords = {"alpha"}, actions = { { id = "copy", title = "Copy Lua" } } },
+        { id = "two", title = "Lua Two", keywords = {"beta"}, actions = { { id = "copy", title = "Copy Lua" } } }
+      }
+    }
+  }
+end
+function query(command, text)
+  return open(command, text)
+end
+function action(command, action, item)
+  if action == "copy" then
+    return { effects = { { type = "copy", text = "lua:" .. tostring(item) } } }
+  end
+  return {}
+end
+"#
+    e2e_write_file("${inner_dir}/extension.toml", inner_manifest)
+    e2e_write_file("${inner_dir}/main.lua", lua_source)
+    e2e_write_file("${ext_dir}/extension.toml", outer_manifest)
+    e2e_write_script("${ext_dir}/host.sh", wrapper)
+    let scan = scan_extensions("${config_home}/heme/extensions")
+    assert scan.loaded.len() == 1u64
+    assert scan.failed.is_empty()
+    let store = ExtensionStore.new()
+    store.set_enabled("lua-demo", ext_dir, true)
+    let index = build_catalog(AppIndex { apps: [] }, scan, store)
+    let manifests = enabled_extension_manifests(scan.loaded, store)
+    let host_cfg = HostConfig.new(manifests, Map.new<str, str>(), "0.2.1", "dark", home)
+    E2eSetup {
+        host_cfg
+        index
+        home
+        log_path: "${root}/requests.log"
+        mode_path: "${root}/mode"
+        release_path: "${root}/release"
+        pid_path: "${root}/pid"
+    }
+}
+
+test "guide from an empty folder to a copied greeting through ExtensionSession" {
+    let heme_bin = ""
+    let doc = ""
+    provide { std.sys.Host } {
+        heme_bin = lua_e2e_heme_bin()
+        let examples = ex_require_examples_root("guide walkthrough")
+        doc = std.sys.Fs.read_text("${examples}/../docs/extensions.md")?
+    }
+    let .Some(manifest_text) = ex_extract_block(doc, "<!-- first-lua-extension:start -->", "```toml") else { assert false; return }
+    let .Some(lua_text) = ex_extract_block(doc, "<!-- first-lua-extension:lua:start -->", "```lua") else { assert false; return }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-guide-")?
+        defer { tmp.close_quiet() }
+        let home = "${tmp.path()}/home"
+        e2e_mkdir(home)
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        std.sys.Env.Test.set("SHELL", "/bin/false")
+        std.sys.Env.Test.set("USER", "tester")
+        let root = extensions_root()
+        assert root == "${home}/.config/heme/extensions"
+        let host_cfg = HostConfig.new(Vec.new<ExtensionManifest>(), Map.new<str, str>(), "0.2.1", "dark", home)
+        let setup = E2eSetup {
+            host_cfg: host_cfg.clone()
+            index: AppIndex { apps: [] }
+            home: home.clone()
+            log_path: ""
+            mode_path: ""
+            release_path: ""
+            pid_path: ""
+        }
+        with_extension_host(host_cfg, |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            E2eControl.clear()
+
+            // Settings, then the Extensions row, with nothing installed.
+            e.key(mut host, 44, 1u32)
+            assert e.app.state.mode is .Settings
+            e.draw()
+            let row = ui.key("root").child("settings_body").child("extensions_row").child("action")
+            e.click(mut host, row)
+            assert e.app.state.mode is .ExtensionSettings
+            e.draw()
+            assert e.app.state.ext_settings.rows.is_empty()
+            e.click(mut host, ui.key("root").child("xs_ftr").child("xs_actions").child("xs_open_folder"))
+            assert e2e_recorded("open:", root)
+
+            // The two files exactly as printed in the guide.
+            let ext_dir = "${root}/hello"
+            e2e_mkdir(ext_dir)
+            e2e_write_file("${ext_dir}/extension.toml", manifest_text)
+            e2e_write_file("${ext_dir}/main.lua", lua_text)
+            e.cmd_r(mut host)
+            e.draw()
+            assert e.app.state.ext_settings.rows.len() == 1u64
+            assert e.app.state.ext_settings.rows[0u64].name == "Hello"
+            assert !e.app.state.ext_settings.rows[0u64].broken
+            assert !e.app.state.ext_settings.rows[0u64].enabled
+            e.click(mut host, ext_settings_row_action_id(0u64))
+            assert e.app.state.ext_settings.rows[0u64].enabled
+            assert ExtensionStore.load().enabled.len() == 1u64
+
+            // Tests are not the Heme binary, so point the Lua launch at the built one.
+            assert e.app.state.ext_scan.loaded[0u64].runtime is .Lua
+            e2e_write_script("${home}/host.sh", "#!/bin/sh\nexec '${heme_bin}' --extension-host lua '${ext_dir}'\n")
+            let launched = e.app.state.ext_scan.loaded[0u64].clone()
+            launched.runtime = .Exec
+            launched.entry = "../../../../host.sh"
+            host.update([launched], Map.new<str, str>(), "dark")
+
+            e.escape(mut host)
+            e.escape(mut host)
+            assert e.app.state.mode is .Search
+            e.type_text(mut host, "Say Hello")
+            e.enter(mut host)
+            assert e.wait_ready(mut host, 5_000u64)
+            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Hello from Lua"
+            e.type_text(mut host, "hel")
+            e.draw()
+            assert e.app.state.ext_views.views[0].visible.len() == 1u64
+            e.enter(mut host)
+            assert e.wait_condition(mut host, "copy", "Hello, hello", 5_000u64)
+        })
+    }
+}
+
+test "typescript example opens from search with the Finder PATH through ExtensionSession" {
+    let bun = ""
+    let examples = ""
+    provide { std.sys.Host } {
+        bun = ex_require_runtime("bun")
+        examples = ex_require_examples_root("finder path")
+    }
+    let bun_dir = std.path.parent_in(std.path.host_flavor(), bun)?
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-finder-")?
+        defer { tmp.close_quiet() }
+        let home = "${tmp.path()}/home"
+        e2e_mkdir(home)
+        // Finder gives an app only the system folders, so Bun must come from the login shell's profile.
+        // The wrapper clears the environment, or zsh would read this machine's own dotfiles.
+        e2e_write_file("${home}/.zprofile", "export PATH=\"${bun_dir}:$$PATH\"\n")
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        let shell = "${home}/login-shell"
+        e2e_write_script(shell, "#!/bin/sh\nexec env -i HOME='${home}' USER=tester PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/zsh \"$$@\"\n")
+        std.sys.Env.Test.set("SHELL", shell)
+        std.sys.Env.Test.set("USER", "tester")
+        let root = extensions_root()
+        assert ex_copy_example(examples, "typescript-github", root)
+        // Pinned to Bun, so a runtime in Heme's fallback folders cannot answer instead.
+        let manifest_path = "${root}/typescript-github/extension.toml"
+        let manifest_text = std.sys.Fs.read_text(manifest_path)?
+        e2e_write_file(manifest_path, manifest_text.replace("runtime = \"typescript\"", "runtime = \"typescript\"\nengine = \"bun\""))
+        let scan = scan_extensions(root)
+        assert scan.loaded.len() == 1u64
+        let store = ExtensionStore.new()
+        store.set_enabled("typescript-github", scan.loaded[0u64].dir, true)
+        let host_cfg = HostConfig.new(enabled_extension_manifests(scan.loaded, store), Map.new<str, str>(), "0.2.1", "dark", home)
+        let setup = E2eSetup {
+            host_cfg: host_cfg.clone()
+            index: build_catalog(AppIndex { apps: [] }, scan, store)
+            home: home.clone()
+            log_path: ""
+            mode_path: ""
+            release_path: ""
+            pid_path: ""
+        }
+        with_extension_host(host_cfg, |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            e.type_text(mut host, "gh ")
+            assert e.app.state.mode is .Extension
+            assert e.wait_ready(mut host, 10_000u64)
+            assert e.app.state.ext_views.views[0u64].view_kind is .List
+        })
+    }
+}

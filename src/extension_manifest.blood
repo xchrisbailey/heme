@@ -1,0 +1,527 @@
+namespace heme
+
+@derive(Copy, Eq)
+pub enum RuntimeKind {
+    Lua
+    TypeScript
+    Exec
+}
+
+@derive(Copy, Eq)
+pub enum EngineChoice {
+    Auto
+    Bun
+    Node
+    Deno
+}
+
+@derive(Copy, Eq)
+pub enum ViewKind {
+    List
+    Detail
+    Form
+    NoView
+}
+
+@derive(Copy, Eq)
+pub enum FilterMode {
+    Heme
+    Extension
+}
+
+@derive(Eq)
+pub enum ExtIcon {
+    Symbol(str)
+    File(str)
+    Emoji(str)
+}
+
+pub struct CommandSpec {
+    pub id: str
+    pub title: str
+    pub subtitle: str
+    pub keyword: str
+    pub icon: ExtIcon
+    pub view: ViewKind
+    pub filter: FilterMode
+}
+
+pub struct ExtensionManifest {
+    pub id: str
+    pub name: str
+    pub description: str
+    pub icon: ExtIcon
+    pub runtime: RuntimeKind
+    pub engine: EngineChoice
+    pub entry: str
+    pub args: Vec<str>
+    pub build: str
+    pub commands: Vec<CommandSpec>
+    pub dir: str
+}
+
+pub struct ManifestError {
+    pub id: str
+    pub dir: str
+    pub message: str
+}
+
+pub struct ExtensionScan {
+    pub loaded: Vec<ExtensionManifest>
+    pub failed: Vec<ManifestError>
+}
+
+/// Resolves `$XDG_CONFIG_HOME/heme/extensions` or `$HOME/.config/heme/extensions`.
+pub fn extensions_root() -> str needs { std.sys.Env } {
+    "${config_dir()}/extensions"
+}
+
+priv fn ext_manifest_err(folder: str, dir: str, message: str) -> ManifestError {
+    ManifestError { id: folder.clone(), dir: dir.clone(), message: message.clone() }
+}
+
+priv fn ext_resolved_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let resolved_opt: Option<str> = try { .Some(std.sys.Fs.resolve(path)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(resolved) = resolved_opt else { return .None }
+    try { .Some(std.sys.Fs.stat(resolved)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn ext_rel_path_problem(p: str) -> str {
+    if p.is_empty() {
+        return "must not be empty"
+    }
+    if std.path.is_abs(p) {
+        return "must be a path relative to the extension folder"
+    }
+    let start: u64 = 0u64
+    let n = p.len()
+    for i in 0..(n + 1u64) {
+        if i == n || p.byte(i) == 47u8 {
+            let comp = p[start..i].clone()
+            if comp == ".." {
+                return "must not contain \"..\""
+            }
+            if comp.is_empty() {
+                return "must not contain empty path components"
+            }
+            start = i + 1u64
+        }
+    }
+    ""
+}
+
+priv fn ext_icon_ext(name: str) -> bool {
+    let lower = ascii_lower_str(name)
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".icns")
+        || lower.ends_with(".svg")
+}
+
+priv struct ExtIconRequest {
+    raw: str
+    key: str
+}
+
+priv struct ExtLoc {
+    folder: str
+    dir: str
+}
+
+priv fn ext_parse_icon(req: ExtIconRequest, folder: str, dir: str) -> ExtIcon fails { ManifestError } {
+    if req.raw.is_empty() {
+        fail ext_manifest_err(folder, dir, "${req.key} must not be empty; use an SF Symbol name, an emoji or a file path")
+    }
+    if req.raw.byte(0u64) >= 128u8 {
+        return .Emoji(req.raw.clone())
+    }
+    if std.text.contains(req.raw, "/") || ext_icon_ext(req.raw) {
+        let problem = ext_rel_path_problem(req.raw)
+        if !problem.is_empty() {
+            fail ext_manifest_err(folder, dir, "${req.key} ${problem}; icons must live inside the extension folder")
+        }
+        return .File(join_path(dir, req.raw))
+    }
+    .Symbol(req.raw.clone())
+}
+
+priv fn ext_toml_type_name(v: toml.Value) -> str {
+    match v {
+        .Str { .. } => "text"
+        .Int { .. } => "a number"
+        .Float { .. } => "a number"
+        .Bool { .. } => "a boolean"
+        .DateTime { .. } => "a date"
+        .Array { .. } => "a list"
+        .Table { .. } => "a table"
+    }
+}
+
+priv fn ext_field(v: toml.Value, key: str) -> Option<toml.Value> {
+    let toml.Value.Table { entries } = v else { return .None }
+    for i in 0..entries.len() {
+        if entries[i].key == key {
+            return .Some(entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn ext_required_str(doc: toml.Value, key: str, label: str, loc: ExtLoc) -> str fails { ManifestError } {
+    let Some(v) = ext_field(doc, key) else {
+        fail ext_manifest_err(loc.folder, loc.dir, "extension.toml is missing required key \"${label}\"")
+    }
+    let tname = ext_toml_type_name(v)
+    if v is .Str { v: s } {
+        s.clone()
+    } else {
+        fail ext_manifest_err(loc.folder, loc.dir, "${label} must be text, not ${tname}")
+    }
+}
+
+priv fn ext_optional_str(doc: toml.Value, key: str, label: str, loc: ExtLoc) -> Option<str> fails { ManifestError } {
+    let Some(v) = ext_field(doc, key) else { return .None }
+    let tname = ext_toml_type_name(v)
+    if v is .Str { v: s } {
+        .Some(s.clone())
+    } else {
+        fail ext_manifest_err(loc.folder, loc.dir, "${label} must be text, not ${tname}")
+    }
+}
+
+priv fn ext_required_int(doc: toml.Value, key: str, label: str, loc: ExtLoc) -> i64 fails { ManifestError } {
+    let Some(v) = ext_field(doc, key) else {
+        fail ext_manifest_err(loc.folder, loc.dir, "extension.toml is missing required key \"${label}\"")
+    }
+    let tname = ext_toml_type_name(v)
+    if v is .Int { v: n } {
+        n
+    } else {
+        fail ext_manifest_err(loc.folder, loc.dir, "${label} must be a number, not ${tname}")
+    }
+}
+
+priv fn ext_parse_args(doc: toml.Value, folder: str, dir: str) -> Vec<str> fails { ManifestError } {
+    let Some(v) = ext_field(doc, "args") else { return [] }
+    let tname = ext_toml_type_name(v)
+    if v is .Array { items } {
+        let out: Vec<str> = []
+        for idx in 0..items.len() {
+            let item_type = ext_toml_type_name(items[idx])
+            if items[idx] is .Str { v: s } {
+                out.push(s.clone())
+            } else {
+                fail ext_manifest_err(folder, dir, "args[${idx}] must be text, not ${item_type}")
+            }
+        }
+        move out
+    } else {
+        fail ext_manifest_err(folder, dir, "args must be a list of text, not ${tname}")
+    }
+}
+
+pub fn parse_manifest(text: str, folder: str, dir: str) -> ExtensionManifest fails { ManifestError } {
+    let doc = toml.parse(text) catch {
+        toml.Error { line, col, msg } => fail ext_manifest_err(folder, dir, "extension.toml is not valid TOML at line ${line}, column ${col}: ${msg}")
+    }
+    let loc = ExtLoc { folder: folder.clone(), dir: dir.clone() }
+
+    let api = ext_required_int(doc, "api", "api", loc)?
+    if api != 1i64 {
+        if api > 1i64 {
+            fail ext_manifest_err(folder, dir, "api = ${api} needs a newer Heme; this version supports api = 1")
+        }
+        fail ext_manifest_err(folder, dir, "api must be 1, found ${api}")
+    }
+
+    let id = ext_required_str(doc, "id", "id", loc)?
+    if id.is_empty() {
+        fail ext_manifest_err(folder, dir, "id must not be empty; use lowercase letters, digits and hyphens")
+    }
+    if id.len() > 64u64 {
+        fail ext_manifest_err(folder, dir, "id must be at most 64 characters")
+    }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8
+        if !ok {
+            fail ext_manifest_err(folder, dir, "id \"${id}\" may contain only lowercase letters, digits and hyphens")
+        }
+    }
+    if id != folder {
+        fail ext_manifest_err(folder, dir, "id \"${id}\" must match its folder name \"${folder}\"; rename the folder or change id")
+    }
+
+    let name = ext_required_str(doc, "name", "name", loc)?
+    if name.trim().is_empty() {
+        fail ext_manifest_err(folder, dir, "name must not be empty")
+    }
+    let description = ext_optional_str(doc, "description", "description", loc)? ?? ""
+    let icon_opt = ext_optional_str(doc, "icon", "icon", loc)?
+    let icon: ExtIcon = if icon_opt is .Some(raw) {
+        ext_parse_icon(ExtIconRequest { raw: raw.clone(), key: "icon" }, folder, dir)?
+    } else {
+        ExtIcon.Symbol("puzzlepiece.extension")
+    }
+
+    let runtime_str = ext_required_str(doc, "runtime", "runtime", loc)?
+    let runtime: RuntimeKind = if runtime_str == "lua" {
+        .Lua
+    } else if runtime_str == "typescript" {
+        .TypeScript
+    } else if runtime_str == "exec" {
+        .Exec
+    } else {
+        fail ext_manifest_err(folder, dir, "runtime \"${runtime_str}\" is not supported; use \"lua\", \"typescript\" or \"exec\"")
+    }
+
+    let engine: EngineChoice = if runtime is .TypeScript {
+        let engine_opt = ext_optional_str(doc, "engine", "engine", loc)?
+        if engine_opt is .Some(engine_str) {
+            if engine_str == "auto" {
+                .Auto
+            } else if engine_str == "bun" {
+                .Bun
+            } else if engine_str == "node" {
+                .Node
+            } else if engine_str == "deno" {
+                .Deno
+            } else {
+                fail ext_manifest_err(folder, dir, "engine \"${engine_str}\" is not supported; use \"auto\", \"bun\", \"node\" or \"deno\"")
+            }
+        } else {
+            .Auto
+        }
+    } else {
+        .Auto
+    }
+
+    let args: Vec<str> = if runtime is .Exec {
+        ext_parse_args(doc, folder, dir)?
+    } else {
+        []
+    }
+
+    let build = ext_optional_str(doc, "build", "build", loc)? ?? ""
+
+    let entry = ext_required_str(doc, "entry", "entry", loc)?
+    let entry_problem = ext_rel_path_problem(entry)
+    if !entry_problem.is_empty() {
+        fail ext_manifest_err(folder, dir, "entry ${entry_problem}; entries must be relative paths inside the extension folder")
+    }
+
+    let Some(commands_val) = ext_field(doc, "commands") else {
+        fail ext_manifest_err(folder, dir, "extension.toml must have at least one [[commands]] entry")
+    }
+    let commands_type = ext_toml_type_name(commands_val)
+    let commands_items: Vec<toml.Value> = if commands_val is .Array { items } {
+        items
+    } else {
+        fail ext_manifest_err(folder, dir, "commands must be a list of tables, not ${commands_type}")
+    }
+    if commands_items.is_empty() {
+        fail ext_manifest_err(folder, dir, "extension.toml must have at least one [[commands]] entry")
+    }
+
+    let commands: Vec<CommandSpec> = []
+    let seen_ids: Set<str> = Set.new()
+    let seen_keywords: Set<str> = Set.new()
+    for idx in 0..commands_items.len() {
+        let item = commands_items[idx]
+        let base = "commands[${idx}]"
+        let item_type = ext_toml_type_name(item)
+        if !(item is .Table { .. }) {
+            fail ext_manifest_err(folder, dir, "${base} must be a table, not ${item_type}")
+        }
+
+        let id_key = "${base}.id"
+        let cmd_id = ext_required_str(item, "id", id_key, loc)?
+        if cmd_id.trim().is_empty() {
+            fail ext_manifest_err(folder, dir, "${id_key} must not be empty")
+        }
+        if seen_ids.contains(cmd_id.clone()) {
+            fail ext_manifest_err(folder, dir, "${id_key} \"${cmd_id}\" is used more than once; command ids must be unique")
+        }
+        seen_ids.insert(cmd_id.clone())
+
+        let title_key = "${base}.title"
+        let cmd_title = ext_required_str(item, "title", title_key, loc)?
+        if cmd_title.trim().is_empty() {
+            fail ext_manifest_err(folder, dir, "${title_key} must not be empty")
+        }
+
+        let subtitle_key = "${base}.subtitle"
+        let subtitle = ext_optional_str(item, "subtitle", subtitle_key, loc)? ?? ""
+
+        let keyword_key = "${base}.keyword"
+        let keyword = ext_optional_str(item, "keyword", keyword_key, loc)? ?? ""
+        if !keyword.is_empty() {
+            for j in 0..keyword.len() {
+                let c = keyword.byte(j)
+                if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+                    fail ext_manifest_err(folder, dir, "${keyword_key} must not contain spaces; use a single word")
+                }
+            }
+            if seen_keywords.contains(keyword.clone()) {
+                fail ext_manifest_err(folder, dir, "${keyword_key} \"${keyword}\" is used by more than one command; keywords must be unique")
+            }
+            seen_keywords.insert(keyword.clone())
+        }
+
+        let cmd_icon_key = "${base}.icon"
+        let cmd_icon_opt = ext_optional_str(item, "icon", cmd_icon_key, loc)?
+        let cmd_icon: ExtIcon = if cmd_icon_opt is .Some(raw) {
+            ext_parse_icon(ExtIconRequest { raw: raw.clone(), key: cmd_icon_key.clone() }, folder, dir)?
+        } else {
+            icon.clone()
+        }
+
+        let view_key = "${base}.view"
+        let view_raw = ext_optional_str(item, "view", view_key, loc)? ?? "list"
+        let view: ViewKind = if view_raw == "list" {
+            .List
+        } else if view_raw == "detail" {
+            .Detail
+        } else if view_raw == "form" {
+            .Form
+        } else if view_raw == "none" {
+            .NoView
+        } else {
+            fail ext_manifest_err(folder, dir, "${view_key} \"${view_raw}\" is not a view; use \"list\", \"detail\", \"form\" or \"none\"")
+        }
+
+        let filter_key = "${base}.filter"
+        let filter_raw = ext_optional_str(item, "filter", filter_key, loc)? ?? "heme"
+        let filter: FilterMode = if filter_raw == "heme" {
+            .Heme
+        } else if filter_raw == "extension" {
+            .Extension
+        } else {
+            fail ext_manifest_err(folder, dir, "${filter_key} \"${filter_raw}\" is not a filter mode; use \"heme\" or \"extension\"")
+        }
+
+        commands.push(CommandSpec {
+            id: cmd_id
+            title: cmd_title
+            subtitle
+            keyword
+            icon: cmd_icon
+            view
+            filter
+        })
+    }
+
+    ExtensionManifest {
+        id
+        name
+        description
+        icon
+        runtime
+        engine
+        entry
+        args
+        build
+        commands: move commands
+        dir: dir.clone()
+    }
+}
+
+priv enum ExtScanOutcome {
+    Loaded { manifest: ExtensionManifest }
+    Failed { error: ManifestError }
+}
+
+priv fn ext_scan_folder(folder: str, dir: str) -> ExtScanOutcome needs { std.sys.Fs } {
+    let manifest_path = join_path(dir, "extension.toml")
+    let exists = std.sys.Fs.exists(manifest_path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return .Failed {
+            error: ext_manifest_err(folder, dir, "this folder has no extension.toml manifest; add one to use it as an extension")
+        }
+    }
+    let text = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { .. } => return .Failed {
+            error: ext_manifest_err(folder, dir, "could not read extension.toml; check that the file is readable")
+        }
+        std.Malformed { .. } => return .Failed {
+            error: ext_manifest_err(folder, dir, "extension.toml is not valid UTF-8 text; save it as UTF-8")
+        }
+    }
+    let manifest = parse_manifest(text, folder, dir) catch {
+        ManifestError { message, .. } => return .Failed {
+            error: ext_manifest_err(folder, dir, message)
+        }
+    }
+    let entry_path = join_path(dir, manifest.entry)
+    let stat_opt = ext_resolved_stat(entry_path)
+    let .Some(st) = stat_opt else {
+        return .Failed {
+            error: ext_manifest_err(folder, dir, "entry \"${manifest.entry}\" was not found in the extension folder; set entry to the file that starts the extension")
+        }
+    }
+    let is_file = st.kind is .File
+    if !is_file {
+        return .Failed {
+            error: ext_manifest_err(folder, dir, "entry \"${manifest.entry}\" is not a regular file; set entry to a file inside the extension folder")
+        }
+    }
+    if manifest.runtime is .Exec {
+        let executable = (st.mode & 0o111u16) != 0u16
+        if !executable {
+            let build_note = if manifest.build.is_empty() {
+                ""
+            } else {
+                " Build steps from extension.toml: ${manifest.build}"
+            }
+            return .Failed {
+                error: ext_manifest_err(folder, dir, "entry \"${manifest.entry}\" is not executable; run chmod +x on it before using this extension.${build_note}")
+            }
+        }
+    }
+    .Loaded { manifest }
+}
+
+pub fn scan_extensions(root: str) -> ExtensionScan needs { std.sys.Fs } {
+    let loaded: Vec<ExtensionManifest> = []
+    let failed: Vec<ManifestError> = []
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(root)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(entries) = entries_opt else {
+        return ExtensionScan { loaded: move loaded, failed: move failed }
+    }
+    for entry in entries {
+        if entry.name.is_empty() || entry.name.starts_with(".") {
+            continue
+        }
+        let child = join_path(root, entry.name)
+        let is_dir = if entry.kind is .Dir {
+            true
+        } else if entry.kind is .Symlink {
+            let stat_opt = ext_resolved_stat(child)
+            let .Some(st) = stat_opt else {
+                failed.push(ext_manifest_err(entry.name, child, "could not resolve this symlinked extension folder; check that its target exists"))
+                continue
+            }
+            st.kind is .Dir
+        } else {
+            false
+        }
+        if !is_dir {
+            continue
+        }
+        let outcome = ext_scan_folder(entry.name, child)
+        match outcome {
+            .Loaded { manifest } => loaded.push(manifest)
+            .Failed { error } => failed.push(error)
+        }
+    }
+    loaded.sort_by { a, b => compare_str_asc(a.id, b.id) }
+    failed.sort_by { a, b => compare_str_asc(a.id, b.id) }
+    ExtensionScan { loaded: move loaded, failed: move failed }
+}

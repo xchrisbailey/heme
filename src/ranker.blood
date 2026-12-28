@@ -1,5 +1,8 @@
 namespace heme
 
+// Must exceed any fuzzy score plus the 180-point frecency boost so exact keyword matches rank first.
+pub const EXACT_KEYWORD_BONUS: i64 = 1_000_000i64
+
 pub struct RankedResult {
     pub app_idx: u64
     pub score: i64
@@ -25,6 +28,18 @@ pub fn Ranker.new() -> Ranker {
         needle_buf: std.bytes.Bytes.with_capacity(64u64)
         candidates: Vec.with_capacity(512u64)
     }
+}
+
+priv fn bytes_eq_fold_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if fold_ascii_byte(a[i], true) != fold_ascii_byte(b[i], true) {
+            return false
+        }
+    }
+    true
 }
 
 priv fn is_ascii_ws(b: u8) -> bool {
@@ -103,8 +118,12 @@ pub fn Ranker.score_candidates(
         for i in 0..index.apps.len() {
             let app = index.apps[i]
             let frec = frecency.score(app.id, now_s)
-            let run_bonus = if !app.bundle_id.is_empty() && running.contains(app.bundle_id) {
-                1i64
+            let run_bonus = if app.kind is .App { bundle_id, .. } {
+                if !bundle_id.is_empty() && running.contains(bundle_id) {
+                    1i64
+                } else {
+                    0i64
+                }
             } else {
                 0i64
             }
@@ -142,6 +161,13 @@ pub fn Ranker.score_candidates(
                 }
             }
 
+            if app.kind is .Command { .. } && app.alt_name_bytes.len() > 0u64 && bytes_eq_fold_ci(app.alt_name_bytes.view_of(), needle) {
+                let cur = best_score ?? 500i64
+                let exact_base = if cur < 500i64 { 500i64 } else { cur }
+                best_score = .Some(exact_base + EXACT_KEYWORD_BONUS)
+                matched_alt = true
+            }
+
             if best_score is .Some(base) {
                 let frec = frecency.score(app.id, now_s)
                 let boost = if frec > 180u64 { 180i64 } else { frec.to_i64() }
@@ -167,10 +193,6 @@ pub fn Ranker.score_candidates(
 
 priv fn Ranker.candidate_count(r: Ranker) -> u64 {
     r.candidates.len()
-}
-
-pub fn Ranker.candidate_at(r: Ranker, ix: u64) -> ScoreSlot {
-    r.candidates[ix]
 }
 
 /// Ranks `index` for `query`, writing the top `limit` results into `out` and computing
