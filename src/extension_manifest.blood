@@ -243,6 +243,9 @@ pub fn parse_manifest(text: str, folder: str, dir: str) -> ExtensionManifest fai
     if id.is_empty() {
         fail ext_manifest_err(folder, dir, "id must not be empty; use lowercase letters, digits and hyphens")
     }
+    if id == CORE_CLIPBOARD_EXT_ID {
+        fail ext_manifest_err(folder, dir, "id \"${id}\" is reserved for Heme")
+    }
     if id.len() > 64u64 {
         fail ext_manifest_err(folder, dir, "id must be at most 64 characters")
     }

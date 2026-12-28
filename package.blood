@@ -30,7 +30,7 @@ Package {
             c_sources: ["native/heme_mac.m"]
             include_dirs: ["native"]
             c_flags: ["-std=c23", "-fobjc-arc", "-Wall", "-Wextra", "-Werror"]
-            frameworks: ["AppKit", "Carbon", "Foundation", "CoreServices", "CoreGraphics", "ImageIO", "ServiceManagement"]
+            frameworks: ["AppKit", "ApplicationServices", "Carbon", "Foundation", "CoreServices", "CoreGraphics", "ImageIO", "ServiceManagement"]
         }
     } }
 }

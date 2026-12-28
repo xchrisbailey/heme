@@ -80,6 +80,7 @@ jobs:
           blood test
           blood lint
           bash -n scripts/*.sh
+          scripts/test-native.sh
 
       - name: Build extension host binary
         run: |

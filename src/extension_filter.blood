@@ -155,3 +155,38 @@ pub fn ext_filter_eq_fold(hay: [u8], needle: [u8], folding: bool) -> bool {
     }
     true
 }
+
+/// Keywords longer than this are text to search in rather than names. Almost any query is a fuzzy match for a
+/// long text, so these need every word of the query to appear in them.
+pub const EXT_FILTER_LONG_KEYWORD: u64 = 256u64
+
+priv fn ext_filter_contains(hay: [u8], needle: [u8], folding: bool) -> bool {
+    if needle.len() == 0u64 { return true }
+    if hay.len() < needle.len() { return false }
+    let first = needle[0u64]
+    let other = if folding && first >= 97u8 && first <= 122u8 { first - 32u8 } else { first }
+    for i in 0..(hay.len() - needle.len() + 1u64) {
+        let b = hay[i]
+        if (b == first || b == other) && ext_filter_slice_eq_fold(hay, i, needle, folding) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ext_filter_score_long(hay: [u8], needle: [u8], folding: bool) -> Option<i64> {
+    if ext_filter_contains(hay, needle, folding) { return .Some(100i64) }
+    let i: u64 = 0u64
+    let words: u64 = 0u64
+    while i < needle.len() {
+        while i < needle.len() && ext_filter_ws(needle[i]) { i = i + 1u64 }
+        let start = i
+        while i < needle.len() && !ext_filter_ws(needle[i]) { i = i + 1u64 }
+        if i > start {
+            if start == 0u64 && i == needle.len() { return .None }
+            if !ext_filter_contains(hay, needle[start..i], folding) { return .None }
+            words = words + 1u64
+        }
+    }
+    if words > 0u64 { .Some(50i64) } else { .None }
+}

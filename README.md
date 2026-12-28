@@ -9,6 +9,7 @@ A dead-fast, native-feeling macOS application launcher written in [Blood](https:
 - **Liquid Glass / Vibrancy overlay:** Non-activating borderless `FloatingPanel` that appears over any Space (including fullscreen apps) via `NSGlassEffectView` / `NSVisualEffectView`. Shows a compact search bar until you start typing, then expands results smoothly downward.
 - **Sub-millisecond search:** Warm, zero-alloc-per-candidate fuzzy + frecency ranker (`~1 µs` median over 250 apps via `blood bench`) backed by `pkg/fuzzy`.
 - **Calculator:** Type `20% of 50`, `sqrt(2) * 3` or `5 km to mi` in search and press Return to copy the answer. Converts length, mass, volume, area, time, speed, data and temperature, offline.
+- **Clipboard history:** Off by default. Turn it on from the built-in `Clipboard History` command (keyword `clip`) to keep text, links, images and copied files locally in `~/Library/Application Support/heme/clipboard/` (not encrypted). Records newest first, dedupes by moving existing items to the top, pins items at the top, and skips password-manager private types without reading them. Return pastes into the previous app with Accessibility permission, or copies without it. See [docs/clipboard.md](docs/clipboard.md).
 - **Native app icons:** Uses Blood's Metal icon atlas (`IconKind.File` + startup `IconKind.Prewarm` + `evict_icon` on updates) for `.icns` and Asset Catalog icons without hitching.
 - **Live directory watching:** `FSEventStream` self-pipe watcher wakes the event loop on app installs, updates, and removals while keeping idle CPU near zero.
 - **Auto-updates (`bsparkle`):** Pure-Blood HTTPS/TLS updater with inline Liquid Glass progress and install controls in Settings and the menu bar, verified with Ed25519 signatures (`update.json`), streaming SHA-256, and `SecStaticCode` Team ID checks, with atomic APFS swaps and automatic Touch ID/admin elevation when needed.
@@ -121,7 +122,7 @@ Required GitHub Actions secrets:
 | `↑` / `Ctrl+P` / `Shift+Tab` | Previous result |
 | `↵` | Launch or focus selected app, open a command, copy a calculator answer, or run an item's first action |
 | `⌘↵` | Reveal selected app in Finder; run an item's second action; submit a form |
-| `⌘K` | Show the actions of the selected extension item or page |
+| `⌘K` | Show the actions of the selected extension or clipboard item, or page |
 | `⌘R` | Retry a failed extension request, or reload an extension that changed |
 | `⌘1`–`⌘9` | Launch visible result #1–#9 immediately |
 | `Esc` | Cancel recording → exit Settings → clear query → back one extension view → dismiss & restore focus |
@@ -142,9 +143,13 @@ theme = "system" # "system", "dark", "light", "blood-rush", "neon-ronin", "spiri
 max_results = 8  # clamped to 4..=15
 extra_dirs = []
 excluded_apps = []
+clipboard_history = false   # off until you turn it on
+clipboard_max_items = 500   # unpinned items kept; 0 or less falls back to 500
+clipboard_max_days = 30     # unpinned expiry in days; 0 or less falls back to 30
+clipboard_ignored_apps = [] # bundle ids skipped when the app was in front for a copy
 ```
 
-Frecency data is persisted at `~/Library/Application Support/heme/frecency.json`.
+Frecency data is persisted at `~/Library/Application Support/heme/frecency.json`. Clipboard history is stored at `~/Library/Application Support/heme/clipboard/` (folder `0700`, files `0600`, not encrypted) only after you turn it on.
 
 ## Manual macOS Desktop Checklist
 

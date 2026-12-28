@@ -45,6 +45,22 @@ pub shareable extern service HemeMacSys {
     fn secure_input(on: i32) = "heme_mac_secure_input"
     fn decode_image(path: [u8], mut out_buf: [u8], @ptr mut out_dims: [i32]) -> u64 = "heme_mac_decode_image"
     fn resource_dir(mut out_buf: [u8]) -> u64 = "heme_mac_resource_dir"
+    fn clipboard_probe(name: [u8]) -> u64 = "heme_mac_clipboard_probe"
+    fn clipboard_behavior(name: [u8]) -> u32 = "heme_mac_clipboard_behavior"
+    fn clipboard_capture_text(name: [u8], mut out_buf: [u8]) -> u64 = "heme_mac_clipboard_capture_text"
+    fn clipboard_capture_image(name: [u8], mut out_buf: [u8], @ptr mut out_dims: [u32]) -> u64 = "heme_mac_clipboard_capture_image"
+    fn clipboard_capture_files(name: [u8], mut out_buf: [u8]) -> u64 = "heme_mac_clipboard_capture_files"
+    fn clipboard_write_text(name: [u8], text: [u8]) -> i32 = "heme_mac_clipboard_write_text"
+    fn clipboard_write_image(name: [u8], png: [u8]) -> i32 = "heme_mac_clipboard_write_image"
+    fn clipboard_write_files(name: [u8], paths_nul: [u8]) -> i32 = "heme_mac_clipboard_write_files"
+    fn clipboard_watch_start(name: [u8], interval_ms: u32, leeway_ms: u32, wr_fd: i32) -> u64 = "heme_mac_clipboard_watch_start"
+    fn clipboard_watch_stop(handle: u64) = "heme_mac_clipboard_watch_stop"
+    fn clipboard_source_id(mut out_buf: [u8]) -> i32 = "heme_mac_clipboard_source_id"
+    fn clipboard_source_name(mut out_buf: [u8]) -> i32 = "heme_mac_clipboard_source_name"
+    fn accessibility_trusted() -> i32 = "heme_mac_accessibility_trusted"
+    fn paste_if_frontmost(pid: i32, timeout_ms: u32) -> i32 = "heme_mac_paste_if_frontmost"
+    fn paste_cancel() = "heme_mac_paste_cancel"
+    fn exclude_from_backup(path: [u8]) -> i32 = "heme_mac_exclude_from_backup"
 }
 
 @derive(Copy, Eq)
@@ -150,6 +166,19 @@ pub shareable service MacPlatform {
     fn secure_input(on: bool)
     fn decode_image(path: str) -> Option<DecodedImage>
     fn resource_dir() -> str
+    fn clipboard_behavior() -> ClipAccess
+    fn clipboard_probe() -> ClipProbe
+    fn clipboard_capture() -> ClipCapture
+    fn clipboard_write_text(text: str) -> bool
+    fn clipboard_write_image(png: [u8]) -> bool
+    fn clipboard_write_files(files: [str]) -> bool
+    fn clipboard_watch_start(interval_ms: u32, leeway_ms: u32, wr_fd: i32) -> u64
+    fn clipboard_watch_stop(handle: u64)
+    fn clipboard_source_app() -> (str, str)
+    fn accessibility_trusted() -> bool
+    fn paste_if_frontmost(pid: i32, timeout_ms: u32) -> bool
+    fn paste_cancel()
+    fn exclude_from_backup(path: str) -> bool
 }
 
 priv fn decode_slice_opt(buf: [u8], off: u32, len: u32) -> Option<str> {
@@ -181,6 +210,54 @@ priv fn parse_nul_set(buf: [u8], total: u64) -> Set<str> {
         }
     }
     move out
+}
+
+priv fn clip_packed_status(ret: u64) -> u32 {
+    (ret >> 32u64).to_u32()
+}
+
+priv fn clip_packed_len(ret: u64) -> u64 {
+    ret & 0xffff_ffffu64
+}
+
+priv fn decode_source_str(bytes: [u8], n: i32) -> str {
+    if n <= 0i32 || n.to_u64() > bytes.len() {
+        return ""
+    }
+    try { std.text.from_utf8_slice(bytes[0u64..n.to_u64()])? } catch { std.Malformed { .. } => return "" }
+}
+
+priv fn parse_nul_list(buf: [u8], total: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let limit = if total < buf.len() { total } else { buf.len() }
+    let i: u64 = 0u64
+    while i < limit {
+        let start = i
+        while i < limit && buf[i] != 0u8 {
+            i = i + 1u64
+        }
+        if i > start {
+            let item: Option<str> = try { .Some(std.text.from_utf8_slice(buf[start..i])?) } catch { std.Malformed { .. } => .None }
+            if item is .Some(value) && !value.is_empty() {
+                out.push(move value)
+            }
+        }
+        if i < limit && buf[i] == 0u8 {
+            i = i + 1u64
+        }
+    }
+    move out
+}
+
+priv fn live_clipboard_probe() -> ClipProbe needs { HemeMacSys } {
+    let empty: Vec<u8> = []
+    let packed = HemeMacSys.clipboard_probe(empty.view_of())
+    ClipProbe {
+        skip: ClipSkip.from_code((packed & 0xffu64).to_u32())
+        kind: ClipKind.from_code(((packed >> 8u64) & 0xffu64).to_u32())
+        access: ClipAccess.from_code(((packed >> 16u64) & 0xffu64).to_u32())
+        secure: (packed >> 24u64) & 1u64 != 0u64
+    }
 }
 
 pub layer MacPlatformLive: MacPlatform needs { HemeMacSys } {
@@ -352,6 +429,131 @@ pub layer MacPlatformLive: MacPlatform needs { HemeMacSys } {
         }
         decode_slice_opt(buf.view_of(), 0u32, n.to_u32()) ?? ""
     }
+    fn clipboard_behavior() -> ClipAccess {
+        let empty: Vec<u8> = []
+        ClipAccess.from_code(HemeMacSys.clipboard_behavior(empty.view_of()))
+    }
+    fn clipboard_probe() -> ClipProbe {
+        live_clipboard_probe()
+    }
+    fn clipboard_capture() -> ClipCapture {
+        let probe = live_clipboard_probe()
+        let cap = ClipCapture.empty()
+        cap.kind = probe.kind
+        cap.skip = probe.skip
+        if probe.skip != .None {
+            return move cap
+        }
+        let empty: Vec<u8> = []
+        match probe.kind {
+            .Text => {
+                let buf: Vec<u8> = Vec.filled(CLIP_MAX_TEXT_BYTES, 0u8)
+                let ret = HemeMacSys.clipboard_capture_text(empty.view_of(), mut buf.items.slice_mut(0u64, CLIP_MAX_TEXT_BYTES))
+                let status = clip_packed_status(ret)
+                if status != 0u32 {
+                    cap.skip = ClipSkip.from_code(status)
+                    return move cap
+                }
+                let n = clip_packed_len(ret)
+                if n > CLIP_MAX_TEXT_BYTES {
+                    cap.skip = .TooLarge
+                    return move cap
+                }
+                let text: Option<str> = try { .Some(std.text.from_utf8_slice(buf.view_of()[0u64..n])?) } catch { std.Malformed { .. } => .None }
+                if text is .Some(value) {
+                    cap.text = move value
+                } else {
+                    cap.skip = .Error
+                }
+            }
+            .Image => {
+                let buf: Vec<u8> = Vec.filled(CLIP_MAX_IMAGE_BYTES, 0u8)
+                let dims: Vec<u32> = [0u32, 0u32]
+                let ret = HemeMacSys.clipboard_capture_image(empty.view_of(), mut buf.items.slice_mut(0u64, CLIP_MAX_IMAGE_BYTES), mut dims.items.slice_mut(0u64, 2u64))
+                let status = clip_packed_status(ret)
+                if status != 0u32 {
+                    cap.skip = ClipSkip.from_code(status)
+                    return move cap
+                }
+                let n = clip_packed_len(ret)
+                if n > CLIP_MAX_IMAGE_BYTES {
+                    cap.skip = .TooLarge
+                    return move cap
+                }
+                cap.width = dims[0u64].to_u64()
+                cap.height = dims[1u64].to_u64()
+                cap.png = buf.slice(0u64, n)
+            }
+            .Files => {
+                let buf: Vec<u8> = Vec.filled(CLIP_MAX_FILES_BYTES, 0u8)
+                let ret = HemeMacSys.clipboard_capture_files(empty.view_of(), mut buf.items.slice_mut(0u64, CLIP_MAX_FILES_BYTES))
+                let status = clip_packed_status(ret)
+                if status != 0u32 {
+                    cap.skip = ClipSkip.from_code(status)
+                    return move cap
+                }
+                let n = clip_packed_len(ret)
+                if n > CLIP_MAX_FILES_BYTES {
+                    cap.skip = .TooLarge
+                    return move cap
+                }
+                cap.files = parse_nul_list(buf.view_of(), n)
+                if cap.files.is_empty() {
+                    cap.skip = .Empty
+                }
+            }
+        }
+        move cap
+    }
+    fn clipboard_write_text(text: str) -> bool {
+        if text.is_empty() { return false }
+        let empty: Vec<u8> = []
+        let tb = std.bytes.of_str(text)
+        HemeMacSys.clipboard_write_text(empty.view_of(), tb.view_of()) != 0
+    }
+    fn clipboard_write_image(png: [u8]) -> bool {
+        if png.len() == 0u64 { return false }
+        let empty: Vec<u8> = []
+        HemeMacSys.clipboard_write_image(empty.view_of(), png) != 0
+    }
+    fn clipboard_write_files(files: [str]) -> bool {
+        let packed = std.bytes.Bytes.new()
+        for i in 0..files.len() {
+            if files[i].is_empty() { continue }
+            packed.push_str(files[i])
+            packed.push_byte(0u8)
+        }
+        if packed.is_empty() { return false }
+        let empty: Vec<u8> = []
+        HemeMacSys.clipboard_write_files(empty.view_of(), packed.view_of()) != 0
+    }
+    fn clipboard_watch_start(interval_ms: u32, leeway_ms: u32, wr_fd: i32) -> u64 {
+        let empty: Vec<u8> = []
+        HemeMacSys.clipboard_watch_start(empty.view_of(), interval_ms, leeway_ms, wr_fd)
+    }
+    fn clipboard_watch_stop(handle: u64) {
+        HemeMacSys.clipboard_watch_stop(handle)
+    }
+    fn clipboard_source_app() -> (str, str) {
+        let id_buf: Vec<u8> = Vec.filled(512u64, 0u8)
+        let n1 = HemeMacSys.clipboard_source_id(mut id_buf.items.slice_mut(0u64, 512u64))
+        let name_buf: Vec<u8> = Vec.filled(512u64, 0u8)
+        let n2 = HemeMacSys.clipboard_source_name(mut name_buf.items.slice_mut(0u64, 512u64))
+        (decode_source_str(id_buf.view_of(), n1), decode_source_str(name_buf.view_of(), n2))
+    }
+    fn accessibility_trusted() -> bool {
+        HemeMacSys.accessibility_trusted() != 0
+    }
+    fn paste_if_frontmost(pid: i32, timeout_ms: u32) -> bool {
+        HemeMacSys.paste_if_frontmost(pid, timeout_ms) > 0
+    }
+    fn paste_cancel() {
+        HemeMacSys.paste_cancel()
+    }
+    fn exclude_from_backup(path: str) -> bool {
+        let pb = std.bytes.of_str(path)
+        HemeMacSys.exclude_from_backup(pb.view_of()) != 0
+    }
 }
 
 pub struct FakeBundleEntry {
@@ -366,6 +568,35 @@ pub struct FakeDecodedImage {
     pub rgba: Vec<u8>
 }
 
+pub struct FakeClipboard {
+    pub access: ClipAccess = .Default
+    pub probe_kind: ClipKind = .Text
+    pub probe_skip: ClipSkip = .None
+    pub capture_kind: ClipKind = .Text
+    pub capture_skip: ClipSkip = .None
+    pub capture_text: str = ""
+    pub capture_png: Vec<u8> = []
+    pub capture_width: u64 = 0u64
+    pub capture_height: u64 = 0u64
+    pub capture_files: Vec<str> = []
+    pub trusted: bool = false
+    pub frontmost_bundle_id: str = ""
+    pub frontmost_app_name: str = ""
+}
+
+pub struct FakeClipboardLog {
+    pub probes: u64 = 0u64
+    pub captures: u64 = 0u64
+    pub text_writes: u64 = 0u64
+    pub image_writes: u64 = 0u64
+    pub file_writes: u64 = 0u64
+    pub watch_starts: u64 = 0u64
+    pub watch_stops: u64 = 0u64
+    pub pastes: u64 = 0u64
+    pub last_paste_pid: i32 = 0i32
+    pub last_paste_timeout: u32 = 0u32
+}
+
 pub struct FakePlatformConfig {
     pub dark: bool = true
     pub frontmost: i32 = 0
@@ -376,6 +607,8 @@ pub struct FakePlatformConfig {
     pub decoded_images: Vec<FakeDecodedImage> = []
     pub secure_input_log: u64 = 0u64
     pub resource_dir: str = ""
+    pub clipboard: FakeClipboard = FakeClipboard {}
+    pub clipboard_log: u64 = 0u64
 }
 
 @derive(Copy)
@@ -447,4 +680,91 @@ pub layer MacPlatformFake(move cfg: FakePlatformConfig): MacPlatform {
     }
     fn decode_image(_path: str) -> Option<DecodedImage> { .None }
     fn resource_dir() -> str { cfg.resource_dir.clone() }
+    fn clipboard_behavior() -> ClipAccess {
+        cfg.clipboard.access
+    }
+    fn clipboard_probe() -> ClipProbe {
+        if cfg.clipboard_log != 0u64 {
+            std.hot.with_box_mut<FakeClipboardLog, ()>(cfg.clipboard_log, |mut log| {
+                log.probes = log.probes + 1u64
+            })
+        }
+        ClipProbe {
+            skip: cfg.clipboard.probe_skip
+            kind: cfg.clipboard.probe_kind
+            access: cfg.clipboard.access
+            secure: cfg.clipboard.probe_skip is .SecureInput
+        }
+    }
+    fn clipboard_capture() -> ClipCapture {
+        if cfg.clipboard_log != 0u64 {
+            std.hot.with_box_mut<FakeClipboardLog, ()>(cfg.clipboard_log, |mut log| {
+                log.captures = log.captures + 1u64
+            })
+        }
+        ClipCapture {
+            kind: cfg.clipboard.capture_kind
+            skip: cfg.clipboard.capture_skip
+            text: cfg.clipboard.capture_text.clone()
+            png: cfg.clipboard.capture_png.clone()
+            width: cfg.clipboard.capture_width
+            height: cfg.clipboard.capture_height
+            files: cfg.clipboard.capture_files.clone()
+        }
+    }
+    fn clipboard_write_text(_text: str) -> bool {
+        if cfg.clipboard_log != 0u64 {
+            std.hot.with_box_mut<FakeClipboardLog, ()>(cfg.clipboard_log, |mut log| {
+                log.text_writes = log.text_writes + 1u64
+            })
+        }
+        true
+    }
+    fn clipboard_write_image(_png: [u8]) -> bool {
+        if cfg.clipboard_log != 0u64 {
+            std.hot.with_box_mut<FakeClipboardLog, ()>(cfg.clipboard_log, |mut log| {
+                log.image_writes = log.image_writes + 1u64
+            })
+        }
+        true
+    }
+    fn clipboard_write_files(_files: [str]) -> bool {
+        if cfg.clipboard_log != 0u64 {
+            std.hot.with_box_mut<FakeClipboardLog, ()>(cfg.clipboard_log, |mut log| {
+                log.file_writes = log.file_writes + 1u64
+            })
+        }
+        true
+    }
+    fn clipboard_watch_start(_interval_ms: u32, _leeway_ms: u32, _wr_fd: i32) -> u64 {
+        if cfg.clipboard_log != 0u64 {
+            std.hot.with_box_mut<FakeClipboardLog, ()>(cfg.clipboard_log, |mut log| {
+                log.watch_starts = log.watch_starts + 1u64
+            })
+        }
+        7u64
+    }
+    fn clipboard_watch_stop(_handle: u64) {
+        if cfg.clipboard_log != 0u64 {
+            std.hot.with_box_mut<FakeClipboardLog, ()>(cfg.clipboard_log, |mut log| {
+                log.watch_stops = log.watch_stops + 1u64
+            })
+        }
+    }
+    fn clipboard_source_app() -> (str, str) {
+        (cfg.clipboard.frontmost_bundle_id.clone(), cfg.clipboard.frontmost_app_name.clone())
+    }
+    fn accessibility_trusted() -> bool { cfg.clipboard.trusted }
+    fn paste_cancel() {}
+    fn paste_if_frontmost(pid: i32, timeout_ms: u32) -> bool {
+        if cfg.clipboard_log != 0u64 {
+            std.hot.with_box_mut<FakeClipboardLog, ()>(cfg.clipboard_log, |mut log| {
+                log.pastes = log.pastes + 1u64
+                log.last_paste_pid = pid
+                log.last_paste_timeout = timeout_ms
+            })
+        }
+        cfg.clipboard.trusted && pid > 0i32
+    }
+    fn exclude_from_backup(_path: str) -> bool { true }
 }

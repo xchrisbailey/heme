@@ -262,6 +262,12 @@ pub fn ExtensionView.rebuild_visible(mut view: ExtensionView) {
                             break
                         }
                         let kb = ext_filter_range_bytes(view.filter_index, view.filter_index.kw_ranges[k])
+                        if kb.len() > EXT_FILTER_LONG_KEYWORD {
+                            if ext_filter_score_long(kb, needle, folding) is .Some(ls) && ls > (best ?? 0i64) {
+                                best = .Some(ls)
+                            }
+                            continue
+                        }
                         if view.filter_scratch.matcher.score_only_folded(needle, kb, fold) is .Some(ks) {
                             let exact = if ext_filter_eq_fold(kb, needle, folding) { EXACT_KEYWORD_BONUS } else { 0i64 }
                             let total = ks + ext_filter_tier_bonus(kb, needle, folding) + exact

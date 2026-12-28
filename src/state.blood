@@ -82,6 +82,8 @@ pub enum LauncherAction {
     OpenExtensionsFolder
     FocusFormField { pub id: ui.Id }
     PasteFormText { pub field: u64 }
+    PasteKey { pub target_pid: i32 }
+    FlushPending
 }
 
 pub struct LauncherState {
@@ -110,6 +112,10 @@ pub struct LauncherState {
     pub prewarm_active: bool
     pub hotkey_display: str
     pub ext_views: ViewStack
+    pub clip_store: ClipStore
+    pub clip_loaded: bool
+    pub clip_watch_handle: u64
+    pub clip_pipe_wr: i32
     pub ext_action_tokens: Set<u64>
     pub ext_noview_pending: Vec<ExtNoViewPending>
     pub ext_noview_failed: Option<ExtNoViewPending>
@@ -213,6 +219,10 @@ pub fn LauncherState.new(
         prewarm_active: false
         hotkey_display: hk_disp
         ext_views: ViewStack.new()
+        clip_store: ClipStore.new()
+        clip_loaded: false
+        clip_watch_handle: 0u64
+        clip_pipe_wr: -1i32
         ext_action_tokens: Set.new()
         ext_noview_pending: []
         ext_noview_failed: .None

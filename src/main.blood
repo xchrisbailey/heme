@@ -6,6 +6,7 @@ pub const EV_MENUBAR_ACTION: u32 = 0x4002u32
 pub const EV_UPDATER_EVENT: u32 = 0x4003u32
 pub const EV_EXTENSION_HOST: u32 = 0x4004u32
 pub const EV_EXTENSION_DIR_CHANGED: u32 = 0x4005u32
+pub const EV_CLIPBOARD: u32 = 0x4006u32
 pub const PREWARM_LIMIT: u64 = 32u64
 
 pub const DEFAULT_BUNDLE_ID: str = "com.xchrisbailey.heme"
@@ -142,6 +143,8 @@ pub fn execute_extension_action(
 } {
     match move act {
         .ShowPanel => {
+            // A paste still waiting for the previous app must not go off after the user came back.
+            MacPlatform.paste_cancel()
             let h = compute_panel_height(app.state)
             sync_scene_resize(mut app, mut sh, mut w, h)
             position_panel_on_active_display(mut sh, PANEL_WIDTH_PT, h)
@@ -179,6 +182,13 @@ pub fn execute_extension_action(
         }
         .Quit => .Some(.Quit)
         .SendExtRequest { token, ext_id, req } => {
+            if ext_id == CORE_CLIPBOARD_EXT_ID {
+                let acts = clipboard_handle_request(mut app, token, move req)
+                for next in move acts {
+                    app.pending_actions.push(move next)
+                }
+                return .Some(.FlushPending)
+            }
             host.submit(token, ext_id, move req)
             .None
         }
@@ -369,6 +379,16 @@ priv fn execute_actions(
                 }
                 w.invalidate()
             }
+            .FlushPending => {
+                let drained = std.mem.take(mut app.pending_actions)
+                if !drained.is_empty() {
+                    let still = execute_actions(move drained, mut app, mut sh, mut w, mb_handle, upd_client, mut host)
+                    if !still { keep_running = false }
+                }
+            }
+            .PasteKey { target_pid } => {
+                let _ = MacPlatform.paste_if_frontmost(target_pid, CLIP_PASTE_TIMEOUT_MS)
+            }
             .Quit => {
                 host.shutdown()
                 keep_running = false
@@ -522,6 +542,27 @@ priv fn run_launcher() -> u8 needs {
 
         let home = std.sys.Env.var("HOME") ?? ""
         app.state.home = home.clone()
+        let clip_pipe_opt = MacPlatform.pipe_create()
+        if clip_pipe_opt is .Some(pair) {
+            app.state.clip_pipe_wr = pair.1
+        }
+        let clip_wake: Option<ui.FdWake> = if clip_pipe_opt is .Some(pair) {
+            sh.watch_fd(pair.0, EV_CLIPBOARD)
+        } else {
+            .None
+        }
+        defer {
+            let taken = std.mem.take(mut clip_wake)
+            if taken is .Some(fw) {
+                let fw_mut = fw
+                fw_mut.close()
+            }
+            if clip_pipe_opt is .Some(pair) {
+                MacPlatform.pipe_close(pair.0)
+                MacPlatform.pipe_close(pair.1)
+            }
+        }
+        clipboard_startup(mut app)
         let watch_dirs = watch_root_dirs(home, app.state.config.extra_dirs.view_of())
         let watch_handle = MacPlatform.watch_start(watch_dirs.view_of())
         defer {
@@ -636,7 +677,7 @@ priv fn run_launcher() -> u8 needs {
                     for rp in diff.removed {
                         let _ = sh.evict_icon(rp)
                     }
-                    app.index = build_catalog(next_apps, app.state.ext_scan, app.state.ext_store)
+                    app.index = with_core_commands(build_catalog(next_apps, app.state.ext_scan, app.state.ext_store))
                     if app.state.visible {
                         app.state.rerank(app.index, mut app.ranker, app.frecency, app.now_s)
                         sync_scene_resize(mut app, mut sh, mut w, compute_panel_height(app.state))
@@ -648,6 +689,20 @@ priv fn run_launcher() -> u8 needs {
                         extension_watcher_rearm(extension_watcher)
                     }
                     extension_watch_debounce.mark(std.sys.Clock.now())
+                } else if ev.kind == EV_CLIPBOARD {
+                    if clip_pipe_opt is .Some(pair) {
+                        MacPlatform.pipe_drain(pair.0)
+                    }
+                    if clip_wake is .Some(fw) {
+                        let _ = fw.rearm()
+                    }
+                    let acts = clipboard_on_copy_event(mut app)
+                    if !acts.is_empty() {
+                        if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
+                            running = false
+                            break
+                        }
+                    }
                 } else if ev.kind == EV_MENUBAR_ACTION {
                     if mb_handle is .Some(mb) {
                         while true {
@@ -827,6 +882,7 @@ priv fn run_launcher() -> u8 needs {
         if secure_on {
             MacPlatform.secure_input(false)
         }
+        clipboard_stop_watcher(mut app)
 
         host.shutdown()
         0u8
