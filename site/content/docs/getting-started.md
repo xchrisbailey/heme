@@ -53,8 +53,8 @@ open ~/.cache/heme/dist/Heme.app
 You can override signing or update settings via environment variables:
 
 ```sh
-VERSION=0.2.1 \
-BUILD_VERSION=0.2.1 \
+VERSION=0.3.0 \
+BUILD_VERSION=0.3.0 \
 BUNDLE_ID=com.xchrisbailey.heme \
 SIGN_IDENTITY="Developer ID Application: ..." \
 BSPARKLE_PUBLIC_KEY="<base64-ed25519-public-key>" \
