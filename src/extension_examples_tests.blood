@@ -147,6 +147,26 @@ priv fn ex_child_env(path: str, home: str) -> Vec<str> needs { std.sys.Env } {
     move out
 }
 
+priv fn ex_extract_block(text: str, start_marker: str, fence: str) -> Option<str> {
+    let start = try {
+        std.text.find(text, start_marker)?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    let fence_start = "${fence}\n"
+    let open = try {
+        std.text.find_from(text, fence_start, start)?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    let body_start = open + fence_start.len()
+    let close = try {
+        std.text.find_from(text, "\n```", body_start)?
+    } catch {
+        std.NotFound { .. } => return .None
+    }
+    .Some(text[body_start..close].clone())
+}
 priv fn ex_parse_json(text: str) -> std.json.Value {
     let parsed: Option<std.json.Value> = try {
         .Some(std.json.Value.parse(text)?)
@@ -1562,6 +1582,113 @@ test "typescript sdk on deno through ExtensionSession" {
     }
 }
 
+test "first Lua extension in docs through ExtensionSession" {
+    provide { std.sys.Host, std.tasks.PoolTasks, SessionWake.Noop } {
+        let root = ex_require_examples_root("docs first lua")
+        let doc = std.sys.Fs.read_text("${root}/../docs/extensions.md")?
+        let manifest_opt = ex_extract_block(doc, "<!-- first-lua-extension:start -->", "```toml")
+        let .Some(manifest_text) = manifest_opt else {
+            std.r#test.fail_msg("docs/extensions.md is missing the first Lua extension manifest")
+            return
+        }
+        let lua_opt = ex_extract_block(doc, "<!-- first-lua-extension:lua:start -->", "```lua")
+        let .Some(lua_text) = lua_opt else {
+            std.r#test.fail_msg("docs/extensions.md is missing the first Lua extension code")
+            return
+        }
+        let cfg_opt = ex_extract_block(doc, "<!-- settings-example:start -->", "```toml")
+        let .Some(cfg_text) = cfg_opt else {
+            std.r#test.fail_msg("docs/extensions.md is missing the settings example")
+            return
+        }
+        let parsed_cfg = Config.parse_toml(cfg_text)
+        assert parsed_cfg.extension_settings.len() == 1u64
+        let settings_ok = match parsed_cfg.extension_settings.get_view("typescript-github") {
+            .Some(j) => j.contains("api_url") && j.contains("https://api.github.com")
+            .None => false
+        }
+        assert settings_ok
+
+        let heme_bin = ex_heme_bin()
+        let tmp = std.r#test.TempDir.with_prefix("heme-doc-lua-")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let extensions_dir = "${home}/.config/heme/extensions"
+        let ext_dir = "${extensions_dir}/hello"
+        std.sys.Fs.make_dir_all(ext_dir)?
+        std.sys.write_text("${ext_dir}/extension.toml", manifest_text)?
+        std.sys.write_text("${ext_dir}/main.lua", lua_text)?
+        let scan = scan_extensions(extensions_dir)
+        assert scan.failed.is_empty()
+        assert scan.loaded.len() == 1u64
+        let manifest = scan.loaded[0]
+        assert manifest.id == "hello"
+        assert manifest.runtime is .Lua
+        assert manifest.commands.len() == 1u64
+        assert manifest.commands[0u64].view is .List
+        assert manifest.commands[0u64].filter is .Heme
+        let launch = resolve_launch(manifest, ex_path())?
+        let paths = extension_paths(home, manifest.id)
+        paths.ensure()?
+        let cfg = SessionConfig {
+            ext_id: manifest.id.clone()
+            program: heme_bin.clone()
+            args: launch.args.clone()
+            cwd: launch.cwd.clone()
+            env: .Some(ex_child_env(launch.path, home))
+            log_path: paths.log.clone()
+            init: ExtRequest.Initialize {
+                api: PROTOCOL_API
+                heme_version: "0.2.1"
+                extension_id: manifest.id.clone()
+                settings: ex_parse_json("{}")
+                data_dir: paths.data.clone()
+                cache_dir: paths.cache.clone()
+                appearance: "dark"
+            }
+            limits: SessionLimits.standard()
+        }
+        let ch = ex_channels()
+        let ExChannels { cmds, cmds_tx, events, ev_tx } = move ch
+        defer ex_close_channels(move cmds, move cmds_tx, move events, move ev_tx)
+        scope {
+            let task = fork {
+                let waiting: Vec<PendingRequest> = []
+                run_session(cfg, mut waiting, cmds, ev_tx)
+            }
+            defer std.tasks.Task.join_ok(move task)
+            ex_expect_ready(events)?
+            let _ = cmds_tx.send(.Request { token: 1u64, ext_id: manifest.id.clone(), req: .Open { command: "hello", query: "world" } })
+            let open_reply = ex_expect_replied(events, 1u64)?
+            match open_reply.view {
+                .Some(.List { items, .. }) => {
+                    assert items.len() == 1u64
+                    assert items[0u64].id == "hello"
+                    assert items[0u64].title == "Hello from world"
+                    assert items[0u64].actions.len() == 1u64
+                    assert items[0u64].actions[0u64].id == "copy"
+                    assert items[0u64].actions[0u64].effects.is_none()
+                }
+                _ => assert false
+            }
+            let _ = cmds_tx.send(.Request {
+                token: 2u64
+                ext_id: manifest.id.clone()
+                req: .Action { command: "hello", action: "copy", item: .Some("hello") }
+            })
+            let action_reply = ex_expect_replied(events, 2u64)?
+            assert action_reply.effects.len() == 1u64
+            match action_reply.effects[0u64] {
+                .Copy { text } => assert text == "Hello, hello"
+                _ => assert false
+            }
+            let _ = cmds_tx.send(.Stop)
+            ex_expect_stopped(events)?
+        }
+        assert ex_wait_no_process(ext_dir, 2_000u64)
+        assert ex_wait_no_process(tmp.path(), 2_000u64)
+    }
+}
 test "typescript example heme.ts matches the sdk through ExtensionSession" {
     provide { std.sys.Host } {
         let root = ex_require_examples_root("heme.ts copy")
