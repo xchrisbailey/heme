@@ -1235,6 +1235,23 @@ pub fn LauncherState.reduce_ext_open_log(mut state: LauncherState) -> Vec<Launch
     }
 }
 
+pub fn LauncherState.report_action_error(mut state: LauncherState, message: str, ext_id: str) {
+    state.visible = true
+    if state.mode is .Extension && !state.ext_views.views.is_empty() {
+        let n = state.ext_views.views.len()
+        state.ext_views.views[n - 1u64].toast = .Some(ExtToast { message: message.clone(), tone: .Error })
+        state.ext_views.views[n - 1u64].toast_seq = state.ext_views.views[n - 1u64].toast_seq + 1u64
+    } else {
+        state.ext_note = .Some(ExtNotice {
+            message: message.clone()
+            tone: .Error
+            log_tail: ""
+            ext_id: ext_id.clone()
+            retryable: false
+        })
+    }
+}
+
 pub fn LauncherState.clear_active_toast(mut state: LauncherState) {
     if state.mode is .Extension {
         let n = state.ext_views.views.len()
