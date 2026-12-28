@@ -139,7 +139,7 @@ while IFS= read -r line; do
           elif [ "$mode" = "badopen" ]; then
             reply_result '{"view":{"type":"list","items":[{"id":"x","title":"Bad","actions":[{"id":"bad","title":"Bad Open","effects":[{"type":"open","target":"javascript:alert(1)"}]}]}]}}' "$id"
           else
-            reply_result '{"view":{"type":"list","placeholder":"Search demo","empty":"Nothing found","items":[{"id":"alpha","title":"Alpha PR","subtitle":"first","accessory":"Open","keywords":["login","fix"],"actions":[{"id":"open","title":"Open in browser","effects":[{"type":"open","target":"https://example.com/pr/1"}]},{"id":"copy","title":"Copy link","effects":[{"type":"copy","text":"copied text"}]},{"id":"reveal","title":"Reveal file","effects":[{"type":"reveal","path":"/tmp/report.pdf"}]},{"id":"push","title":"Show nested","effects":[{"type":"push","view":{"type":"list","placeholder":"Nested","empty":"None","items":[{"id":"nested-one","title":"Nested One","actions":[{"id":"back","title":"Back","effects":[{"type":"pop"}]},{"id":"nested-toast","title":"Toast here","effects":[{"type":"toast","message":"Nested toast","tone":"success"}]}]}]}}]},{"id":"close","title":"Close panel","effects":[{"type":"close"}]},{"id":"refresh","title":"Refresh"}]},{"id":"beta","title":"Beta Issue","subtitle":"second","keywords":["bug"],"actions":[{"id":"detached","title":"Detached action"},{"id":"toast","title":"Show toast","effects":[{"type":"toast","message":"Beta toast","tone":"info"}]}]},{"id":"gamma","title":"Gamma Deploy","subtitle":"third","keywords":["deploy"],"actions":[{"id":"copy","title":"Copy id","effects":[{"type":"copy","text":"gamma-id"}]}]}]}}' "$id"
+            reply_result '{"view":{"type":"list","placeholder":"Search demo","empty":"Nothing found","items":[{"id":"alpha","title":"Alpha PR","subtitle":"first","accessory":"Open","keywords":["login","fix"],"actions":[{"id":"open","title":"Open in browser","effects":[{"type":"open","target":"https://example.com/pr/1"}]},{"id":"copy","title":"Copy link","effects":[{"type":"copy","text":"copied text"}]},{"id":"reveal","title":"Reveal file","effects":[{"type":"reveal","path":"/tmp/report.pdf"}]},{"id":"push","title":"Show nested","effects":[{"type":"push","view":{"type":"list","placeholder":"Nested","empty":"None","items":[{"id":"nested-one","title":"Nested One","actions":[{"id":"back","title":"Back","effects":[{"type":"pop"}]},{"id":"nested-toast","title":"Toast here","effects":[{"type":"toast","message":"Nested toast","tone":"success"}]}]}]}}]},{"id":"close","title":"Close panel","effects":[{"type":"close"}]},{"id":"refresh","title":"Refresh"}]},{"id":"beta","title":"Beta Issue","subtitle":"second","keywords":["bug"],"actions":[{"id":"detached","title":"Detached action"},{"id":"toast","title":"Show toast","effects":[{"type":"toast","message":"Beta toast","tone":"info"}]}]},{"id":"gamma","title":"Gamma Deploy","subtitle":"third","keywords":["deploy"],"actions":[{"id":"copy","title":"Copy id","effects":[{"type":"copy","text":"gamma-id"}]}]},{"id":"delta","title":"Delta Combo","subtitle":"fourth","keywords":["combo"],"actions":[{"id":"open-close","title":"Open then close","effects":[{"type":"open","target":"https://example.com/combo"},{"type":"close"}]},{"id":"copy-close","title":"Copy then close","effects":[{"type":"copy","text":"combo-copy"},{"type":"close"}]}]}]}}' "$id"
           fi
           ;;
         *'"command":"remote"'*)
@@ -1138,9 +1138,11 @@ test "e2e open and system actions show messages on invalid or failed targets" {
 
             let bad: Vec<LauncherAction> = [.OpenTarget { target: "javascript:alert(1)" }]
             e.apply_actions(mut host, move bad)
+            e.draw()
             assert e.text_at(note).contains("Cannot open javascript:alert(1)")
             let bad_reveal: Vec<LauncherAction> = [.RevealPath { path: "relative/file.pdf" }]
             e.apply_actions(mut host, move bad_reveal)
+            e.draw()
             assert e.text_at(note).contains("Cannot reveal relative/file.pdf")
             let calls_before = E2eControl.calls().len()
             let good: Vec<LauncherAction> = [
@@ -1172,6 +1174,7 @@ test "e2e open and system actions show messages on invalid or failed targets" {
 
             let open_log: Vec<LauncherAction> = [.OpenLog { ext_id: "missing" }]
             e.apply_actions(mut host, move open_log)
+            e.draw()
             assert e.text_at(note).contains("No log file for 'missing' yet")
 
             e2e_write_file(e.mode_path, "badopen")
@@ -1188,6 +1191,98 @@ test "e2e open and system actions show messages on invalid or failed targets" {
         })
     }
 }
+test "e2e error toast expires like any other toast" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_setup(tmp.path())
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            assert e.open_items(mut host)
+            assert e.app.state.mode is .Extension
+            e.apply_actions(mut host, [.OpenLog { ext_id: "missing" }])
+            e.draw()
+            assert e.app.state.ext_views.views[0].toast is .Some(_)
+            let toast = ui.key("root").child("footer").child("footer_right").child("toast")
+            assert e.text_at(toast) == "No log file for 'missing' yet"
+            e.tick(mut host, 4_000u64)
+            e.draw()
+            assert e.app.state.ext_views.views[0].toast is .None
+            assert !e.realized(toast)
+        })
+    }
+}
+
+test "e2e late failed effect stays hidden and notes the next summon" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_setup(tmp.path())
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            E2eControl.clear()
+            assert e.open_items(mut host)
+            e.down(mut host)
+            e2e_write_file(e.mode_path, "hold")
+            e.enter(mut host)
+            let seen = "${e.release_path}.seen"
+            assert e.wait_condition(mut host, "file", seen, 3_000u64)
+            assert e.app.state.ext_views.views[0].status is .Loading
+            e.escape(mut host)
+            assert e.app.state.mode is .Search
+            e.escape(mut host)
+            assert !e.app.state.visible
+            E2eControl.set_open_ok(false)
+            e2e_write_file(e.release_path, "go")
+            assert e.wait_condition(mut host, "reveal", "/tmp/late.pdf", 3_000u64)
+            assert E2eControl.calls().contains("copy:late-copy")
+            assert !e.app.state.visible
+            assert e.app.state.mode is .Search
+            E2eControl.set_open_ok(true)
+            e.summon(mut host)
+            assert e.app.state.visible
+            let note = ui.key("root").child("ext_note").child("ext_note_txt")
+            assert e.text_at(note).contains("Could not open https://example.com/late")
+        })
+    }
+}
+
+test "e2e failed effects followed by close keep an on-screen panel open" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_setup(tmp.path())
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            E2eControl.clear()
+            E2eControl.set_open_ok(false)
+            assert e.open_items(mut host)
+            e.down(mut host)
+            e.down(mut host)
+            e.down(mut host)
+            assert e.app.state.ext_views.views[0].selected == 3u64
+            e.enter(mut host)
+            assert e.app.state.visible
+            assert e.app.state.mode is .Search
+            let note = ui.key("root").child("ext_note").child("ext_note_txt")
+            assert e.text_at(note).contains("Could not open https://example.com/combo")
+            E2eControl.set_open_ok(true)
+
+            E2eControl.set_clipboard_ok(false)
+            assert e.open_items(mut host)
+            e.down(mut host)
+            e.down(mut host)
+            e.down(mut host)
+            assert e.app.state.ext_views.views[0].selected == 3u64
+            e.cmd_enter(mut host)
+            assert e.app.state.visible
+            assert e.app.state.mode is .Search
+            assert e.text_at(note).contains("Could not copy to the clipboard")
+            E2eControl.set_clipboard_ok(true)
+        })
+    }
+}
+
 test "lua list filters and runs an action through ExtensionSession" {
     provide { std.sys.Host, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
         let heme_bin = lua_e2e_heme_bin()
