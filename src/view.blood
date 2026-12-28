@@ -336,8 +336,8 @@ priv fn draw_settings_mode(
     v.col("settings_body", ui.Box {
         w: .Fill
         h: .Fill
-        gap: 18.0
-        pad: ui.Insets.xy(18.0, 18.0)
+        gap: 12.0
+        pad: ui.Insets.xy(18.0, 12.0)
     }) { mut v =>
         // Global Hotkey row
         v.row("hk_row", ui.Box {
@@ -393,14 +393,16 @@ priv fn draw_settings_mode(
                 v.text("login_t", "Launch at Login", label_style)
                 v.text("login_s", login_status_caption(app.state.login_status), sub_style)
             }
-            ui.kit.switch(
-                mut v,
-                "login_sw",
-                "Launch at Login",
-                app.state.config.launch_at_login,
-                .ToggleLoginItem,
-                theme,
-            )
+            v.col("login_sw_wrap", ui.Box { w: .Fixed { pt: 76.0 }, h: .Hug }, |mut v| {
+                ui.kit.switch(
+                    mut v,
+                    "login_sw",
+                    "Launch at Login",
+                    app.state.config.launch_at_login,
+                    .ToggleLoginItem,
+                    theme,
+                )
+            })
         }
 
         // Menu Bar Icon row
@@ -414,14 +416,16 @@ priv fn draw_settings_mode(
                 v.text("menubar_t", "Menu Bar Icon", label_style)
                 v.text("menubar_s", "Show Heme icon in the macOS menu bar", sub_style)
             }
-            ui.kit.switch(
-                mut v,
-                "menubar_sw",
-                "Menu Bar Icon",
-                app.state.config.show_menu_bar_icon,
-                .ToggleMenuBarIcon,
-                theme,
-            )
+            v.col("menubar_sw_wrap", ui.Box { w: .Fixed { pt: 76.0 }, h: .Hug }, |mut v| {
+                ui.kit.switch(
+                    mut v,
+                    "menubar_sw",
+                    "Menu Bar Icon",
+                    app.state.config.show_menu_bar_icon,
+                    .ToggleMenuBarIcon,
+                    theme,
+                )
+            })
         }
 
         // Automatic Updates row
@@ -449,14 +453,16 @@ priv fn draw_settings_mode(
                 } else {
                     v.text("upd_busy", app.state.update_button_label, sub_style)
                 }
-                ui.kit.switch(
-                    mut v,
-                    "upd_sw",
-                    "Automatic Updates",
-                    app.state.config.auto_check_updates,
-                    .ToggleAutoCheckUpdates,
-                    theme,
-                )
+                v.col("upd_sw_wrap", ui.Box { w: .Fixed { pt: 76.0 }, h: .Hug }, |mut v| {
+                    ui.kit.switch(
+                        mut v,
+                        "upd_sw",
+                        "Automatic Updates",
+                        app.state.config.auto_check_updates,
+                        .ToggleAutoCheckUpdates,
+                        theme,
+                    )
+                })
             }
         }
 
@@ -482,6 +488,8 @@ priv fn draw_settings_mode(
                 |ix| LauncherMsg.SelectTheme(ix),
             )
         }
+
+        draw_extensions_settings_row(app, pal, mut v)
 
         if status_note is .Some(note) {
             v.text("st_note", note, note_style)
@@ -544,6 +552,7 @@ pub fn draw_launcher(app: LauncherApp, mut v: ui.View<LauncherMsg>) {
                 draw_settings_mode(app, pal, recording_hotkey, status_note, mut v)
             }
             .Extension => draw_extension_mode(app, pal, mut v)
+            .ExtensionSettings => draw_extension_settings_mode(app, pal, mut v)
         }
     }
 }
@@ -554,6 +563,8 @@ pub fn on_launcher_msg(
     move cmds: ui.Cmds<LauncherMsg>,
 ) -> ui.Cmds<LauncherMsg> {
     let mark = ext_timer_mark(app.state)
+    let refocus_settings = msg is .OpenExtensionSettings || msg is .MoveNext || msg is .MovePrev || msg is .SelectExtensionRow { .. }
+    let settings_tab = msg is .ExtSettingsTab { .. }
     let actions = app.state.reduce(
         move msg,
         app.index,
@@ -570,6 +581,13 @@ pub fn on_launcher_msg(
             ext_form_clear_focus_dirty(mut app.state)
         }
         app.pending_actions.push(move act)
+    }
+    if app.state.mode is .ExtensionSettings {
+        if settings_tab {
+            cmds.focus(ext_settings_tab_id(app.state.ext_settings.tab_stop, app.state.ext_settings.selected))
+        } else if refocus_settings && !app.state.ext_settings.rows.is_empty() {
+            cmds.focus(ext_settings_row_action_id(app.state.ext_settings.selected))
+        }
     }
     app.state.arm_ext_timers(mark, mut cmds)
     move cmds

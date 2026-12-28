@@ -467,6 +467,20 @@ priv fn E2e.type_text(mut e: E2e, mut host: ExtensionHost, text: str) needs {
     }
 }
 
+priv fn E2e.click(mut e: E2e, mut host: ExtensionHost, id: ui.Id) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    let .Some(r) = e.w.rect_of(id) else { assert false; return }
+    xst_click(mut e.w, mut e.app, r.x + r.w * 0.5, r.y + r.h * 0.5)
+    let acts = std.mem.take(mut e.app.pending_actions)
+    e.apply_actions(mut host, move acts)
+}
+
 priv fn E2e.enter(mut e: E2e, mut host: ExtensionHost) needs {
     std.sys.Env,
     std.sys.Fs,
@@ -1402,5 +1416,91 @@ end
         mode_path: "${root}/mode"
         release_path: "${root}/release"
         pid_path: "${root}/pid"
+    }
+}
+
+test "guide from an empty folder to a copied greeting through ExtensionSession" {
+    let heme_bin = ""
+    let doc = ""
+    provide { std.sys.Host } {
+        heme_bin = lua_e2e_heme_bin()
+        let examples = ex_require_examples_root("guide walkthrough")
+        doc = std.sys.Fs.read_text("${examples}/../docs/extensions.md")?
+    }
+    let .Some(manifest_text) = ex_extract_block(doc, "<!-- first-lua-extension:start -->", "```toml") else { assert false; return }
+    let .Some(lua_text) = ex_extract_block(doc, "<!-- first-lua-extension:lua:start -->", "```lua") else { assert false; return }
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-guide-")?
+        defer { tmp.close_quiet() }
+        let home = "${tmp.path()}/home"
+        e2e_mkdir(home)
+        std.sys.Env.Test.set("HOME", home)
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        std.sys.Env.Test.set("SHELL", "/bin/false")
+        std.sys.Env.Test.set("USER", "tester")
+        let root = extensions_root()
+        assert root == "${home}/.config/heme/extensions"
+        let host_cfg = HostConfig.new(Vec.new<ExtensionManifest>(), Map.new<str, str>(), "0.2.1", "dark", home)
+        let setup = E2eSetup {
+            host_cfg: host_cfg.clone()
+            index: AppIndex { apps: [] }
+            home: home.clone()
+            log_path: ""
+            mode_path: ""
+            release_path: ""
+            pid_path: ""
+        }
+        with_extension_host(host_cfg, |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            E2eControl.clear()
+
+            // Settings, then the Extensions row, with nothing installed.
+            e.key(mut host, 44, 1u32)
+            assert e.app.state.mode is .Settings
+            e.draw()
+            let row = ui.key("root").child("settings_body").child("extensions_row").child("action")
+            e.click(mut host, row)
+            assert e.app.state.mode is .ExtensionSettings
+            e.draw()
+            assert e.app.state.ext_settings.rows.is_empty()
+            e.click(mut host, ui.key("root").child("xs_ftr").child("xs_actions").child("xs_open_folder"))
+            assert e2e_recorded("open:", root)
+
+            // The two files exactly as printed in the guide.
+            let ext_dir = "${root}/hello"
+            e2e_mkdir(ext_dir)
+            e2e_write_file("${ext_dir}/extension.toml", manifest_text)
+            e2e_write_file("${ext_dir}/main.lua", lua_text)
+            e.cmd_r(mut host)
+            e.draw()
+            assert e.app.state.ext_settings.rows.len() == 1u64
+            assert e.app.state.ext_settings.rows[0u64].name == "Hello"
+            assert !e.app.state.ext_settings.rows[0u64].broken
+            assert !e.app.state.ext_settings.rows[0u64].enabled
+            e.click(mut host, ext_settings_row_action_id(0u64))
+            assert e.app.state.ext_settings.rows[0u64].enabled
+            assert ExtensionStore.load().enabled.len() == 1u64
+
+            // Tests are not the Heme binary, so point the Lua launch at the built one.
+            assert e.app.state.ext_scan.loaded[0u64].runtime is .Lua
+            e2e_write_script("${home}/host.sh", "#!/bin/sh\nexec '${heme_bin}' --extension-host lua '${ext_dir}'\n")
+            let launched = e.app.state.ext_scan.loaded[0u64].clone()
+            launched.runtime = .Exec
+            launched.entry = "../../../../host.sh"
+            host.update([launched], Map.new<str, str>(), "dark")
+
+            e.escape(mut host)
+            e.escape(mut host)
+            assert e.app.state.mode is .Search
+            e.type_text(mut host, "Say Hello")
+            e.enter(mut host)
+            assert e.wait_ready(mut host, 5_000u64)
+            assert e.text_at(e2e_ext_row(0u64).child("txt").child("nm")) == "Hello from Lua"
+            e.type_text(mut host, "hel")
+            e.draw()
+            assert e.app.state.ext_views.views[0].visible.len() == 1u64
+            e.enter(mut host)
+            assert e.wait_condition(mut host, "copy", "Hello, hello", 5_000u64)
+        })
     }
 }

@@ -52,7 +52,7 @@ end
 ```
 <!-- first-lua-extension:lua:end -->
 
-Turn the extension on in Settings, then search for `Say Hello` and press Enter. <!-- TODO settings --> Typing after the command is open filters its items; press Enter on one to copy the greeting. To get every change of the search text in a `query` function instead, set `filter = "extension"` on the command.
+Turn the extension on in Settings (⌘,) by choosing the Extensions row and switching Hello on, then search for `Say Hello` and press Enter. Typing after the command is open filters its items; press Enter on one to copy the greeting. To get every change of the search text in a `query` function instead, set `filter = "extension"` on the command.
 
 ## Manifest
 
@@ -122,7 +122,7 @@ api_url = "https://api.github.com"
 
 Heme passes that table to the extension as the `settings` object in `initialize`; a missing table is `{}`. TOML strings, numbers, booleans, arrays and tables become JSON values. For example, the TypeScript example reads `api_url` from `[extensions.typescript-github]`; Lua reads `heme.settings`.
 
-Edit these values in `config.toml`; Heme's Settings page only turns extensions on and off. A new extension stays off until it is switched on once. <!-- TODO settings -->
+Edit these values in `config.toml`; Heme's Settings page only turns extensions on and off. A new extension stays off until it is switched on once. In Settings > Extensions, each switch turns that folder's extension on or off; the buttons are Open Extensions Folder, Open Log and Reload. Saved code and settings changes are picked up automatically or with Reload: the extension's next process uses the new code or settings, an open view offers ⌘R (on a form, ⌘R also clears typed values), and a running action or submit finishes on the old process first. Settings changes apply when the extension next starts, not to a running process. Do not have an extension write into its own folder: Heme treats that as a code change; use `data_dir` or `cache_dir` instead.
 
 ## Folders
 

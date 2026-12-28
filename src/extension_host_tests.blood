@@ -1298,3 +1298,131 @@ sleep 30
         assert sess_wait_gone(pid, 500u64)
     }
 }
+
+priv fn host_action() -> ExtRequest {
+    .Action { command: "search", action: "delete", item: .Some("row-1") }
+}
+
+test "slot table retire stops an idle extension now" {
+    let t = SlotTable.new()
+    let (slot, _) = host_expect_send(t.arrive(1u64, "a", host_open(), 1u64))
+    assert slot == 0u64
+    let _ = t.finish_token(1u64, 2u64)
+    assert t.state(0u64) is .Idle { .. }
+    let retired = t.retire_extension("a", 3u64)
+    assert retired.failed_tokens.is_empty()
+    assert retired.decisions.len() == 1u64
+    match retired.decisions[0u64] {
+        .Stop { slot } => assert slot == 0u64
+        _ => assert false
+    }
+    assert t.state(0u64) is .Stopping
+    let stopped = t.slot_life_stopped(0u64, 4u64)
+    assert stopped.failed_tokens.is_empty()
+    assert t.state(0u64) is .Empty
+}
+
+test "slot table retire stops a busy query now and fails its token" {
+    let t = SlotTable.new()
+    let (slot, _) = host_expect_send(t.arrive(11u64, "a", host_query("hi"), 1u64))
+    assert slot == 0u64
+    let retired = t.retire_extension("a", 2u64)
+    assert retired.decisions.len() == 1u64
+    assert t.state(0u64) is .Stopping
+    let stopped = t.slot_life_stopped(0u64, 3u64)
+    assert stopped.failed_tokens.len() == 1u64
+    assert stopped.failed_tokens[0u64] == 11u64
+    assert t.state(0u64) is .Empty
+}
+
+test "slot table retire lets a running action finish before stopping, cuts queries and serves late requests on a new life" {
+    let t = SlotTable.new()
+    let (slot, _) = host_expect_send(t.arrive(1u64, "a", host_action(), 1u64))
+    assert slot == 0u64
+    let _ = host_expect_send(t.arrive(2u64, "a", host_query("old"), 2u64))
+    let retired = t.retire_extension("a", 3u64)
+    assert retired.decisions.is_empty()
+    assert retired.failed_tokens.len() == 1u64
+    assert retired.failed_tokens[0u64] == 2u64
+    assert t.state(0u64) is .Retiring
+    assert t.in_flight(0u64) == 1u64
+    // A request arriving while retiring waits for the next process life.
+    assert host_expect_wait(t.arrive(3u64, "a", host_open(), 4u64))
+    assert t.waiting_len() == 1u64
+    let finished = t.finish_token(1u64, 5u64)
+    assert finished.len() == 1u64
+    match finished[0u64] {
+        .Stop { slot } => assert slot == 0u64
+        _ => assert false
+    }
+    assert t.state(0u64) is .Stopping
+    let stopped = t.slot_life_stopped(0u64, 6u64)
+    assert stopped.failed_tokens.is_empty()
+    assert stopped.decisions.len() == 1u64
+    let (slot2, tok2) = host_expect_send(stopped.decisions)
+    assert slot2 == 0u64 && tok2 == 3u64
+    assert t.state(0u64) is .Busy { in_flight: 1u64 }
+    assert t.ext_id(0u64) == "a"
+}
+
+test "slot table shutdown while retiring stops immediately and fails the action" {
+    let t = SlotTable.new()
+    let (slot, _) = host_expect_send(t.arrive(1u64, "a", host_action(), 1u64))
+    assert slot == 0u64
+    let retired = t.retire_extension("a", 2u64)
+    assert retired.decisions.is_empty()
+    assert t.state(0u64) is .Retiring
+    let stopped_now = t.stop_extension("a", 3u64)
+    assert stopped_now.decisions.len() == 1u64
+    match stopped_now.decisions[0u64] {
+        .Stop { slot } => assert slot == 0u64
+        _ => assert false
+    }
+    assert t.state(0u64) is .Stopping
+    let stopped = t.slot_life_stopped(0u64, 4u64)
+    assert stopped.failed_tokens.len() == 1u64
+    assert stopped.failed_tokens[0u64] == 1u64
+    assert t.state(0u64) is .Empty
+}
+
+
+test "host shutdown while retiring stops the action and leaves no child" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HemeMacSys, MacPlatformLive } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-host-retire-shutdown-")?
+        defer { tmp.close_quiet() }
+        let pidfile = "${tmp.path()}/pid"
+        let started = "${tmp.path()}/started"
+        let release = "${tmp.path()}/release"
+        let script = r#"echo $$ > "$1"
+sess_init
+while read -r line; do
+  sess_shutdown "$line"
+  id=$(sess_id "$line")
+  case "$line" in
+    *'"method":"action"'*)
+      echo started > "$2"
+      while [ ! -f "$3" ]; do sleep 0.02; done
+      sess_ok '{"view":{"type":"detail","markdown":"done"}}' "$id"
+      ;;
+    *)
+      sess_ok '{"view":{"type":"detail","markdown":"ok"}}' "$id"
+      ;;
+  esac
+done
+"#;
+        let _ = sess_write_script(tmp.path(), "demo.sh", script)?
+        let args: Vec<str> = [pidfile.clone(), started.clone(), release.clone()]
+        let manifest = host_manifest_args("demo", tmp.path(), "demo.sh", move args)
+        let cfg = host_cfg(tmp.path(), [manifest], host_limits(100u64))
+        with_extension_host(cfg, |mut host| -> () {
+            host.submit(1u64, "demo", host_action())
+            assert host_wait_marker(started, "started", 2_000u64)
+            let pid = sess_wait_pid(pidfile, 1_000u64)
+            assert pid > 0u64
+            host.retire_extension("demo")
+            host.shutdown()
+            assert sess_wait_gone(pid, 2_000u64)
+            ()
+        })
+    }
+}

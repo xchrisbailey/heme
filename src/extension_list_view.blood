@@ -579,6 +579,18 @@ pub fn draw_ext_loading(pal: HemePalette, styles: HemeListStyles, inner_h: f32, 
     }
 }
 
+pub fn draw_ext_footer_notice(view: ExtensionView, pal: HemePalette, mut v: ui.View<LauncherMsg>) -> bool {
+    if view.notice.is_empty() { return false }
+    let notice_st = v.style(ui.Style {
+        color: .Some(pal.text_match)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        text_trim: .Cap
+    })
+    v.text_box("view_notice", view.notice, .Fill, .Hug, notice_st)
+    v.describe_live_polite()
+    true
+}
+
 pub fn draw_ext_footer(
     app: LauncherApp,
     view: ExtensionView,
@@ -594,7 +606,8 @@ pub fn draw_ext_footer(
                 _ => ()
             }
         } else {
-            if view.view_kind is .Detail {
+            if draw_ext_footer_notice(view, pal, mut v) {
+            } else if view.view_kind is .Detail {
                 if view.row_hints.len() > 0u64 {
                     v.text("hints", view.row_hints[0u64], styles.footer_hint)
                 } else {
@@ -751,6 +764,21 @@ pub fn next_undecoded_image(app: LauncherApp) -> Option<str> {
                         }
                         _ => ()
                     }
+                }
+            }
+        }
+    } else if app.state.mode is .ExtensionSettings {
+        let st = app.state.ext_settings
+        let end = st.visible_end()
+        for i in st.first_visible..end {
+            if i < st.rows.len() {
+                match st.rows[i].icon {
+                    .File(path) => {
+                        if ext_image_path(path) && app.ext_images.find(path).is_none() {
+                            return .Some(path.clone())
+                        }
+                    }
+                    _ => ()
                 }
             }
         }
