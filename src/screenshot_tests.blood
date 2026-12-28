@@ -1,0 +1,366 @@
+namespace heme
+
+/// Renders app through draw_launcher into an offscreen headless window and saves a PNG.
+/// Add a shot by building a LauncherApp and calling shot(app, compute_panel_height(app.state), path).
+pub fn shot(mut app: LauncherApp, height: f32, path: str) -> bool needs { ui.WindowHost } {
+    let sh = ui.Window.open(
+        PANEL_WIDTH_PT,
+        height,
+        "Heme screenshot",
+        app.state.effective_theme,
+        ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
+    )
+    if !sh.is_open() { return false }
+    let _ = app.ext_images.flush(mut sh)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, height)
+    w.invalidate()
+    let _ = w.step_host_with(app, mut sh, draw_launcher)
+    let _ = sh.present_offscreen(mut w, .Paint, false)
+    let ok = sh.screenshot(path)
+    sh.close()
+    ok
+}
+
+priv fn shot_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HEME_SHOTS") {
+        .Some(d) => if d.is_empty() { "" } else { d.clone() }
+        .None => ""
+    }
+}
+
+priv fn shot_join(dir: str, name: str) -> str {
+    if dir.ends_with("/") { "${dir}${name}" } else { "${dir}/${name}" }
+}
+
+priv fn shot_reduce(mut app: LauncherApp, move msg: LauncherMsg) -> Vec<LauncherAction> {
+    app.state.reduce(move msg, app.index, mut app.ranker, mut app.frecency, app.now_s)
+}
+
+priv fn shot_app(theme: ui.tokens.Theme, rows: u64) -> LauncherApp {
+    let cfg = Config.default()
+    cfg.max_results = rows
+    let state = LauncherState.new(cfg, theme is .Dark, .RequiresAppBundle)
+    state.visible = true
+    state.effective_theme = theme
+    state.system_is_dark = theme is .Dark
+    state.home = "/Users/chris"
+    LauncherApp {
+        state: move state
+        index: AppIndex { apps: [] }
+        ranker: Ranker.new()
+        frecency: FrecencyStore.new()
+        now_s: 10_000u64
+        pending_actions: []
+    }
+}
+
+priv fn shot_token(actions: Vec<LauncherAction>) -> u64 {
+    let token = 0u64
+    for act in actions {
+        match act {
+            .SendExtRequest { token: t, .. } => token = t
+            .ScheduleExtQuery { token: t, .. } => token = t
+            _ => ()
+        }
+    }
+    token
+}
+
+priv fn shot_open(
+    mut app: LauncherApp,
+    title: str,
+    ext_dir: str,
+    view_kind: ViewKind,
+    move data: ExtViewData,
+) {
+    let ident = ExtViewIdentity {
+        ext_id: "demo"
+        command_id: "demo"
+        title: title.clone()
+        ext_dir: ext_dir.clone()
+    }
+    let acts = app.state.start_extension_command(ident, view_kind, .Heme, "")
+    let token = shot_token(acts)
+    let _ = shot_reduce(mut app, .ExtReplied {
+        token
+        reply: ExtReply { view: .Some(move data), effects: [] }
+    })
+}
+
+priv fn shot_action(id: str, title: str, move effects: Option<Vec<ExtEffect>>) -> ExtAction {
+    ExtAction { id: id.clone(), title: title.clone(), effects }
+}
+
+priv fn shot_meta(label: str, value: str) -> ExtMeta {
+    ExtMeta { label: label.clone(), value: value.clone() }
+}
+
+priv fn shot_item(
+    id: str,
+    title: str,
+    subtitle: str,
+    accessory: str,
+    icon: str,
+    move actions: Vec<ExtAction>,
+) -> ExtItem {
+    ExtItem {
+        id: id.clone()
+        title: title.clone()
+        subtitle: subtitle.clone()
+        accessory: accessory.clone()
+        icon: icon.clone()
+        keywords: []
+        actions
+    }
+}
+
+priv fn shot_detail_markdown_rich() -> str {
+    let s = "# Issue 26: Detail view\n\nThis page renders **bold**, *italic*, ***both***, "
+    s.push(std.text.from_scalar(96u32))
+    s.push("inline code")
+    s.push(std.text.from_scalar(96u32))
+    s.push(", ~~strike~~, [Docs](https://example.com/docs), [Roadmap](https://example.com/roadmap) and [Notes](https://example.com/notes).\n\n")
+    s.push("- [x] Parse once\n- [ ] Cache layout\n\n")
+    s.push("9. nine\n10. ten\n\n")
+    s.push("> Quoted note\n>> Deeper quote\n\n")
+    let tick = std.text.from_scalar(96u32)
+    let fence = std.text.repeat(tick, 3u64)
+    s.push(fence)
+    s.push("rust\nfn draw() {}\n")
+    s.push(fence)
+    s.push("\n\n| Block | Status |\n| --- | --- |\n| Heading | done |\n| Table | done |\n\n")
+    s
+}
+
+priv fn shot_detail_app(theme: ui.tokens.Theme, menu_open: bool) -> LauncherApp {
+    let app = shot_app(theme, 8u64)
+    let meta: Vec<ExtMeta> = [
+        shot_meta("Author", "Alex Rivera")
+        shot_meta("Labels", "markdown, rendering, ui, extension detail")
+    ]
+    let actions: Vec<ExtAction> = [
+        shot_action("open", "Open in browser", .Some([.Open { target: "https://example.com/issue/26" }]))
+        shot_action("copy", "Copy link", .Some([.Copy { text: "https://example.com/issue/26" }]))
+    ]
+    shot_open(
+        mut app,
+        "Issue Detail",
+        "/ext/demo",
+        .Detail,
+        .Detail { markdown: shot_detail_markdown_rich(), metadata: meta, actions }
+    )
+    if menu_open {
+        app.state.ext_views.views[0u64].menu = .Some(ActionMenu { selected: 2u64 })
+    }
+    app
+}
+
+priv fn shot_icon_rgba() -> Vec<u8> {
+    let px: Vec<u8> = Vec.with_capacity(64u64 * 64u64 * 4u64)
+    for y in 0..64u64 {
+        for x in 0..64u64 {
+            let dx = x.to_f32() - 31.5
+            let dy = y.to_f32() - 31.5
+            let r2 = dx * dx + dy * dy
+            let inside = r2 <= 30.0 * 30.0
+            let check = (x >= 18u64 && x <= 24u64 && y >= 30u64 && y <= 38u64 && (y - 30u64) <= (x - 18u64))
+                || (x > 24u64 && x <= 46u64 && y >= 18u64 && y <= 34u64 && (x - 24u64) >= (34u64 - y) && (x - 24u64) <= (34u64 - y) + 7u64)
+            if inside {
+                let t = (y.to_f32() / 63.0).clamp(0.0, 1.0)
+                let r = (42.0 + 70.0 * (1.0 - t)).to_u8()
+                let g = (118.0 + 74.0 * (1.0 - t)).to_u8()
+                let b = 238u8
+                if check {
+                    px.push(245u8); px.push(248u8); px.push(255u8); px.push(255u8)
+                } else {
+                    px.push(r); px.push(g); px.push(b); px.push(255u8)
+                }
+            } else {
+                px.push(0u8); px.push(0u8); px.push(0u8); px.push(0u8)
+            }
+        }
+    }
+    px
+}
+
+priv fn shot_list_app(theme: ui.tokens.Theme) -> LauncherApp {
+    let app = shot_app(theme, 4u64)
+    let rgba = shot_icon_rgba()
+    app.ext_images.entries.push(ExtImageEntry {
+        path: "/shots/icon.png"
+        state: .Decoded { width: 64u32, height: 64u32, rgba }
+        last_used: 1u64
+    })
+    let actions0: Vec<ExtAction> = [
+        shot_action("open", "Open", .None)
+        shot_action("copy", "Copy Link", .None)
+    ]
+    let actions1: Vec<ExtAction> = [shot_action("open", "Open", .None)]
+    let items: Vec<ExtItem> = [
+        shot_item("pr", "Pull requests", "Open pull requests across repositories", "12", "star.fill", actions0)
+        shot_item("deploy", "Deployments", "Production status and recent releases", "3", "🚀", actions1)
+        shot_item("art", "Cover Art", "Uploaded extension icon preview", "PNG", "/shots/icon.png", [])
+        shot_item("settings", "Settings", "Configure extension preferences", "⌘,", "gearshape.fill", [])
+    ]
+    shot_open(
+        mut app,
+        "Issue Tracker Extension",
+        "/ext/demo",
+        .List,
+        .List { items, placeholder: "Filter issues…", empty: "No matches", truncated: false }
+    )
+    app
+}
+
+test "writes launcher screenshots when HEME_SHOTS is set" {
+    provide { std.sys.SystemEnv, ui.WindowHost } {
+        let dir = shot_dir()
+        if dir.is_empty() {
+            std.test.skip("HEME_SHOTS is not set")
+            return
+        }
+        let light = shot_detail_app(.Light, false)
+        assert shot(mut light, compute_panel_height(light.state), shot_join(dir, "detail-light.png"))
+        let dark = shot_detail_app(.Dark, false)
+        assert shot(mut dark, compute_panel_height(dark.state), shot_join(dir, "detail-dark.png"))
+        let menu = shot_detail_app(.Dark, true)
+        assert shot(mut menu, compute_panel_height(menu.state), shot_join(dir, "detail-menu-dark.png"))
+        let list_light = shot_list_app(.Light)
+        assert shot(mut list_light, compute_panel_height(list_light.state), shot_join(dir, "list-light.png"))
+        let list_dark = shot_list_app(.Dark)
+        assert shot(mut list_dark, compute_panel_height(list_dark.state), shot_join(dir, "list-dark.png"))
+    }
+}
+
+priv fn shot_ext_loaded(
+    id: str,
+    name: str,
+    description: str,
+    icon: ExtIcon,
+    runtime: RuntimeKind,
+) -> ExtensionManifest {
+    let dir = "/Users/chris/.config/heme/extensions/${id}"
+    let commands: Vec<CommandSpec> = [CommandSpec {
+        id: "search"
+        title: "Search ${name}"
+        subtitle: ""
+        keyword: ""
+        icon: icon.clone()
+        view: .List
+        filter: .Heme
+    }]
+    ExtensionManifest {
+        id: id.clone()
+        name: name.clone()
+        description: description.clone()
+        icon: icon.clone()
+        runtime
+        engine: .Auto
+        entry: "main.lua"
+        args: []
+        build: ""
+        commands
+        dir
+    }
+}
+
+priv fn shot_extensions_app(theme: ui.tokens.Theme, empty: bool) -> LauncherApp {
+    let app = shot_app(theme, 8u64)
+    let root = "/Users/chris/.config/heme/extensions"
+    if empty {
+        app.state.ext_settings = ExtSettingsState.empty(root)
+        app.state.mode = .ExtensionSettings
+        app.state.visible = true
+        return move app
+    }
+    let rgba = shot_icon_rgba()
+    app.ext_images.entries.push(ExtImageEntry {
+        path: "/shots/icon.png"
+        state: .Decoded { width: 64u32, height: 64u32, rgba }
+        last_used: 1u64
+    })
+    let scan = ExtensionScan {
+        loaded: [
+            shot_ext_loaded("lua-notes", "Lua Notes", "Search and open notes in your vault", .Symbol("note.text"), .Lua)
+            shot_ext_loaded("github-prs", "GitHub Pull Requests", "Review pull requests waiting on you", .File("/shots/icon.png"), .TypeScript)
+            shot_ext_loaded("build-watch", "Build Watch", "Show recent CI build results", .Symbol("hammer.fill"), .Exec)
+            shot_ext_loaded("weather", "Weather", "Forecast for the next few days", .Emoji("🌤️"), .Lua)
+            shot_ext_loaded("deployments", "Deployments", "Check production release status", .Symbol("shippingbox.fill"), .TypeScript)
+        ]
+        failed: [ManifestError {
+            id: "broken-ext"
+            dir: "${root}/broken-ext"
+            message: "extension.toml is not valid TOML at line 2, column 1: expected a value"
+        }]
+    }
+    let store = ExtensionStore.new()
+    for i in 0..3u64 {
+        let m = scan.loaded[i]
+        store.set_enabled(m.id, m.dir, true)
+    }
+    let settings = ExtSettingsState.from_scan(scan, store, root)
+    settings.select_row(1u64)
+    app.state.ext_settings = move settings
+    app.state.mode = .ExtensionSettings
+    app.state.visible = true
+    move app
+}
+
+priv fn shot_settings_app(theme: ui.tokens.Theme) -> LauncherApp {
+    let app = shot_app(theme, 8u64)
+    let root = "/Users/chris/.config/heme/extensions"
+    let scan = ExtensionScan {
+        loaded: [
+            shot_ext_loaded("lua-notes", "Lua Notes", "Search and open notes in your vault", .Symbol("note.text"), .Lua)
+            shot_ext_loaded("github-prs", "GitHub Pull Requests", "Review pull requests waiting on you", .Symbol("arrow.triangle.pull"), .TypeScript)
+            shot_ext_loaded("build-watch", "Build Watch", "Show recent CI build results", .Symbol("hammer.fill"), .Exec)
+        ]
+        failed: []
+    }
+    let store = ExtensionStore.new()
+    for i in 0..3u64 {
+        let m = scan.loaded[i]
+        store.set_enabled(m.id, m.dir, true)
+    }
+    app.state.ext_settings = ExtSettingsState.from_scan(scan, store, root)
+    app.state.login_status = .Enabled
+    app.state.mode = .Settings {
+        recording_hotkey: false
+        status_note: .Some("Saved shortcut ⌥ Space")
+    }
+    let sample_rel = bsparkle.ReleaseInfo {
+        version: "0.2.0"
+        build: "0.2.0"
+        pub_date: ""
+        min_macos: "15.0"
+        notes_markdown: ""
+        notes_url: ""
+        asset: bsparkle.TargetAsset {
+            url: "https://example.com/Heme-0.2.0-arm64.zip"
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+            size: 100u64
+        }
+    }
+    app.state.set_install_capability(.ReadyDirect)
+    app.state.set_update_state(.Available { release: sample_rel })
+    app.state.visible = true
+    move app
+}
+
+test "writes extension settings screenshots when HEME_SHOTS is set" {
+    provide { std.sys.SystemEnv, ui.WindowHost } {
+        let dir = shot_dir()
+        if dir.is_empty() {
+            std.test.skip("HEME_SHOTS is not set")
+            return
+        }
+        let light = shot_extensions_app(.Light, false)
+        assert shot(mut light, compute_panel_height(light.state), shot_join(dir, "extensions-light.png"))
+        let dark = shot_extensions_app(.Dark, false)
+        assert shot(mut dark, compute_panel_height(dark.state), shot_join(dir, "extensions-dark.png"))
+        let empty = shot_extensions_app(.Dark, true)
+        assert shot(mut empty, compute_panel_height(empty.state), shot_join(dir, "extensions-empty-dark.png"))
+        let settings = shot_settings_app(.Dark)
+        assert shot(mut settings, compute_panel_height(settings.state), shot_join(dir, "settings-dark.png"))
+    }
+}

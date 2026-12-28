@@ -75,15 +75,6 @@ pub fn ExtensionStore.set_enabled(mut store: ExtensionStore, id: str, dir: str, 
     store.enabled.push(ExtensionEntry { id: id.clone(), dir: dir.clone() })
 }
 
-pub fn ExtensionStore.duplicate(store: ExtensionStore) -> ExtensionStore {
-    let out = ExtensionStore.new()
-    for i in 0..store.enabled.len() {
-        let entry = store.enabled[i]
-        out.enabled.push(ExtensionEntry { id: entry.id.clone(), dir: entry.dir.clone() })
-    }
-    move out
-}
-
 pub fn ExtensionStore.save_to(store: ExtensionStore, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let flavor = std.path.host_flavor()
     let parent_opt: Option<str> = try { .Some(std.path.parent_in(flavor, path)?) } catch { std.NotFound { .. } => .None }

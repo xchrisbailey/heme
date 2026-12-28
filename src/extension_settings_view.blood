@@ -276,6 +276,7 @@ pub fn draw_extension_settings_mode(
     v.key(.Tab, no_mods, .ExtSettingsTab { backward: false })
     v.key(.Tab, shift, .ExtSettingsTab { backward: true })
     v.key(.Escape, no_mods, .EscapePressed)
+    v.key(.Char { ch: 44u32 }, cmd, .ToggleSettings)
     v.key(.Char { ch: 114u32 }, cmd, .ReloadExtensions)
     v.key(.Char { ch: 113u32 }, cmd, .QuitRequested)
 

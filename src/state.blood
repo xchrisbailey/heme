@@ -224,6 +224,10 @@ pub fn compute_panel_height(state: LauncherState) -> f32 {
         return SETTINGS_H_PT
     }
     if state.mode is .Extension {
+        let n = state.ext_views.views.len()
+        if n > 0u64 && state.ext_views.views[n - 1u64].view_kind is .Detail {
+            return SETTINGS_H_PT
+        }
         let rows = state.config.max_results
         return SEARCH_BAR_H_PT + 1.0 + 8.0 + rows.to_f32() * ROW_H_PT + 8.0 + 1.0 + FOOTER_H_PT
     }
@@ -523,6 +527,7 @@ pub fn LauncherState.reduce(
             }
             if state.mode is .ExtensionSettings {
                 state.ext_settings.move_selection(true)
+                state.clear_extension_note()
                 return []
             }
             let n = state.results.len()
@@ -537,6 +542,7 @@ pub fn LauncherState.reduce(
             }
             if state.mode is .ExtensionSettings {
                 state.ext_settings.move_selection(false)
+                state.clear_extension_note()
                 return []
             }
             let n = state.results.len()
@@ -610,7 +616,8 @@ pub fn LauncherState.reduce(
             }
         }
         .ToggleSettings => {
-            if state.mode is .Settings { .. } {
+            if state.mode is .Settings { .. } || state.mode is .ExtensionSettings {
+                state.clear_extension_on_hide()
                 state.mode = .Search
                 [
                     .ResizePanel { height_pt: compute_panel_height(state) }
@@ -731,10 +738,21 @@ pub fn LauncherState.reduce(
         .OpenExtensionSettings => {
             state.mode = .ExtensionSettings
             state.ext_settings.tab_stop = 0u64
+            state.clear_extension_note()
             [.RescanExtensions]
         }
-        .ReloadExtensions => [.RescanExtensions]
-        .OpenExtensionsFolder => [.OpenExtensionsFolder]
+        .ReloadExtensions => {
+            if state.mode is .ExtensionSettings {
+                state.clear_extension_note()
+            }
+            [.RescanExtensions]
+        }
+        .OpenExtensionsFolder => {
+            if state.mode is .ExtensionSettings {
+                state.clear_extension_note()
+            }
+            [.OpenExtensionsFolder]
+        }
         .ToggleExtension { id } => {
             if state.mode is .ExtensionSettings {
                 state.reduce_ext_settings_toggle(id)
@@ -745,12 +763,14 @@ pub fn LauncherState.reduce(
         .SelectExtensionRow { row } => {
             if state.mode is .ExtensionSettings {
                 state.ext_settings.select_row(row)
+                state.clear_extension_note()
             }
             []
         }
         .ExtSettingsTab { backward } => {
             if state.mode is .ExtensionSettings {
                 state.ext_settings.tab(backward)
+                state.clear_extension_note()
             }
             []
         }

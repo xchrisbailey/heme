@@ -283,13 +283,7 @@ pub fn ExtSettingsState.scroll_by(mut state: ExtSettingsState, dy: f32) {
 }
 
 pub fn ExtSettingsState.set_enabled(mut state: ExtSettingsState, id: str, on: bool) -> bool {
-    let found: Option<u64> = .None
-    for i in 0..state.rows.len() {
-        if state.rows[i].id == id {
-            found = .Some(i)
-            break
-        }
-    }
+    let found = state.find_row(id)
     let .Some(ix) = found else { return false }
     if state.rows[ix].broken || state.rows[ix].enabled == on {
         return false
@@ -417,7 +411,25 @@ pub fn ExtScanSnapshot.empty() -> ExtScanSnapshot {
     ExtScanSnapshot { entries: Map.new<str, ExtScanEntry>() }
 }
 
+priv fn ext_digest_with_settings(digest: str, settings: Map<str, str>, id: str) -> str {
+    let raw_opt: Option<str> = match settings.get_view(id) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+    match raw_opt {
+        .Some(raw) => "${digest}|${raw}"
+        .None => digest.clone()
+    }
+}
+
 pub fn snapshot_extensions(scan: ExtensionScan) -> ExtScanSnapshot needs { std.sys.Fs } {
+    snapshot_extensions_with_settings(scan, Map.new<str, str>())
+}
+
+pub fn snapshot_extensions_with_settings(
+    scan: ExtensionScan,
+    settings: Map<str, str>,
+) -> ExtScanSnapshot needs { std.sys.Fs } {
     let entries = Map.new<str, ExtScanEntry>()
     for i in 0..scan.loaded.len() {
         let m = scan.loaded[i]
@@ -425,7 +437,7 @@ pub fn snapshot_extensions(scan: ExtensionScan) -> ExtScanSnapshot needs { std.s
         entries.insert(m.id.clone(), ExtScanEntry {
             dir: m.dir.clone()
             broken: false
-            digest: fp.digest
+            digest: ext_digest_with_settings(fp.digest, settings, m.id)
         })
     }
     for i in 0..scan.failed.len() {
@@ -434,7 +446,7 @@ pub fn snapshot_extensions(scan: ExtensionScan) -> ExtScanSnapshot needs { std.s
         entries.insert(e.id.clone(), ExtScanEntry {
             dir: e.dir.clone()
             broken: true
-            digest: fp.digest
+            digest: ext_digest_with_settings(fp.digest, settings, e.id)
         })
     }
     ExtScanSnapshot { entries }
@@ -539,7 +551,6 @@ pub fn LauncherState.rescan_extension_settings(
     root: str,
 ) {
     state.ext_settings.root = root.clone()
-    state.ext_settings.note = ""
     state.ext_settings.rebuild(scan, store)
 }
 
@@ -547,13 +558,27 @@ pub fn LauncherState.set_extension_note(mut state: LauncherState, message: str) 
     state.ext_settings.note = message.clone()
 }
 
+pub fn LauncherState.clear_extension_note(mut state: LauncherState) {
+    state.ext_settings.note = ""
+}
+
+pub fn LauncherState.set_extension_view_state(
+    mut state: LauncherState,
+    ext_id: str,
+    notice: str,
+    unavailable: bool,
+) {
+    for i in 0..state.ext_views.views.len() {
+        if state.ext_views.views[i].ext_id == ext_id {
+            state.ext_views.views[i].notice = notice.clone()
+            state.ext_views.views[i].unavailable = unavailable
+        }
+    }
+}
+
 pub fn LauncherState.revert_extension_toggle(mut state: LauncherState, id: str, on: bool) {
     if state.ext_settings.set_enabled(id, on) && on {
-        for i in 0..state.ext_views.views.len() {
-            if state.ext_views.views[i].ext_id == id {
-                state.ext_views.views[i].unavailable = false
-            }
-        }
+        state.set_extension_view_state(id, "", false)
     }
 }
 
@@ -569,16 +594,8 @@ pub fn LauncherState.reduce_ext_settings_toggle(
     let row_dir = state.ext_settings.rows[ix].dir.clone()
     if !state.ext_settings.set_enabled(row_id, new_on) { return [] }
     state.ext_settings.tab_stop = 0u64
-    for i in 0..state.ext_views.views.len() {
-        if state.ext_views.views[i].ext_id == row_id {
-            if new_on {
-                state.ext_views.views[i].unavailable = false
-            } else {
-                state.ext_views.views[i].unavailable = true
-                state.ext_views.views[i].notice = ""
-            }
-        }
-    }
+    state.clear_extension_note()
+    state.set_extension_view_state(row_id, "", !new_on)
     [.SetExtensionEnabled { id: row_id, dir: row_dir, on: new_on }]
 }
 
@@ -607,6 +624,7 @@ pub fn LauncherState.reduce_ext_settings_open_log(
 ) -> Vec<LauncherAction> {
     let n = state.ext_settings.rows.len()
     if n == 0u64 { return [] }
+    state.clear_extension_note()
     let ix = if state.ext_settings.selected >= n { n - 1u64 } else { state.ext_settings.selected }
     [.OpenLog { ext_id: state.ext_settings.rows[ix].id.clone() }]
 }
@@ -614,19 +632,9 @@ pub fn LauncherState.reduce_ext_settings_open_log(
 pub fn LauncherState.apply_reload_plan(mut state: LauncherState, plan: ReloadPlan) {
     for i in 0..plan.view_notices.len() {
         let notice = plan.view_notices[i]
-        for j in 0..state.ext_views.views.len() {
-            if state.ext_views.views[j].ext_id == notice.ext_id {
-                match notice.kind {
-                    .Changed => {
-                        state.ext_views.views[j].notice = EXT_SETTINGS_CHANGED_NOTICE.clone()
-                        state.ext_views.views[j].unavailable = false
-                    }
-                    .Unavailable => {
-                        state.ext_views.views[j].unavailable = true
-                        state.ext_views.views[j].notice = ""
-                    }
-                }
-            }
+        match notice.kind {
+            .Changed => state.set_extension_view_state(notice.ext_id, EXT_SETTINGS_CHANGED_NOTICE, false)
+            .Unavailable => state.set_extension_view_state(notice.ext_id, "", true)
         }
     }
 }

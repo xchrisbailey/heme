@@ -13,6 +13,16 @@ pub const DEFAULT_APP_VERSION: str = "0.2.1"
 pub const DEFAULT_UPDATE_FEED_URL: str = "https://github.com/xchrisbailey/heme/releases/latest/download/update.json"
 pub const DEFAULT_UPDATE_PUBLIC_KEY: str = "nflK5tEyFGjT8CPH3mqEsdBCHDhWu/w5sI0cyslu+QM="
 
+pub service HostClipboard {
+    fn write(sh: ui.Window, text: str) -> bool
+}
+
+pub layer HostClipboard.Live: HostClipboard needs { ui.WindowHost } {
+    fn write(sh: ui.Window, text: str) -> bool {
+        sh.clipboard_write(text)
+    }
+}
+
 priv fn position_panel_on_active_display(mut sh: ui.Window, panel_w: f32, panel_h: f32) needs { ui.WindowHost } {
     let dm_opt = sh.display_at_pointer()
     let dm_fallback = if dm_opt.is_some() { dm_opt } else { sh.window_display() }
@@ -68,6 +78,167 @@ priv fn focus_search_field(
     w.invalidate()
 }
 
+priv fn report_action_error(
+    mut app: LauncherApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<LauncherMsg>,
+    message: str,
+    ext_id: str,
+) needs { ui.WindowHost } {
+    app.state.report_action_error(message, ext_id)
+    let h = compute_panel_height(app.state)
+    sync_scene_resize(mut app, mut sh, mut w, h)
+    sh.set_visible(true)
+    w.invalidate()
+}
+
+pub fn execute_extension_action(
+    move act: LauncherAction,
+    mut app: LauncherApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<LauncherMsg>,
+    mut host: ExtensionHost,
+) -> Option<LauncherAction> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    match move act {
+        .ShowPanel => {
+            let h = compute_panel_height(app.state)
+            sync_scene_resize(mut app, mut sh, mut w, h)
+            position_panel_on_active_display(mut sh, PANEL_WIDTH_PT, h)
+            if app.state.mode is .Search {
+                focus_search_field(mut app, mut sh, mut w)
+            }
+            let kind = w.step_host_with(app, mut sh, draw_launcher)
+            let _ = sh.present(mut w, kind, w.wants_frame())
+            sh.set_visible(true)
+            .None
+        }
+        .HidePanel { restore_pid } => {
+            if !app.state.visible {
+                host.cancel_scheduled()
+                if restore_pid > 0 {
+                    let _ = sh.hide_to_app(restore_pid)
+                } else {
+                    sh.set_visible(false)
+                }
+            }
+            .None
+        }
+        .ResizePanel { height_pt } => {
+            sync_scene_resize(mut app, mut sh, mut w, height_pt)
+            .None
+        }
+        .FocusSearch => {
+            focus_search_field(mut app, mut sh, mut w)
+            .None
+        }
+        .Quit => .Some(.Quit)
+        .SendExtRequest { token, ext_id, req } => {
+            host.submit(token, ext_id, move req)
+            .None
+        }
+        .ScheduleExtQuery { token, ext_id, command_id, text } => {
+            host.schedule_query(token, ext_id, command_id, text, std.sys.Clock.now())
+            .None
+        }
+        .CopyText { text } => {
+            if !HostClipboard.write(sh, text) {
+                report_action_error(mut app, mut sh, mut w, "Could not copy to the clipboard", "")
+            }
+            .None
+        }
+        .OpenTarget { target } => {
+            if !is_valid_open_target(target) {
+                report_action_error(mut app, mut sh, mut w, "Cannot open ${target}: not a URL or absolute path", "")
+            } else if !MacPlatform.open_target(target) {
+                report_action_error(mut app, mut sh, mut w, "Could not open ${target}", "")
+            }
+            .None
+        }
+        .RevealPath { path } => {
+            if !is_valid_local_path(path) {
+                report_action_error(mut app, mut sh, mut w, "Cannot reveal ${path}: not an absolute path", "")
+            } else if !MacPlatform.reveal_in_finder(path) {
+                report_action_error(mut app, mut sh, mut w, "Could not reveal ${path}", "")
+            }
+            .None
+        }
+        .OpenLog { ext_id } => {
+            let home = std.sys.Env.var("HOME") ?? ""
+            let paths = extension_paths(home, ext_id)
+            let exists = std.sys.Fs.exists(paths.log) catch {
+                std.sys.IoError { .. } => false
+            }
+            if !exists {
+                report_action_error(mut app, mut sh, mut w, "No log file for '${ext_id}' yet", ext_id)
+            } else if !MacPlatform.open_target(paths.log) {
+                report_action_error(mut app, mut sh, mut w, "Could not open the log file for '${ext_id}'", ext_id)
+            }
+            .None
+        }
+        .SetExtensionEnabled { id, dir, on } => {
+            let root = extension_root_for(app.state)
+            let appearance = extension_appearance(app.state)
+            let store_path = extension_store_path()
+            let _ = set_extension_enabled(mut app, mut host, store_path, id, dir, on, root, appearance)
+            if app.state.visible {
+                sync_scene_resize(mut app, mut sh, mut w, compute_panel_height(app.state))
+            }
+            w.invalidate()
+            .None
+        }
+        .RescanExtensions => {
+            let root = extension_root_for(app.state)
+            let appearance = extension_appearance(app.state)
+            rescan_extensions(mut app, mut host, root, appearance)
+            if app.state.visible {
+                sync_scene_resize(mut app, mut sh, mut w, compute_panel_height(app.state))
+            }
+            w.invalidate()
+            .None
+        }
+        .OpenExtensionsFolder => {
+            let root = extension_root_for(app.state)
+            if open_extensions_folder(root) is .Some(reason) {
+                app.state.set_extension_note("Could not open extensions folder: ${reason}")
+                w.invalidate()
+            } else {
+                app.state.clear_extension_note()
+                w.invalidate()
+            }
+            .None
+        }
+        other => .Some(move other)
+    }
+}
+
+pub fn pump_extension_events(
+    mut app: LauncherApp,
+    mut w: ui.Scene<LauncherMsg>,
+    mut host: ExtensionHost,
+) -> Vec<LauncherAction> {
+    let out: Vec<LauncherAction> = Vec.new<LauncherAction>()
+    let hevents = host.drain_events()
+    for hev in move hevents {
+        let msg: LauncherMsg = match move hev {
+            .Replied { token, reply } => .ExtReplied { token, reply }
+            .Failed { token, reason, log_tail } => .ExtFailed { token, reason, log_tail }
+        }
+        deliver_ext_msg(mut w, mut app, move msg)
+        let drained = std.mem.take(mut app.pending_actions)
+        for act in move drained {
+            out.push(move act)
+        }
+    }
+    move out
+}
+
 priv fn execute_actions(
     move actions: Vec<LauncherAction>,
     mut app: LauncherApp,
@@ -76,38 +247,18 @@ priv fn execute_actions(
     mb_handle: Option<MenuBarHandle>,
     upd_client: bsparkle.ClientHandle,
     mut host: ExtensionHost,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, MacPlatform } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, MacPlatform, HostClipboard } {
     let keep_running = true
     for act in move actions {
-        match move act {
-            .ShowPanel => {
-                let h = compute_panel_height(app.state)
-                sync_scene_resize(mut app, mut sh, mut w, h)
-                position_panel_on_active_display(mut sh, PANEL_WIDTH_PT, h)
-                if app.state.mode is .Search {
-                    focus_search_field(mut app, mut sh, mut w)
-                }
-                let kind = w.step_host_with(app, mut sh, draw_launcher)
-                let _ = sh.present(mut w, kind, w.wants_frame())
-                sh.set_visible(true)
-            }
-            .HidePanel { restore_pid } => {
-                host.cancel_scheduled()
-                if restore_pid > 0 {
-                    let _ = sh.hide_to_app(restore_pid)
-                } else {
-                    sh.set_visible(false)
-                }
-            }
+        let rest_opt = execute_extension_action(move act, mut app, mut sh, mut w, mut host)
+        let .Some(rest) = move rest_opt else { continue }
+        match move rest {
             .LaunchApp { path, bundle_id, app_id } => {
                 let _ = app_id
                 let _ = MacPlatform.launch_or_focus(path, bundle_id)
             }
             .RevealApp { path } => {
                 let _ = MacPlatform.reveal_in_finder(path)
-            }
-            .ResizePanel { height_pt } => {
-                sync_scene_resize(mut app, mut sh, mut w, height_pt)
             }
             .RebindHotkey { chord } => {
                 let ok = sh.register_hotkey(HOTKEY_SUMMON_ID, chord.key_code, chord.mods)
@@ -168,65 +319,11 @@ priv fn execute_actions(
                 host.update_appearance(if theme is .Light { "light" } else { "dark" })
                 w.invalidate()
             }
-            .FocusSearch => {
-                focus_search_field(mut app, mut sh, mut w)
-            }
             .Quit => {
                 host.shutdown()
                 keep_running = false
             }
-            .SendExtRequest { token, ext_id, req } => {
-                host.submit(token, ext_id, move req)
-            }
-            .ScheduleExtQuery { token, ext_id, command_id, text } => {
-                host.schedule_query(token, ext_id, command_id, text, std.sys.Clock.now())
-            }
-            .CopyText { text } => {
-                let _ = sh.clipboard_write(text)
-            }
-            .OpenTarget { target } => {
-                if is_valid_open_target(target) {
-                    let _ = MacPlatform.open_target(target)
-                }
-            }
-            .RevealPath { path } => {
-                if is_valid_local_path(path) {
-                    let _ = MacPlatform.reveal_in_finder(path)
-                }
-            }
-            .OpenLog { ext_id } => {
-                let home = std.sys.Env.var("HOME") ?? ""
-                let paths = extension_paths(home, ext_id)
-                let exists = std.sys.Fs.exists(paths.log) catch {
-                    std.sys.IoError { .. } => false
-                }
-                if exists && is_valid_open_target(paths.log) {
-                    let _ = MacPlatform.open_target(paths.log)
-                }
-            }
-            .SetExtensionEnabled { id, dir, on } => {
-                let root = extension_root_for(app.state)
-                let appearance = extension_appearance(app.state)
-                let store_path = extension_store_path()
-                let _ = set_extension_enabled(mut app, mut host, store_path, id, dir, on, root, appearance)
-                if app.state.visible {
-                    sync_scene_resize(mut app, mut sh, mut w, compute_panel_height(app.state))
-                }
-                w.invalidate()
-            }
-            .RescanExtensions => {
-                let root = extension_root_for(app.state)
-                let appearance = extension_appearance(app.state)
-                rescan_extensions(mut app, mut host, root, appearance)
-                if app.state.visible {
-                    sync_scene_resize(mut app, mut sh, mut w, compute_panel_height(app.state))
-                }
-                w.invalidate()
-            }
-            .OpenExtensionsFolder => {
-                let root = extension_root_for(app.state)
-                let _ = open_extensions_folder(root)
-            }
+            _ => {}
         }
     }
     keep_running
@@ -266,6 +363,7 @@ priv fn run_launcher() -> u8 needs {
     bsparkle.Platform,
     ui.WindowHost,
     MacPlatform,
+    HostClipboard,
 } {
     let cfg = Config.load()
     let (upd_cfg, bundle_ver) = build_updater_config(cfg.auto_check_updates)
@@ -395,7 +493,7 @@ priv fn run_launcher() -> u8 needs {
         }
 
         let ext_config_dir = config_dir()
-        let extension_watcher = ExtensionWatcher.start(mut sh, ext_root, ext_config_dir, EV_EXTENSION_DIR_CHANGED)
+        let extension_watcher = ExtensionWatcher.start(mut sh, ext_root, ext_config_dir, home, EV_EXTENSION_DIR_CHANGED)
         defer { extension_watcher.stop() }
         let extension_watch_debounce = ExtensionWatchDebounce.new()
 
@@ -466,20 +564,9 @@ priv fn run_launcher() -> u8 needs {
                     if host_wake is .Some(fw) {
                         let _ = fw.rearm()
                     }
-                    let hevents = host.drain_events()
-                    for hev in move hevents {
-                        let msg: LauncherMsg = match move hev {
-                            .Replied { token, reply } => .ExtReplied { token, reply }
-                            .Failed { token, reason, log_tail } => .ExtFailed { token, reason, log_tail }
-                        }
-                        deliver_ext_msg(mut w, mut app, move msg)
-                        let acts = std.mem.take(mut app.pending_actions)
-                        if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
-                            running = false
-                            break
-                        }
-                    }
-                    if !running {
+                    let acts = pump_extension_events(mut app, mut w, mut host)
+                    if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
+                        running = false
                         break
                     }
                 } else if ev.kind == EV_APP_DIR_CHANGED {
@@ -504,7 +591,7 @@ priv fn run_launcher() -> u8 needs {
                     }
                 } else if ev.kind == EV_EXTENSION_DIR_CHANGED {
                     extension_watcher_drain(extension_watcher)
-                    let moved = extension_watcher.retarget(mut sh, ext_root, ext_config_dir, EV_EXTENSION_DIR_CHANGED)
+                    let moved = extension_watcher.retarget(mut sh, ext_root, ext_config_dir, home, EV_EXTENSION_DIR_CHANGED)
                     if !moved {
                         extension_watcher_rearm(extension_watcher)
                     }
@@ -653,7 +740,7 @@ priv fn run_launcher() -> u8 needs {
                 if extension_watch_debounce.take_due(due_now) {
                     let appearance = extension_appearance(app.state)
                     rescan_extensions(mut app, mut host, ext_root, appearance)
-                    let _ = extension_watcher.retarget(mut sh, ext_root, ext_config_dir, EV_EXTENSION_DIR_CHANGED)
+                    let _ = extension_watcher.retarget(mut sh, ext_root, ext_config_dir, home, EV_EXTENSION_DIR_CHANGED)
                     if app.state.visible {
                         sync_scene_resize(mut app, mut sh, mut w, compute_panel_height(app.state))
                     } else {
@@ -681,7 +768,7 @@ priv fn run_launcher() -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, bsparkle.Live, ui.WindowHost, HemeMacSys, MacPlatformLive } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bsparkle.Live, ui.WindowHost, HemeMacSys, MacPlatformLive, HostClipboard.Live } {
         let args = std.os.args()
         if lua_host_cli(args.view_of()) is .Some(code) {
             return code

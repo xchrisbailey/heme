@@ -1,0 +1,25 @@
+api = 1
+id = "lua-bookmarks"
+name = "Bookmarks"
+description = "Search and add your bookmarks"
+icon = "bookmark"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "search"
+title = "Search Bookmarks"
+subtitle = "Saved links"
+keyword = "bm"
+icon = "bookmark"
+view = "list"
+filter = "heme"
+
+[[commands]]
+id = "add"
+title = "Add Bookmark"
+subtitle = "Save a link"
+keyword = "addbm"
+icon = "plus"
+view = "form"
+filter = "heme"

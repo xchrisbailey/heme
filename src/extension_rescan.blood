@@ -34,8 +34,12 @@ pub fn ExtensionWatchDebounce.take_due(mut d: ExtensionWatchDebounce, now_ns: u6
 }
 
 priv fn rescan_path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let resolved_opt: Option<str> = try { .Some(std.sys.Fs.resolve(path)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(resolved) = resolved_opt else { return false }
     try {
-        let st = std.sys.Fs.stat(path)?
+        let st = std.sys.Fs.stat(resolved)?
         st.kind is .Dir
     } catch {
         std.sys.IoError { .. } => false
@@ -64,6 +68,7 @@ priv fn nearest_existing_dir(path: str) -> str needs { std.sys.Fs } {
     ""
 }
 
+@derive(Eq)
 pub struct ExtensionWatchPlan {
     pub root_watched: bool
     pub base: str
@@ -79,25 +84,62 @@ priv fn watch_plan_has(paths: Vec<str>, path: str) -> bool {
     false
 }
 
-pub fn extension_watch_plan(root: str, config_dir: str) -> ExtensionWatchPlan needs { std.sys.Fs } {
+priv fn watch_plan_add(mut paths: Vec<str>, path: str, home: str) needs { std.sys.Fs } {
+    if path.is_empty() || path == "/" || path == home { return }
+    if !rescan_path_is_dir(path) { return }
+    if watch_plan_has(paths, path) { return }
+    paths.push(path.clone())
+}
+
+priv fn watch_plan_resolved(path: str) -> Option<str> needs { std.sys.Fs } {
+    let resolved_opt: Option<str> = try { .Some(std.sys.Fs.resolve(path)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    resolved_opt
+}
+
+priv fn watch_plan_is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.lstat(path)?
+        st.kind is .Symlink
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn extension_watch_plan(root: str, config_dir: str, home: str) -> ExtensionWatchPlan needs { std.sys.Fs } {
     let root_is_dir = rescan_path_is_dir(root)
-    let base = if root_is_dir {
-        root.clone()
-    } else if rescan_path_is_dir(config_dir) {
+    let candidate_base = if rescan_path_is_dir(config_dir) {
         config_dir.clone()
     } else {
         nearest_existing_dir(config_dir)
     }
+    let base = if candidate_base == home || candidate_base == "/" { "" } else { candidate_base }
     let paths: Vec<str> = []
     if !base.is_empty() {
         paths.push(base.clone())
     }
-    if root_is_dir {
-        let resolved_opt: Option<str> = try { .Some(std.sys.Fs.resolve(root)?) } catch {
-            std.sys.IoError { .. } => .None
+    if rescan_path_is_dir(config_dir) {
+        if watch_plan_resolved(config_dir) is .Some(resolved) && resolved != config_dir {
+            watch_plan_add(mut paths, resolved, home)
         }
-        if resolved_opt is .Some(resolved) && resolved != base && rescan_path_is_dir(resolved) && !watch_plan_has(paths, resolved) {
-            paths.push(resolved)
+    }
+    let config_file = join_path(config_dir, "config.toml")
+    if watch_plan_is_symlink(config_file) {
+        if watch_plan_resolved(config_file) is .Some(resolved_file) {
+            let flavor = std.path.host_flavor()
+            let parent_opt: Option<str> = try { .Some(std.path.parent_in(flavor, resolved_file)?) } catch {
+                std.NotFound { .. } => .None
+            }
+            if parent_opt is .Some(parent) {
+                watch_plan_add(mut paths, parent, home)
+            }
+        }
+    }
+    if root_is_dir {
+        watch_plan_add(mut paths, root, home)
+        if watch_plan_resolved(root) is .Some(resolved_root) && resolved_root != root {
+            watch_plan_add(mut paths, resolved_root, home)
         }
         let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(root)?) } catch {
             std.sys.IoError { .. } => .None
@@ -107,28 +149,13 @@ pub fn extension_watch_plan(root: str, config_dir: str) -> ExtensionWatchPlan ne
                 let entry = entries[i]
                 if !(entry.kind is .Symlink) { continue }
                 let child = join_path(root, entry.name)
-                let child_resolved_opt: Option<str> = try { .Some(std.sys.Fs.resolve(child)?) } catch {
-                    std.sys.IoError { .. } => .None
-                }
-                if child_resolved_opt is .Some(child_resolved) && rescan_path_is_dir(child_resolved) && !watch_plan_has(paths, child_resolved) {
-                    paths.push(child_resolved)
+                if watch_plan_resolved(child) is .Some(child_resolved) && rescan_path_is_dir(child_resolved) {
+                    watch_plan_add(mut paths, child_resolved, home)
                 }
             }
         }
     }
     ExtensionWatchPlan { root_watched: root_is_dir, base, paths }
-}
-
-pub fn extension_watch_plan_changed(a: ExtensionWatchPlan, b: ExtensionWatchPlan) -> bool {
-    if a.base != b.base || a.root_watched != b.root_watched || a.paths.len() != b.paths.len() {
-        return true
-    }
-    for i in 0..a.paths.len() {
-        if a.paths[i] != b.paths[i] {
-            return true
-        }
-    }
-    false
 }
 
 pub struct ExtensionWatcher {
@@ -137,24 +164,36 @@ pub struct ExtensionWatcher {
     pub wake: Option<ui.FdWake>
 }
 
-pub fn ExtensionWatcher.start(
+priv fn ExtensionWatcher.open(
+    mut watcher: ExtensionWatcher,
     mut sh: ui.Window,
-    root: str,
-    config_dir: str,
     event_kind: u32,
-) -> ExtensionWatcher needs { std.sys.Fs, MacPlatform, ui.WindowHost } {
-    let plan = extension_watch_plan(root, config_dir)
-    let handle: Option<WatchHandle> = if plan.paths.is_empty() {
+) needs { MacPlatform, ui.WindowHost } {
+    let handle: Option<WatchHandle> = if watcher.plan.paths.is_empty() {
         .None
     } else {
-        MacPlatform.watch_start(plan.paths.view_of())
+        MacPlatform.watch_start(watcher.plan.paths.view_of())
     }
     let wake: Option<ui.FdWake> = if handle is .Some(h) {
         sh.watch_fd(h.pipe_fd, event_kind)
     } else {
         .None
     }
-    ExtensionWatcher { plan, handle, wake }
+    watcher.handle = handle
+    watcher.wake = wake
+}
+
+pub fn ExtensionWatcher.start(
+    mut sh: ui.Window,
+    root: str,
+    config_dir: str,
+    home: str,
+    event_kind: u32,
+) -> ExtensionWatcher needs { std.sys.Fs, MacPlatform, ui.WindowHost } {
+    let plan = extension_watch_plan(root, config_dir, home)
+    let watcher = ExtensionWatcher { plan, handle: .None, wake: .None }
+    watcher.open(mut sh, event_kind)
+    move watcher
 }
 
 pub fn ExtensionWatcher.stop(mut watcher: ExtensionWatcher) needs { MacPlatform, ui.WindowHost } {
@@ -176,34 +215,16 @@ pub fn ExtensionWatcher.retarget(
     mut sh: ui.Window,
     root: str,
     config_dir: str,
+    home: str,
     event_kind: u32,
 ) -> bool needs { std.sys.Fs, MacPlatform, ui.WindowHost } {
-    let next_plan = extension_watch_plan(root, config_dir)
-    if !extension_watch_plan_changed(watcher.plan, next_plan) {
+    let next_plan = extension_watch_plan(root, config_dir, home)
+    if watcher.plan == next_plan {
         return false
     }
-    let wake_opt = std.mem.take(mut watcher.wake)
-    if wake_opt is .Some(fw) {
-        let fw_mut = fw
-        fw_mut.close()
-    }
-    let handle_opt = std.mem.take(mut watcher.handle)
-    if handle_opt is .Some(wh) {
-        MacPlatform.watch_stop(wh)
-    }
-    let next_handle: Option<WatchHandle> = if next_plan.paths.is_empty() {
-        .None
-    } else {
-        MacPlatform.watch_start(next_plan.paths.view_of())
-    }
-    let next_wake: Option<ui.FdWake> = if next_handle is .Some(h) {
-        sh.watch_fd(h.pipe_fd, event_kind)
-    } else {
-        .None
-    }
     watcher.plan = next_plan
-    watcher.handle = next_handle
-    watcher.wake = next_wake
+    watcher.stop()
+    watcher.open(mut sh, event_kind)
     true
 }
 
@@ -275,7 +296,7 @@ pub fn rescan_with_scan(
     root: str,
     appearance: str,
 ) needs { std.sys.Fs, MacPlatform } {
-    let new_snapshot = snapshot_extensions(scan)
+    let new_snapshot = snapshot_extensions_with_settings(scan, app.state.config.extension_settings)
     let open_ids = extension_open_view_ids(app.state)
     let plan = plan_extension_reload(app.state.ext_snapshot, new_snapshot, app.state.ext_store, open_ids)
     let manifests = enabled_extension_manifests(scan.loaded, app.state.ext_store)
@@ -321,12 +342,17 @@ pub fn set_extension_enabled(
     false
 }
 
-pub fn open_extensions_folder(root: str) -> bool needs { std.sys.Fs, MacPlatform } {
-    if root.is_empty() { return false }
-    try {
+pub fn open_extensions_folder(root: str) -> Option<str> needs { std.sys.Fs, MacPlatform } {
+    if root.is_empty() { return .Some("the folder path is empty") }
+    let made: Option<str> = try {
         std.sys.Fs.make_dir_all(root)?
+        .None
     } catch {
-        std.sys.IoError { .. } => return false
+        std.sys.IoError { kind, .. } => .Some("could not create the folder: ${kind.message()}")
     }
-    MacPlatform.open_target(root)
+    if made is .Some(reason) { return .Some(reason) }
+    if !MacPlatform.open_target(root) {
+        return .Some("Finder could not open the folder")
+    }
+    .None
 }

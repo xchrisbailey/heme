@@ -77,7 +77,6 @@ priv fn xst_app(scan: ExtensionScan, store: ExtensionStore, root: str) -> Launch
     let ranker = Ranker.new()
     let running: Set<str> = Set.new()
     let _ = state.on_summon(42, true, move running, idx, mut ranker, frec, 10_000u64)
-    state.ext_store = ExtensionStore.duplicate(store)
     state.set_extension_settings(scan, store, root.clone())
     LauncherApp {
         state: move state
@@ -1626,40 +1625,87 @@ test "open extensions folder creates the folder then opens it" {
         let root = "${tmp.path()}/config/extensions"
         let missing = std.sys.Fs.exists(root) catch { std.sys.IoError { .. } => false }
         assert !missing
-        assert open_extensions_folder(root)
+        assert open_extensions_folder(root) is .None
         let exists = std.sys.Fs.exists(root) catch { std.sys.IoError { .. } => false }
         assert exists
     }
 }
 
-test "extension watch plan falls back to config or nearest parent and adds symlink targets" {
+test "extension watch plan watches config, resolves symlinks and never watches home" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("heme-ext-watchplan-")?
         defer { tmp.close_quiet() }
-        let root = "${tmp.path()}/.config/heme/extensions"
-        let cfg_dir = "${tmp.path()}/.config/heme"
-        let plan0 = extension_watch_plan(root, cfg_dir)
+        let home = tmp.path()
+        let root = "${home}/.config/heme/extensions"
+        let cfg_dir = "${home}/.config/heme"
+        let plan0 = extension_watch_plan(root, cfg_dir, home)
         assert !plan0.root_watched
-        assert plan0.base == tmp.path()
-        assert plan0.paths.len() == 1u64 && plan0.paths[0u64] == tmp.path()
+        assert plan0.base == ""
+        assert plan0.paths.is_empty()
         std.sys.Fs.make_dir_all(cfg_dir)?
-        let plan1 = extension_watch_plan(root, cfg_dir)
+        let plan1 = extension_watch_plan(root, cfg_dir, home)
         assert !plan1.root_watched
         assert plan1.base == cfg_dir
-        assert extension_watch_plan_changed(plan0, plan1)
-        let real = "${tmp.path()}/real/demo"
+        assert plan1.paths.len() == 1u64 && plan1.paths[0u64] == cfg_dir
+        assert plan0 != plan1
+        let real = "${home}/real/demo"
         std.sys.Fs.make_dir_all(real)?
         std.sys.Fs.make_dir_all(root)?
         std.sys.Fs.symlink(real, "${root}/demo")?
-        let plan2 = extension_watch_plan(root, cfg_dir)
+        let plan2 = extension_watch_plan(root, cfg_dir, home)
         assert plan2.root_watched
-        assert plan2.base == root
-        assert plan2.paths.len() == 2u64
-        assert plan2.paths[0u64] == root
-        assert plan2.paths[1u64] == real
-        assert extension_watch_plan_changed(plan1, plan2)
-        let plan3 = extension_watch_plan(root, cfg_dir)
-        assert !extension_watch_plan_changed(plan2, plan3)
+        assert plan2.base == cfg_dir
+        assert plan2.paths.len() == 3u64
+        assert plan2.paths[0u64] == cfg_dir
+        assert plan2.paths[1u64] == root
+        assert plan2.paths[2u64] == real
+        assert plan1 != plan2
+        let plan3 = extension_watch_plan(root, cfg_dir, home)
+        assert plan2 == plan3
+
+        // config.toml symlinked into a dotfiles folder watches its target folder.
+        let dotfiles = "${home}/dotfiles/heme"
+        std.sys.Fs.make_dir_all(dotfiles)?
+        xst_write_text("${dotfiles}/config.toml", "theme = \"dark\"\n")?
+        std.sys.Fs.symlink("${dotfiles}/config.toml", "${cfg_dir}/config.toml")?
+        let plan4 = extension_watch_plan(root, cfg_dir, home)
+        let has_dotfiles = false
+        for i in 0..plan4.paths.len() {
+            if plan4.paths[i] == dotfiles { has_dotfiles = true }
+        }
+        assert has_dotfiles
+        // A symlink straight into the home folder itself is not watched.
+        std.sys.Fs.remove("${cfg_dir}/config.toml")?
+        xst_write_text("${home}/config.toml", "theme = \"dark\"\n")?
+        std.sys.Fs.symlink("${home}/config.toml", "${cfg_dir}/config.toml")?
+        let plan5 = extension_watch_plan(root, cfg_dir, home)
+        let has_home = false
+        for i in 0..plan5.paths.len() {
+            if plan5.paths[i] == home { has_home = true }
+        }
+        assert !has_home
+    }
+}
+
+test "extension watch plan resolves a symlinked config folder" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-watchcfg-")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let real_cfg = "${home}/dotfiles/heme"
+        std.sys.Fs.make_dir_all("${real_cfg}/extensions")?
+        std.sys.Fs.make_dir_all("${home}/.config")?
+        let cfg_dir = "${home}/.config/heme"
+        std.sys.Fs.symlink(real_cfg, cfg_dir)?
+        let root = "${cfg_dir}/extensions"
+        let plan = extension_watch_plan(root, cfg_dir, home)
+        let has_cfg = false
+        let has_resolved = false
+        for i in 0..plan.paths.len() {
+            if plan.paths[i] == cfg_dir { has_cfg = true }
+            if plan.paths[i] == real_cfg { has_resolved = true }
+        }
+        assert has_cfg && has_resolved
     }
 }
 
@@ -1752,3 +1798,256 @@ test "settings page keeps every row and note inside 456 pt" {
     assert ftr.y + ftr.h <= 456.0
 }
 
+
+test "notice reload from a pushed detail page drops it to the list and resizes the panel" {
+    let scan = xst_scan([xst_manifest("alpha", "Alpha", .Lua)], [])
+    let store = xst_store_enabled(["alpha"])
+    let app = xst_app(scan, store, "/cfg/extensions")
+    let _ = xst_open_view(mut app, "alpha")
+    let list_h = compute_panel_height(app.state)
+    let ident = ExtViewIdentity { ext_id: "alpha", command_id: "search", title: "Search alpha", ext_dir: "/cfg/extensions/alpha" }
+    let detail_acts = app.state.start_extension_command(ident, .Detail, .Heme, "")
+    let detail_token = xst_token(detail_acts)
+    let detail_reply = ExtReply {
+        view: .Some(.Detail { markdown: "# Detail", metadata: [], actions: [] })
+        effects: []
+    }
+    let _ = xst_reduce(mut app, .ExtReplied { token: detail_token, reply: detail_reply })
+    assert app.state.ext_views.views.len() == 2u64
+    assert app.state.ext_views.views[1u64].view_kind is .Detail
+    assert compute_panel_height(app.state) == SETTINGS_H_PT
+    assert list_h != SETTINGS_H_PT
+    let old = xst_snapshot([xst_entry("alpha", false, "1")])
+    let new = xst_snapshot([xst_entry("alpha", false, "2")])
+    let store2 = xst_store_enabled(["alpha"])
+    let plan = plan_extension_reload(old, new, store2, ["alpha"])
+    app.state.apply_reload_plan(plan)
+    let acts = xst_reduce(mut app, .Retry)
+    assert app.state.ext_views.views.len() == 1u64
+    assert app.state.ext_views.views[0u64].view_kind is .List
+    assert compute_panel_height(app.state) == list_h
+    let saw_send = false
+    let saw_resize = false
+    for act in acts {
+        match act {
+            .SendExtRequest { req, .. } => match req {
+                .Open { .. } => saw_send = true
+                _ => assert false
+            }
+            .ResizePanel { height_pt } => {
+                assert height_pt == list_h
+                saw_resize = true
+            }
+            _ => ()
+        }
+    }
+    assert saw_send
+    assert saw_resize
+}
+
+test "detail pages show the shared extension changed footer notice" {
+    let scan = xst_scan([xst_manifest("alpha", "Alpha", .Lua)], [])
+    let store = xst_store_enabled(["alpha"])
+    let app = xst_app(scan, store, "/cfg/extensions")
+    let ident = ExtViewIdentity { ext_id: "alpha", command_id: "search", title: "Search alpha", ext_dir: "/cfg/extensions/alpha" }
+    let _ = app.state.start_extension_command(ident, .Detail, .Heme, "")
+    let old = xst_snapshot([xst_entry("alpha", false, "1")])
+    let new = xst_snapshot([xst_entry("alpha", false, "2")])
+    let store2 = xst_store_enabled(["alpha"])
+    let plan = plan_extension_reload(old, new, store2, ["alpha"])
+    app.state.apply_reload_plan(plan)
+    let h = compute_panel_height(app.state)
+    assert h == SETTINGS_H_PT
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let notice = ui.key("root").child("footer").child("view_notice")
+    assert xst_realized(w, notice)
+    assert xst_text(w, notice) == "Extension changed. ⌘R to reload"
+}
+
+test "page note survives a watcher rescan and clears on the next user action" {
+    let scan = xst_scan([xst_manifest("alpha", "Alpha", .Lua), xst_manifest("beta", "Beta", .Lua)], [])
+    let store = xst_store_enabled(["alpha"])
+    let app = xst_app(scan, store, "/cfg/extensions")
+    let _ = xst_open_page(mut app)
+    // Watcher rescans use rescan_extension_settings directly; the note stays.
+    app.state.set_extension_note("Could not open extensions folder: nope")
+    let scan2 = xst_scan([xst_manifest("alpha", "Alpha", .Lua), xst_manifest("beta", "Beta", .Lua)], [])
+    let store2 = xst_store_enabled(["alpha"])
+    app.state.rescan_extension_settings(scan2, store2, "/cfg/extensions")
+    assert app.state.ext_settings.note == "Could not open extensions folder: nope"
+    // A user move clears the note.
+    let _ = xst_reduce(mut app, .MoveNext)
+    assert app.state.ext_settings.note == ""
+    // Reload, Tab, row select, log and folder action also clear it.
+    app.state.set_extension_note("stale")
+    let _ = xst_reduce(mut app, .ReloadExtensions)
+    assert app.state.ext_settings.note == ""
+    app.state.set_extension_note("stale")
+    let _ = xst_reduce(mut app, .ExtSettingsTab { backward: false })
+    assert app.state.ext_settings.note == ""
+    app.state.set_extension_note("stale")
+    let _ = xst_reduce(mut app, .SelectExtensionRow { row: 0u64 })
+    assert app.state.ext_settings.note == ""
+    app.state.set_extension_note("stale")
+    let _ = xst_reduce(mut app, .OpenLog)
+    assert app.state.ext_settings.note == ""
+    app.state.set_extension_note("stale")
+    let _ = xst_reduce(mut app, .OpenExtensionsFolder)
+    assert app.state.ext_settings.note == ""
+}
+
+test "open extensions folder returns a reason when the folder cannot be created" {
+    provide { std.sys.Host, MacPlatformFake(FakePlatformConfig {}) } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-openfail-")?
+        defer { tmp.close_quiet() }
+        let blocker = "${tmp.path()}/blocked"
+        xst_write_text(blocker, "not a directory")?
+        let result = open_extensions_folder("${blocker}/extensions")
+        let .Some(reason) = result else { assert false; return }
+        assert reason.contains("could not create")
+    }
+}
+
+test "extensions settings handles cmd+comma, blur, dismiss, summon and an underlying open view" {
+    let scan = xst_scan([xst_manifest("alpha", "Alpha", .Lua)], [])
+    let store = xst_store_enabled(["alpha"])
+    let app = xst_app(scan, store, "/cfg/extensions")
+    let _ = xst_open_view(mut app, "alpha")
+    assert app.state.mode is .Extension
+    let _ = xst_reduce(mut app, .OpenExtensionSettings)
+    assert app.state.mode is .ExtensionSettings
+    assert app.state.ext_views.views.len() == 1u64
+    let old = xst_snapshot([xst_entry("alpha", false, "1")])
+    let new = xst_snapshot([xst_entry("alpha", false, "2")])
+    let store2 = xst_store_enabled(["alpha"])
+    let plan = plan_extension_reload(old, new, store2, ["alpha"])
+    app.state.apply_reload_plan(plan)
+    assert app.state.ext_views.views[0u64].notice == EXT_SETTINGS_CHANGED_NOTICE
+    // Escape returns to Settings and keeps the stack; blur clears it.
+    let _ = xst_reduce(mut app, .EscapePressed)
+    assert app.state.mode is .Settings { .. }
+    assert app.state.ext_views.views.len() == 1u64
+    let _ = xst_reduce(mut app, .OpenExtensionSettings)
+    let notes = app.state.on_blur()
+    assert !app.state.visible
+    assert notes.len() == 1u64
+    assert notes[0] is .HidePanel { restore_pid: 0 }
+    assert app.state.ext_views.views.is_empty()
+    // Summon resets to search.
+    let running: Set<str> = Set.new()
+    let acts = app.state.on_summon(42, true, move running, app.index, mut app.ranker, app.frecency, app.now_s)
+    assert app.state.mode is .Search
+    assert app.state.visible
+    assert acts.len() == 4u64
+    // Cmd+, from the page closes settings to search.
+    let app2 = xst_app(xst_scan([xst_manifest("alpha", "Alpha", .Lua)], []), xst_store_enabled(["alpha"]), "/cfg/extensions")
+    let _ = xst_open_page(mut app2)
+    let h = compute_panel_height(app2.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app2, mut shell, outline, draw_launcher)
+    w.input_with(mut app2, ui.Input.Key { key: .Char { ch: 44u32 }, mods: ui.Mods { cmd: true } }, draw_launcher, on_launcher_msg)
+    assert app2.state.mode is .Search
+    let dismiss_acts = app2.state.reduce(.Dismiss, app2.index, mut app2.ranker, mut app2.frecency, app2.now_s)
+    assert !app2.state.visible
+    assert dismiss_acts.len() == 1u64
+    // Dismiss also clears an open stack underneath an ExtensionSettings page.
+    let app3 = xst_app(xst_scan([xst_manifest("alpha", "Alpha", .Lua)], []), xst_store_enabled(["alpha"]), "/cfg/extensions")
+    let _ = xst_open_view(mut app3, "alpha")
+    let _ = xst_reduce(mut app3, .OpenExtensionSettings)
+    let dismiss = xst_reduce(mut app3, .Dismiss)
+    assert !app3.state.visible
+    assert app3.state.ext_views.views.is_empty()
+    assert dismiss.len() == 1u64
+    // on_summon_settings from the page opens Settings.
+    let running2: Set<str> = Set.new()
+    let sum_settings = app3.state.on_summon_settings(7, true, move running2, app3.index, mut app3.ranker, app3.frecency, app3.now_s)
+    assert app3.state.mode is .Settings { .. }
+    assert sum_settings.len() == 3u64
+}
+
+priv fn xst_save_unrelated_config() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let cfg = Config.load_from(config_path())
+    cfg.max_results = 9u64
+    try {
+        cfg.save_to(config_path())?
+        true
+    } catch {
+        ConfigSaveError.BrokenConfig => false
+        ConfigSaveError.Io => false
+    }
+}
+
+test "config settings changes stop only the changed extension and unrelated saves stop none" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, MacPlatformLive } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-config-")?
+        defer { tmp.close_quiet() }
+        xst_setup_env(tmp.path())
+        let root = extensions_root()
+        let home = tmp.path()
+        let work = "${home}/work"
+        std.sys.Fs.make_dir_all(work)?
+        let demo_init = "${work}/demo-init.log"
+        let demo_started = "${work}/demo-action.started"
+        let demo_release = "${work}/demo-action.release"
+        let other_init = "${work}/other-init.log"
+        let other_started = "${work}/other-action.started"
+        let other_release = "${work}/other-action.release"
+        xst_write_ext(root, "demo", demo_init, demo_started, demo_release, "va")?
+        xst_write_ext(root, "other", other_init, other_started, other_release, "vb")?
+        let initial_config = "max_results = 8\ntheme = \"dark\"\n\n[extensions.demo]\ntoken = \"one\"\n\n[extensions.other]\ntoken = \"stay\"\n"
+        xst_write_text(config_path(), initial_config)?
+        let store_path = extension_store_path()
+        with_extension_host(xst_host_cfg(home), |mut host| -> () {
+            let app = xst_app(xst_scan([], []), ExtensionStore.new(), root.clone())
+            app.state.home = home.clone()
+            rescan_extensions(mut app, mut host, root.clone(), "dark")
+            assert set_extension_enabled(mut app, mut host, store_path, "demo", "${root}/demo", true, root.clone(), "dark")
+            assert set_extension_enabled(mut app, mut host, store_path, "other", "${root}/other", true, root.clone(), "dark")
+            let _ = xst_open_view(mut app, "demo")
+            host.submit(1u64, "demo", .Open { command: "search", query: "" })
+            host.submit(2u64, "other", .Open { command: "search", query: "" })
+            let first = xst_host_take(mut host, 2u64, 4_000u64)
+            assert first.len() == 2u64
+            let demo_pid1 = xst_read_pid("${demo_init}.pid", 2_000u64)
+            let other_pid = xst_read_pid("${other_init}.pid", 2_000u64)
+            assert demo_pid1 > 0u64 && other_pid > 0u64
+            // Change only demo's settings.
+            let changed_config = "max_results = 8\ntheme = \"dark\"\n\n[extensions.demo]\ntoken = \"two\"\n\n[extensions.other]\ntoken = \"stay\"\n"
+            xst_write_text_ok(config_path(), changed_config)
+            rescan_extensions(mut app, mut host, root.clone(), "dark")
+            assert app.state.ext_views.views[0u64].notice == EXT_SETTINGS_CHANGED_NOTICE
+            assert xst_wait_gone(demo_pid1, 2_000u64)
+            assert !xst_pid_gone(other_pid)
+            let .Some(demo_setting) = app.state.config.extension_settings.get_view("demo") else { assert false; return () }
+            assert demo_setting == "{\"token\":\"two\"}"
+            // The next demo process starts with the new settings; other keeps its pid.
+            host.submit(3u64, "demo", .Open { command: "search", query: "" })
+            let restarted = xst_host_take(mut host, 1u64, 3_000u64)
+            assert xst_reply_markdown(restarted, 0u64) == "reply:va"
+            let demo_pid2 = xst_read_pid("${demo_init}.pid", 2_000u64)
+            assert demo_pid2 > 0u64 && demo_pid2 != demo_pid1
+            assert xst_file_text("${demo_init}.init").contains("\"settings\":{\"token\":\"two\"}")
+            assert xst_read_pid("${other_init}.pid", 2_000u64) == other_pid
+            assert !xst_pid_gone(other_pid)
+            // Heme's own save of an unrelated config key must not stop anything.
+            assert xst_save_unrelated_config()
+            assert xst_file_text(config_path()).contains("[extensions.demo]")
+            rescan_extensions(mut app, mut host, root.clone(), "dark")
+            assert !xst_pid_gone(demo_pid2)
+            assert !xst_pid_gone(other_pid)
+            // A broken half-written config keeps the last good settings and stops nothing.
+            xst_write_text_ok(config_path(), "max_results = 8\n[extensions.demo]\ntoken = \"broken")
+            rescan_extensions(mut app, mut host, root.clone(), "dark")
+            assert !xst_pid_gone(demo_pid2)
+            assert !xst_pid_gone(other_pid)
+            let .Some(still_good) = app.state.config.extension_settings.get_view("demo") else { assert false; return () }
+            assert still_good == "{\"token\":\"two\"}"
+            ()
+        })
+    }
+}
