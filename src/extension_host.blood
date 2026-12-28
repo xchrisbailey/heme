@@ -22,6 +22,12 @@ pub struct HostConfig {
     pub limits: SessionLimits
 }
 
+priv struct HostSnapshot {
+    manifests: Vec<ExtensionManifest>
+    settings: Map<str, str>
+    appearance: str
+}
+
 pub fn HostConfig.new(
     manifests: Vec<ExtensionManifest>,
     settings: Map<str, str>,
@@ -30,8 +36,8 @@ pub fn HostConfig.new(
     home: str,
 ) -> HostConfig {
     HostConfig {
-        manifests: duplicate_extension_manifests(manifests)
-        settings: duplicate_settings(settings)
+        manifests: manifests.clone()
+        settings: settings.clone()
         heme_version: heme_version.clone()
         appearance: appearance.clone()
         home: home.clone()
@@ -39,60 +45,12 @@ pub fn HostConfig.new(
     }
 }
 
-pub fn duplicate_extension_manifests(manifests: Vec<ExtensionManifest>) -> Vec<ExtensionManifest> {
-    let out: Vec<ExtensionManifest> = Vec.with_capacity(manifests.len())
-    for i in 0..manifests.len() {
-        out.push(duplicate_extension_manifest(manifests[i]))
-    }
-    move out
-}
-
-priv fn duplicate_icon(icon: ExtIcon) -> ExtIcon {
-    match icon {
-        .Symbol(name) => .Symbol(name.clone())
-        .File(path) => .File(path.clone())
-        .Emoji(text) => .Emoji(text.clone())
-    }
-}
-
-priv fn duplicate_command(cmd: CommandSpec) -> CommandSpec {
-    CommandSpec {
-        id: cmd.id.clone()
-        title: cmd.title.clone()
-        subtitle: cmd.subtitle.clone()
-        keyword: cmd.keyword.clone()
-        icon: duplicate_icon(cmd.icon)
-        view: cmd.view
-        filter: cmd.filter
-    }
-}
-
-pub fn duplicate_extension_manifest(m: ExtensionManifest) -> ExtensionManifest {
-    let commands: Vec<CommandSpec> = Vec.with_capacity(m.commands.len())
-    for i in 0..m.commands.len() {
-        commands.push(duplicate_command(m.commands[i]))
-    }
-    ExtensionManifest {
-        id: m.id.clone()
-        name: m.name.clone()
-        description: m.description.clone()
-        icon: duplicate_icon(m.icon)
-        runtime: m.runtime
-        engine: m.engine
-        entry: m.entry.clone()
-        args: m.args.clone()
-        build: m.build.clone()
-        commands: move commands
-        dir: m.dir.clone()
-    }
-}
-
-priv fn duplicate_settings(settings: Map<str, str>) -> Map<str, str> {
-    let out = Map.new<str, str>()
-    for key in settings.keys() {
-        match settings.get_view(key) {
-            .Some(value) => out.insert(key.clone(), value.to_owned())
-            .None => {}
+pub fn enabled_extension_manifests(loaded: Vec<ExtensionManifest>, store: ExtensionStore) -> Vec<ExtensionManifest> {
+    let out: Vec<ExtensionManifest> = Vec.with_capacity(loaded.len())
+    for i in 0..loaded.len() {
+        let m = loaded[i]
+        if store.is_enabled(m.id, m.dir) {
+            out.push(m.clone())
         }
     }
     move out
@@ -138,12 +96,7 @@ pub enum SlotDecision {
     Wait
 }
 
-pub struct SlotStopOutcome {
-    pub failed_tokens: Vec<u64>
-    pub decisions: Vec<SlotDecision>
-}
-
-pub struct StopExtensionOutcome {
+pub struct SlotOutcome {
     pub failed_tokens: Vec<u64>
     pub decisions: Vec<SlotDecision>
 }
@@ -234,6 +187,16 @@ priv fn SlotTable.has_stopping(t: SlotTable) -> bool {
     false
 }
 
+priv fn SlotTable.is_stopping_ext(t: SlotTable, ext_id: str) -> bool {
+    for i in 0..t.slots.len() {
+        let slot = t.slots[i]
+        if slot.ext_id == ext_id && slot.state is .Stopping {
+            return true
+        }
+    }
+    false
+}
+
 priv fn SlotTable.find_lru_idle(t: SlotTable) -> Option<u64> {
     let found: Option<u64> = .None
     let best: u64 = 0u64
@@ -291,6 +254,9 @@ priv fn SlotTable.drain(mut t: SlotTable, now: u64) -> Vec<SlotDecision> {
     let out: Vec<SlotDecision> = []
     while !t.waiting.is_empty() {
         let front_ext = t.waiting[0u64].ext_id.clone()
+        if t.is_stopping_ext(front_ext) {
+            break
+        }
         let live_opt = t.find_live(front_ext)
         if live_opt is .Some(ix) {
             let w_opt = t.pop_waiting()
@@ -394,7 +360,7 @@ pub fn SlotTable.finish_token(mut t: SlotTable, token: u64, now: u64) -> Vec<Slo
     t.drain(now)
 }
 
-pub fn SlotTable.slot_life_stopped(mut t: SlotTable, slot_ix: u64, now: u64) -> SlotStopOutcome {
+pub fn SlotTable.slot_life_stopped(mut t: SlotTable, slot_ix: u64, now: u64) -> SlotOutcome {
     let failed: Vec<u64> = Vec.new<u64>()
     let slot_state = t.slots[slot_ix].state
     if slot_state is .Stopping {
@@ -409,17 +375,17 @@ pub fn SlotTable.slot_life_stopped(mut t: SlotTable, slot_ix: u64, now: u64) -> 
             t.slots[slot_ix].ext_id = ""
             t.slots[slot_ix].state = .Empty
         } else {
-            return SlotStopOutcome { failed_tokens: move failed, decisions: [] }
+            return SlotOutcome { failed_tokens: move failed, decisions: [] }
         }
     } else if slot_state is .Idle { .. } {
         t.slots[slot_ix].ext_id = ""
         t.slots[slot_ix].state = .Empty
     }
     let decisions = t.drain(now)
-    SlotStopOutcome { failed_tokens: move failed, decisions }
+    SlotOutcome { failed_tokens: move failed, decisions }
 }
 
-pub fn SlotTable.stop_extension(mut t: SlotTable, ext_id: str, now: u64) -> StopExtensionOutcome {
+pub fn SlotTable.stop_extension(mut t: SlotTable, ext_id: str, now: u64) -> SlotOutcome {
     let _ = now
     let failed: Vec<u64> = Vec.new<u64>()
     let kept: Vec<WaitingRequest> = Vec.new<WaitingRequest>()
@@ -441,18 +407,11 @@ pub fn SlotTable.stop_extension(mut t: SlotTable, ext_id: str, now: u64) -> Stop
             decisions.push(.Stop { slot: i })
         }
     }
-    StopExtensionOutcome { failed_tokens: move failed, decisions }
+    SlotOutcome { failed_tokens: move failed, decisions }
 }
 
-priv struct SlotAssignment {
-    ext_id: str
-    manifest: Option<ExtensionManifest>
-}
 
-priv struct HostWorkerEvent {
-    slot: u64
-    event: SessionEvent
-}
+const HOST_DISCOVER_TIMEOUT_NS: u64 = 3_000_000_000u64;
 
 pub struct ScheduledQuery {
     pub token: u64
@@ -463,15 +422,11 @@ pub struct ScheduledQuery {
 }
 
 pub linear struct ExtensionHost {
-    priv cmd0: std.sync.Sink<SessionCmd>
-    priv cmd1: std.sync.Sink<SessionCmd>
-    priv cmd2: std.sync.Sink<SessionCmd>
-    priv cmd3: std.sync.Sink<SessionCmd>
-    priv events: std.sync.Channel<HostWorkerEvent>
-    priv assignments: std.sync.Shared<std.sync.Mutex<Vec<SlotAssignment>>>
+    priv cmds: Vec<std.sync.Sink<SessionCmd>>
+    priv events: std.sync.Channel<SessionEnvelope>
+    priv snapshot: std.sync.Shared<std.sync.Mutex<HostSnapshot>>
     priv shutdown_flag: std.sync.Shared<std.sync.Atomic<u64>>
     priv table: SlotTable
-    priv manifests: Vec<ExtensionManifest>
     priv queued: Vec<HostEvent>
     priv scheduled: Vec<ScheduledQuery>
     priv tick: u64
@@ -551,7 +506,7 @@ pub fn ExtensionHost.next_wait_ms(h: ExtensionHost, now_ns: u64) -> Option<u64> 
     .Some(ms)
 }
 
-pub fn ExtensionHost.flush_due(mut h: ExtensionHost, now_ns: u64) needs { MacPlatform } {
+pub fn ExtensionHost.flush_due(mut h: ExtensionHost, now_ns: u64, views: ViewStack) needs { MacPlatform } {
     if h.scheduled.is_empty() {
         return
     }
@@ -570,16 +525,33 @@ pub fn ExtensionHost.flush_due(mut h: ExtensionHost, now_ns: u64) needs { MacPla
     while !due.is_empty() {
         let item = due.try_remove(0u64)
         let .Some(q) = move item else { break }
-        let token = q.token
-        let ext_id = q.ext_id.clone()
-        let command = q.command_id.clone()
-        let text = q.text.clone()
-        h.submit(token, ext_id, .Query { command, text })
+        if views.has_token(q.token) {
+            let token = q.token
+            let ext_id = q.ext_id.clone()
+            let command = q.command_id.clone()
+            let text = q.text.clone()
+            h.submit(token, ext_id, .Query { command, text })
+        }
     }
 }
 
-pub fn ExtensionHost.set_extensions(mut h: ExtensionHost, manifests: Vec<ExtensionManifest>) {
-    let _old = std.mem.replace(mut h.manifests, duplicate_extension_manifests(manifests))
+pub fn ExtensionHost.update(
+    mut h: ExtensionHost,
+    manifests: Vec<ExtensionManifest>,
+    settings: Map<str, str>,
+    appearance: str,
+) {
+    h.snapshot.with_mutex(|mut snap| -> () {
+        snap.manifests = manifests.clone()
+        snap.settings = settings.clone()
+        snap.appearance = appearance.clone()
+    })
+}
+
+pub fn ExtensionHost.update_appearance(mut h: ExtensionHost, appearance: str) {
+    h.snapshot.with_mutex(|mut snap| -> () {
+        snap.appearance = appearance.clone()
+    })
 }
 
 priv fn host_wake(h: ExtensionHost) needs { MacPlatform } {
@@ -597,6 +569,12 @@ priv fn find_manifest_ix(manifests: Vec<ExtensionManifest>, ext_id: str) -> Opti
     .None
 }
 
+priv fn snapshot_has_manifest(h: ExtensionHost, ext_id: str) -> bool {
+    h.snapshot.with_mutex(|mut snap| -> bool {
+        find_manifest_ix(snap.manifests, ext_id).is_some()
+    })
+}
+
 pub fn ExtensionHost.submit(
     mut h: ExtensionHost,
     token: u64,
@@ -604,10 +582,15 @@ pub fn ExtensionHost.submit(
     move req: ExtRequest,
 ) needs { MacPlatform } {
     if h.closed {
+        h.queued.push(.Failed {
+            token
+            reason: "The extension host is shutting down"
+            log_tail: ""
+        })
+        host_wake(h)
         return
     }
-    let manifest_ix = find_manifest_ix(h.manifests, ext_id)
-    if manifest_ix is .None {
+    if !snapshot_has_manifest(h, ext_id) {
         h.queued.push(.Failed {
             token
             reason: "Extension '${ext_id}' is not available"
@@ -619,14 +602,7 @@ pub fn ExtensionHost.submit(
     h.tick += 1u64
     let now = h.tick
     let decisions = h.table.arrive(token, ext_id, move req, now)
-    let before = h.queued.len()
-    let extra = apply_decisions(mut h, move decisions)
-    for ev in move extra {
-        h.queued.push(move ev)
-    }
-    if h.queued.len() > before {
-        host_wake(h)
-    }
+    apply_decisions(mut h, move decisions)
 }
 
 pub fn ExtensionHost.stop_extension(mut h: ExtensionHost, ext_id: str) needs { MacPlatform } {
@@ -640,65 +616,26 @@ pub fn ExtensionHost.stop_extension(mut h: ExtensionHost, ext_id: str) needs { M
     for tok in move outcome.failed_tokens {
         h.queued.push(.Failed { token: tok, reason: EXTENSION_STOPPED_REASON.clone(), log_tail: "" })
     }
-    let extra = apply_decisions(mut h, move outcome.decisions)
-    for ev in move extra {
-        h.queued.push(move ev)
-    }
+    apply_decisions(mut h, move outcome.decisions)
     if h.queued.len() > before {
         host_wake(h)
     }
 }
 
 priv fn send_slot_cmd(mut h: ExtensionHost, slot: u64, move cmd: SessionCmd) {
-    match slot {
-        0u64 => { let _ = h.cmd0.send(move cmd) }
-        1u64 => { let _ = h.cmd1.send(move cmd) }
-        2u64 => { let _ = h.cmd2.send(move cmd) }
-        _ => { let _ = h.cmd3.send(move cmd) }
+    if slot < h.cmds.len() {
+        let _ = h.cmds[slot].send(move cmd)
     }
 }
 
-priv fn set_assignment(mut h: ExtensionHost, slot: u64, ext_id: str, move manifest: ExtensionManifest) {
-    let snap = SlotAssignment { ext_id: ext_id.clone(), manifest: .Some(manifest) }
-    h.assignments.with_mutex(|mut list| -> () {
-        let need = slot + 1u64
-        if list.len() < need {
-            list.reserve(need - list.len())
-            while list.len() < need {
-                list.push(SlotAssignment { ext_id: "", manifest: .None })
-            }
-        }
-        list[slot] = move snap
-    })
-}
-
-priv fn apply_decisions(mut h: ExtensionHost, move decisions: Vec<SlotDecision>) -> Vec<HostEvent> {
-    let out: Vec<HostEvent> = []
+priv fn apply_decisions(mut h: ExtensionHost, move decisions: Vec<SlotDecision>) {
     let work = decisions
     while !work.is_empty() {
         let item = work.try_remove(0u64)
         let .Some(decision) = move item else { break }
         match move decision {
             .Send { slot, token, ext_id, req } => {
-                let manifest_ix = find_manifest_ix(h.manifests, ext_id)
-                if manifest_ix is .None {
-                    h.tick += 1u64
-                    let now = h.tick
-                    let next = h.table.finish_token(token, now)
-                    out.push(.Failed {
-                        token
-                        reason: "Extension '${ext_id}' is not available"
-                        log_tail: ""
-                    })
-                    for d in move next {
-                        work.push(move d)
-                    }
-                    continue
-                }
-                let .Some(ix) = manifest_ix else { continue }
-                let snap = duplicate_extension_manifest(h.manifests[ix])
-                set_assignment(mut h, slot, ext_id, move snap)
-                send_slot_cmd(mut h, slot, .Request { token, req })
+                send_slot_cmd(mut h, slot, .Request { token, ext_id: ext_id.clone(), req })
             }
             .StopThenStart { slot } => {
                 send_slot_cmd(mut h, slot, .Stop)
@@ -709,7 +646,6 @@ priv fn apply_decisions(mut h: ExtensionHost, move decisions: Vec<SlotDecision>)
             .Wait => {}
         }
     }
-    move out
 }
 
 pub fn ExtensionHost.drain_events(mut h: ExtensionHost) -> Vec<HostEvent> {
@@ -722,33 +658,28 @@ pub fn ExtensionHost.drain_events(mut h: ExtensionHost) -> Vec<HostEvent> {
     loop {
         let got = h.events.try_recv()
         match move got {
-            .Ok(wev) => {
-                match wev.event {
+            .Ok(envelope) => {
+                let SessionEnvelope { slot, event } = move envelope
+                match move event {
                     .Ready => {}
                     .Replied { token, reply } => {
                         h.tick += 1u64
                         let now = h.tick
                         let decisions = h.table.finish_token(token, now)
                         out.push(.Replied { token, reply })
-                        let extra = apply_decisions(mut h, move decisions)
-                        for ev in move extra {
-                            out.push(move ev)
-                        }
+                        apply_decisions(mut h, move decisions)
                     }
                     .Failed { token, reason, log_tail } => {
                         h.tick += 1u64
                         let now = h.tick
                         let decisions = h.table.finish_token(token, now)
                         out.push(.Failed { token, reason, log_tail })
-                        let extra = apply_decisions(mut h, move decisions)
-                        for ev in move extra {
-                            out.push(move ev)
-                        }
+                        apply_decisions(mut h, move decisions)
                     }
                     .Stopped => {
                         h.tick += 1u64
                         let now = h.tick
-                        let res = h.table.slot_life_stopped(wev.slot, now)
+                        let res = h.table.slot_life_stopped(slot, now)
                         for tok in move res.failed_tokens {
                             out.push(.Failed {
                                 token: tok
@@ -756,10 +687,7 @@ pub fn ExtensionHost.drain_events(mut h: ExtensionHost) -> Vec<HostEvent> {
                                 log_tail: ""
                             })
                         }
-                        let extra = apply_decisions(mut h, move res.decisions)
-                        for ev in move extra {
-                            out.push(move ev)
-                        }
+                        apply_decisions(mut h, move res.decisions)
                     }
                 }
             }
@@ -775,31 +703,15 @@ pub fn ExtensionHost.shutdown(mut h: ExtensionHost) {
     }
     h.closed = true
     h.shutdown_flag.with(|a| -> () { a.store(1u64, .SeqCst) })
-    send_slot_cmd(mut h, 0u64, .Stop)
-    send_slot_cmd(mut h, 1u64, .Stop)
-    send_slot_cmd(mut h, 2u64, .Stop)
-    send_slot_cmd(mut h, 3u64, .Stop)
+    let i = 0u64
+    while i < h.cmds.len() {
+        send_slot_cmd(mut h, i, .Stop)
+        i += 1u64
+    }
 }
 
 priv fn host_shutting_down(flag: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
     flag.with(|a| -> u64 { a.load(.SeqCst) }) != 0u64
-}
-
-priv fn read_assignment(
-    assignments: std.sync.Shared<std.sync.Mutex<Vec<SlotAssignment>>>,
-    slot: u64,
-) -> SlotAssignment {
-    assignments.with_mutex(|mut list| -> SlotAssignment {
-        if slot >= list.len() {
-            return SlotAssignment { ext_id: "", manifest: .None }
-        }
-        let item = list[slot]
-        let manifest: Option<ExtensionManifest> = match item.manifest {
-            .Some(m) => .Some(duplicate_extension_manifest(m))
-            .None => .None
-        }
-        SlotAssignment { ext_id: item.ext_id.clone(), manifest }
-    })
 }
 
 priv fn json_empty_object() -> std.json.Value {
@@ -827,14 +739,11 @@ priv fn settings_for(settings: Map<str, str>, ext_id: str) -> std.json.Value {
 }
 
 priv struct WorkerEnv {
-    shell: Option<str>
-    env_path: Option<str>
-    home: str
-    user: str
+    shell: ShellEnv
     vars: Vec<(str, str)>
 }
 
-priv fn cached_discover_path(cache: std.sync.Shared<std.sync.Mutex<Option<str>>>, env: WorkerEnv) -> str needs { std.sys.Fs, std.sys.Process } {
+priv fn cached_discover_path(cache: std.sync.Shared<std.sync.Mutex<Option<str>>>, env: ShellEnv) -> str needs { std.sys.Fs, std.sys.Process } {
     cache.with_mutex(|mut cell| -> str {
         let existing: Option<str> = match cell {
             .Some(p) => .Some(p.clone())
@@ -843,26 +752,45 @@ priv fn cached_discover_path(cache: std.sync.Shared<std.sync.Mutex<Option<str>>>
         if existing is .Some(found) {
             return found
         }
-        let discovered = discover_path_with(env.shell.clone(), env.env_path.clone(), env.home.clone(), env.user.clone())
+        let discovered = discover_path(env, HOST_DISCOVER_TIMEOUT_NS)
         cell = .Some(discovered.clone())
         discovered
     })
 }
 
-priv fn worker_emit_failed(events_tx: std.sync.Sink<SessionEvent>, token: u64, reason: str) {
-    let _ = events_tx.send(.Failed { token, reason: reason.clone(), log_tail: "" })
+priv fn worker_emit(slot: u64, events_tx: std.sync.Sink<SessionEnvelope>, move event: SessionEvent) needs { SessionWake } {
+    let _ = events_tx.send(SessionEnvelope { slot, event })
+    SessionWake.wake()
 }
 
-priv fn worker_fail_pending(mut pending: Vec<PendingRequest>, reason: str, events_tx: std.sync.Sink<SessionEvent>) {
+priv fn worker_emit_failed(
+    slot: u64,
+    events_tx: std.sync.Sink<SessionEnvelope>,
+    token: u64,
+    reason: str,
+) needs { SessionWake } {
+    worker_emit(slot, events_tx, .Failed { token, reason: reason.clone(), log_tail: "" })
+}
+
+priv fn worker_fail_pending(
+    mut pending: Vec<PendingRequest>,
+    reason: str,
+    slot: u64,
+    events_tx: std.sync.Sink<SessionEnvelope>,
+) needs { SessionWake } {
     while !pending.is_empty() {
         let item = pending.try_remove(0u64)
         let .Some(p) = move item else { break }
-        worker_emit_failed(events_tx, p.token, reason)
+        worker_emit_failed(slot, events_tx, p.token, reason)
     }
 }
 
-priv fn worker_gather_channel(mut pending: Vec<PendingRequest>, cmds: std.sync.Channel<SessionCmd>) -> bool {
-    let stop_seen = false
+priv fn worker_gather_channel(
+    move pending: Vec<PendingRequest>,
+    cmds: std.sync.Channel<SessionCmd>,
+    slot: u64,
+    events_tx: std.sync.Sink<SessionEnvelope>,
+) -> Vec<PendingRequest> needs { SessionWake } {
     loop {
         let got = cmds.try_recv()
         if got is .Err(.Closed) {
@@ -873,14 +801,17 @@ priv fn worker_gather_channel(mut pending: Vec<PendingRequest>, cmds: std.sync.C
         }
         match cmd {
             .Stop => {
-                stop_seen = true
+                if !pending.is_empty() {
+                    worker_fail_pending(mut pending, EXTENSION_STOPPED_REASON, slot, events_tx)
+                    worker_emit(slot, events_tx, .Stopped)
+                }
             }
-            .Request { token, req } => {
-                pending.push(PendingRequest { token, req })
+            .Request { token, ext_id, req } => {
+                pending.push(PendingRequest { token, ext_id, req })
             }
         }
     }
-    stop_seen
+    move pending
 }
 
 priv struct LaunchOutcome {
@@ -891,10 +822,11 @@ priv struct LaunchOutcome {
 priv fn worker_resolve_launch(
     manifest: ExtensionManifest,
     path: str,
+    cancel: std.sync.Shared<std.sync.Atomic<u64>>,
 ) -> LaunchOutcome needs { std.sys.Fs, std.sys.Process } {
     let message = ""
     let spec_opt: Option<LaunchSpec> = try {
-        let spec = resolve_launch(manifest, path)?
+        let spec = resolve_launch_with_cancel(manifest, path, cancel)?
         .Some(move spec)
     } catch {
         LaunchError { message: err_message } => {
@@ -905,15 +837,36 @@ priv fn worker_resolve_launch(
     LaunchOutcome { spec: move spec_opt, message }
 }
 
+priv struct WorkerLife {
+    manifest: ExtensionManifest
+    settings: Map<str, str>
+    appearance: str
+}
+
+priv fn read_worker_life(
+    snapshot: std.sync.Shared<std.sync.Mutex<HostSnapshot>>,
+    ext_id: str,
+) -> Option<WorkerLife> {
+    snapshot.with_mutex(|mut snap| -> Option<WorkerLife> {
+        let ix_opt = find_manifest_ix(snap.manifests, ext_id)
+        let .Some(ix) = ix_opt else { return .None }
+        .Some(WorkerLife {
+            manifest: snap.manifests[ix].clone()
+            settings: snap.settings.clone()
+            appearance: snap.appearance.clone()
+        })
+    })
+}
+
 priv fn slot_worker_loop(
     slot: u64,
     host_cfg: HostConfig,
     worker_env: WorkerEnv,
-    assignments: std.sync.Shared<std.sync.Mutex<Vec<SlotAssignment>>>,
+    snapshot: std.sync.Shared<std.sync.Mutex<HostSnapshot>>,
     shutdown_flag: std.sync.Shared<std.sync.Atomic<u64>>,
     path_cache: std.sync.Shared<std.sync.Mutex<Option<str>>>,
     cmds: std.sync.Channel<SessionCmd>,
-    events_tx: std.sync.Sink<SessionEvent>,
+    events_tx: std.sync.Sink<SessionEnvelope>,
 ) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, SessionWake } {
     let pending: Vec<PendingRequest> = Vec.new<PendingRequest>()
     loop {
@@ -929,21 +882,22 @@ priv fn slot_worker_loop(
                     if host_shutting_down(shutdown_flag) { break }
                     continue
                 }
-                .Request { token, req } => {
-                    pending.push(PendingRequest { token, req })
+                .Request { token, ext_id, req } => {
+                    pending.push(PendingRequest { token, ext_id, req })
                 }
             }
         }
         if host_shutting_down(shutdown_flag) {
             break
         }
-        let assignment = read_assignment(assignments, slot)
-        let .Some(manifest) = assignment.manifest else {
-            worker_fail_pending(mut pending, "The extension is not available", events_tx)
-            let _ = events_tx.send(.Stopped)
+        let ext_id = pending[0u64].ext_id.clone()
+        let life_opt = read_worker_life(snapshot, ext_id)
+        let .Some(life) = move life_opt else {
+            worker_fail_pending(mut pending, "The extension is not available", slot, events_tx)
+            worker_emit(slot, events_tx, .Stopped)
             continue
         }
-        let ext_id = assignment.ext_id.clone()
+        let ext_id = pending[0u64].ext_id.clone()
         let paths = extension_paths(host_cfg.home, ext_id)
         let ensure_error: Option<str> = try {
             paths.ensure()?
@@ -952,24 +906,22 @@ priv fn slot_worker_loop(
             e => .Some("Could not create extension folders: ${e.kind.message()}")
         }
         if ensure_error is .Some(reason) {
-            let _ = worker_gather_channel(mut pending, cmds)
-            worker_fail_pending(mut pending, reason, events_tx)
-            let _ = events_tx.send(.Stopped)
+            worker_fail_pending(mut pending, reason, slot, events_tx)
+            worker_emit(slot, events_tx, .Stopped)
             continue
         }
-        let path = cached_discover_path(path_cache, worker_env)
+        let path = cached_discover_path(path_cache, worker_env.shell)
         if host_shutting_down(shutdown_flag) { break }
-        let launch = worker_resolve_launch(manifest, path)
+        let launch = worker_resolve_launch(life.manifest, path, worker_env.shell.cancel)
         if launch.spec is .None {
-            // Consume queued work with the failure so a bad launch cannot spin without input.
-            let _ = worker_gather_channel(mut pending, cmds)
-            worker_fail_pending(mut pending, launch.message, events_tx)
-            let _ = events_tx.send(.Stopped)
+            // Consume requests with the failure so a bad launch cannot spin without input.
+            worker_fail_pending(mut pending, launch.message, slot, events_tx)
+            worker_emit(slot, events_tx, .Stopped)
             continue
         }
         let .Some(spec) = move launch.spec else { continue }
         if host_shutting_down(shutdown_flag) { break }
-        let settings = settings_for(host_cfg.settings, ext_id)
+        let settings = settings_for(life.settings, ext_id)
         let init = ExtRequest.Initialize {
             api: PROTOCOL_API
             heme_version: host_cfg.heme_version.clone()
@@ -977,11 +929,12 @@ priv fn slot_worker_loop(
             settings
             data_dir: paths.data.clone()
             cache_dir: paths.cache.clone()
-            appearance: host_cfg.appearance.clone()
+            appearance: life.appearance.clone()
         }
-        let env = child_env_with(worker_env.vars, spec.path)
+        let env = child_env(worker_env.vars, spec.path)
         let session_cfg = SessionConfig {
             ext_id: ext_id.clone()
+            slot
             program: spec.program.clone()
             args: spec.args.clone()
             cwd: spec.cwd.clone()
@@ -992,36 +945,15 @@ priv fn slot_worker_loop(
         }
         let waiting = std.mem.take(mut pending)
         run_session(session_cfg, mut waiting, cmds, events_tx)
-        let _old = std.mem.replace(mut pending, move waiting)
+        let _old_restore = std.mem.replace(mut pending, move waiting)
         if host_shutting_down(shutdown_flag) {
             break
         }
-        let stop_seen = worker_gather_channel(mut pending, cmds)
-        if stop_seen && !pending.is_empty() {
-            worker_fail_pending(mut pending, EXTENSION_STOPPED_REASON, events_tx)
-            let _ = events_tx.send(.Stopped)
-        }
+        pending = worker_gather_channel(move pending, cmds, slot, events_tx)
     }
 }
 
-priv fn event_forwarder(
-    slot: u64,
-    local_events: std.sync.Channel<SessionEvent>,
-    shared_tx: std.sync.Sink<HostWorkerEvent>,
-) needs { SessionWake } {
-    loop {
-        let got: Option<SessionEvent> = try {
-            .Some(local_events.recv()?)
-        } catch {
-            std.sync.ChannelClosed { .. } => .None
-        }
-        let .Some(ev) = move got else { break }
-        let _ = shared_tx.send(HostWorkerEvent { slot, event: ev })
-        SessionWake.wake()
-    }
-}
-
-@inline
+@inline(always)
 pub fn with_extension_host<R>(
     cfg: HostConfig,
     body: |mut ExtensionHost| -> R from { body },
@@ -1041,9 +973,13 @@ pub fn with_extension_host<R>(
         if wake_wr >= 0 { MacPlatform.pipe_close(wake_wr) }
     }
 
-    let assign_base: std.sync.Shared<std.sync.Mutex<Vec<SlotAssignment>>> = std.sync.Shared.new_mutex(Vec.new<SlotAssignment>())
+    let snapshot_base: std.sync.Shared<std.sync.Mutex<HostSnapshot>> = std.sync.Shared.new_mutex(HostSnapshot {
+        manifests: cfg.manifests.clone()
+        settings: cfg.settings.clone()
+        appearance: cfg.appearance.clone()
+    })
+    let snapshot_host = std.sync.Shared.share<std.sync.Mutex<HostSnapshot>>(snapshot_base)
     let flag_base: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
-    let assign_host = std.sync.Shared.share<std.sync.Mutex<Vec<SlotAssignment>>>(assign_base)
     let flag_host = std.sync.Shared.share<std.sync.Atomic<u64>>(flag_base)
     let path_cache: std.sync.Shared<std.sync.Mutex<Option<str>>> = std.sync.Shared.new_mutex(Option<str>.None)
 
@@ -1056,73 +992,54 @@ pub fn with_extension_host<R>(
     let cmd_tx2 = slot_cmds2.sink()
     let cmd_tx3 = slot_cmds3.sink()
 
-    let local0 = std.sync.Channel.unbounded<SessionEvent>()
-    let local1 = std.sync.Channel.unbounded<SessionEvent>()
-    let local2 = std.sync.Channel.unbounded<SessionEvent>()
-    let local3 = std.sync.Channel.unbounded<SessionEvent>()
-    let local_tx0 = local0.sink()
-    let local_tx1 = local1.sink()
-    let local_tx2 = local2.sink()
-    let local_tx3 = local3.sink()
+    let worker_events = std.sync.Channel.unbounded<SessionEnvelope>()
+    let wev_tx0 = worker_events.sink()
+    let wev_tx1 = std.sync.Sink.share(wev_tx0)
+    let wev_tx2 = std.sync.Sink.share(wev_tx0)
+    let wev_tx3 = std.sync.Sink.share(wev_tx0)
 
     let worker_env = WorkerEnv {
-        shell: std.sys.Env.var("SHELL")
-        env_path: std.sys.Env.var("PATH")
-        home: std.sys.Env.var("HOME") ?? ""
-        user: std.sys.Env.var("USER") ?? ""
+        shell: ShellEnv {
+            shell: std.sys.Env.var("SHELL")
+            path: std.sys.Env.var("PATH")
+            home: std.sys.Env.var("HOME") ?? ""
+            user: std.sys.Env.var("USER") ?? ""
+            cancel: std.sync.Shared.share<std.sync.Atomic<u64>>(flag_base)
+        }
         vars: std.sys.Env.vars()
     }
 
-    let worker_events = std.sync.Channel.unbounded<HostWorkerEvent>()
-    let wev_base = worker_events.sink()
-    let wev_tx0 = std.sync.Sink.share(wev_base)
-    let wev_tx1 = std.sync.Sink.share(wev_base)
-    let wev_tx2 = std.sync.Sink.share(wev_base)
-    let wev_tx3 = std.sync.Sink.share(wev_base)
-
-    let host = ExtensionHost {
-        cmd0: move cmd_tx0
-        cmd1: move cmd_tx1
-        cmd2: move cmd_tx2
-        cmd3: move cmd_tx3
-        events: move worker_events
-        assignments: assign_host
-        shutdown_flag: flag_host
-        table: SlotTable.new()
-        manifests: duplicate_extension_manifests(cfg.manifests)
-        queued: Vec.new<HostEvent>()
-        scheduled: Vec.new<ScheduledQuery>()
-        tick: 0u64
-        wake_rd
-        wake_wr
-        closed: false
-    }
-
+        let cmds: Vec<std.sync.Sink<SessionCmd>> = Vec.with_capacity(4u64)
+        cmds.push(move cmd_tx0)
+        cmds.push(move cmd_tx1)
+        cmds.push(move cmd_tx2)
+        cmds.push(move cmd_tx3)
+        let host = ExtensionHost {
+            cmds: move cmds
+            events: move worker_events
+            snapshot: snapshot_host
+            shutdown_flag: flag_host
+            table: SlotTable.new()
+            queued: Vec.new<HostEvent>()
+            scheduled: Vec.new<ScheduledQuery>()
+            tick: 0u64
+            wake_rd
+            wake_wr
+            closed: false
+        }
     provide { SessionWake.Pipe(wake_wr) } {
         scope {
             let worker0 = fork {
-                slot_worker_loop(0u64, cfg, worker_env, assign_base, flag_base, path_cache, slot_cmds0, local_tx0)
+                slot_worker_loop(0u64, cfg, worker_env, snapshot_base, flag_base, path_cache, slot_cmds0, wev_tx0)
             }
             let worker1 = fork {
-                slot_worker_loop(1u64, cfg, worker_env, assign_base, flag_base, path_cache, slot_cmds1, local_tx1)
+                slot_worker_loop(1u64, cfg, worker_env, snapshot_base, flag_base, path_cache, slot_cmds1, wev_tx1)
             }
             let worker2 = fork {
-                slot_worker_loop(2u64, cfg, worker_env, assign_base, flag_base, path_cache, slot_cmds2, local_tx2)
+                slot_worker_loop(2u64, cfg, worker_env, snapshot_base, flag_base, path_cache, slot_cmds2, wev_tx2)
             }
             let worker3 = fork {
-                slot_worker_loop(3u64, cfg, worker_env, assign_base, flag_base, path_cache, slot_cmds3, local_tx3)
-            }
-            let forwarder0 = fork {
-                event_forwarder(0u64, local0, wev_tx0)
-            }
-            let forwarder1 = fork {
-                event_forwarder(1u64, local1, wev_tx1)
-            }
-            let forwarder2 = fork {
-                event_forwarder(2u64, local2, wev_tx2)
-            }
-            let forwarder3 = fork {
-                event_forwarder(3u64, local3, wev_tx3)
+                slot_worker_loop(3u64, cfg, worker_env, snapshot_base, flag_base, path_cache, slot_cmds3, wev_tx3)
             }
 
             let out = body(mut host)
@@ -1131,51 +1048,31 @@ pub fn with_extension_host<R>(
             std.tasks.Task.join_ok(move worker1)
             std.tasks.Task.join_ok(move worker2)
             std.tasks.Task.join_ok(move worker3)
-            local0.close()
-            local1.close()
-            local2.close()
-            local3.close()
-            std.tasks.Task.join_ok(move forwarder0)
-            std.tasks.Task.join_ok(move forwarder1)
-            std.tasks.Task.join_ok(move forwarder2)
-            std.tasks.Task.join_ok(move forwarder3)
+            worker_env.shell.close()
 
             let ExtensionHost {
-                cmd0: cmd0_done
-                cmd1: cmd1_done
-                cmd2: cmd2_done
-                cmd3: cmd3_done
+                cmds: cmds_done
                 events: events_done
-                assignments: assign_done
+                snapshot: snap_done
                 shutdown_flag: flag_done
                 ..
             } = move host
-            std.sync.Sink.release(move cmd0_done)
-            std.sync.Sink.release(move cmd1_done)
-            std.sync.Sink.release(move cmd2_done)
-            std.sync.Sink.release(move cmd3_done)
+            for sink in move cmds_done {
+                std.sync.Sink.release(move sink)
+            }
             std.sync.Channel.release(move events_done)
-            std.sync.Shared.release_mutex<Vec<SlotAssignment>>(move assign_done)
+            std.sync.Shared.release_mutex<HostSnapshot>(move snap_done)
+            std.sync.Shared.release_mutex<HostSnapshot>(move snapshot_base)
             std.sync.Shared.release_atomic<u64>(move flag_done)
-            std.sync.Shared.release_mutex<Vec<SlotAssignment>>(move assign_base)
             std.sync.Shared.release_atomic<u64>(move flag_base)
-            std.sync.Sink.release(move local_tx0)
-            std.sync.Sink.release(move local_tx1)
-            std.sync.Sink.release(move local_tx2)
-            std.sync.Sink.release(move local_tx3)
-            std.sync.Channel.release(move local0)
-            std.sync.Channel.release(move local1)
-            std.sync.Channel.release(move local2)
-            std.sync.Channel.release(move local3)
-            std.sync.Channel.release(move slot_cmds0)
-            std.sync.Channel.release(move slot_cmds1)
-            std.sync.Channel.release(move slot_cmds2)
-            std.sync.Channel.release(move slot_cmds3)
-            std.sync.Sink.release(move wev_base)
             std.sync.Sink.release(move wev_tx0)
             std.sync.Sink.release(move wev_tx1)
             std.sync.Sink.release(move wev_tx2)
             std.sync.Sink.release(move wev_tx3)
+            std.sync.Channel.release(move slot_cmds0)
+            std.sync.Channel.release(move slot_cmds1)
+            std.sync.Channel.release(move slot_cmds2)
+            std.sync.Channel.release(move slot_cmds3)
             std.sync.Shared.release_mutex_with<Option<str>>(move path_cache, |move cell| {
                 match move cell {
                     .Some(text) => { let _ = text }

@@ -189,14 +189,10 @@ priv fn engine_order(choice: EngineChoice) -> Vec<EngineKind> {
     }
 }
 
-pub fn child_env(path: str) -> Vec<str> needs { std.sys.Env } {
-    child_env_with(std.sys.Env.vars(), path)
-}
-
-pub fn child_env_with(pairs: Vec<(str, str)>, path: str) -> Vec<str> {
-    let out: Vec<str> = Vec.with_capacity(pairs.len() + 1u64)
+pub fn child_env(vars: Vec<(str, str)>, path: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(vars.len() + 1u64)
     let replaced = false
-    for pair in pairs {
+    for pair in vars {
         let (key, value) = pair
         if key == "PATH" {
             out.push("PATH=${path}")
@@ -226,7 +222,16 @@ priv fn exit_success(status: std.sys.Exit) -> bool {
 }
 
 /// Runs one probe with stdin closed and a hard timeout so an interactive shell or engine cannot wait on input.
-priv fn run_capture(program: str, move args: Vec<str>, timeout_ns: u64) -> Option<std.sys.Output> needs { std.sys.Process } {
+priv fn cancel_requested(cancel: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    cancel.with(|a| -> u64 { a.load(.SeqCst) }) != 0u64
+}
+
+priv fn run_capture(
+    program: str,
+    move args: Vec<str>,
+    timeout_ns: u64,
+    cancel: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> Option<std.sys.Output> needs { std.sys.Process } {
     let cmd = std.sys.Command {
         program: program.clone()
         args: move args
@@ -238,13 +243,75 @@ priv fn run_capture(program: str, move args: Vec<str>, timeout_ns: u64) -> Optio
     let opts = std.sys.SpawnOptions.piped()
     opts.stdin = .Null
     opts.stderr = .Null
-    let child = std.sys.spawn_io(cmd, opts) catch {
+    let c = std.sys.spawn_io(cmd, opts) catch {
         std.sys.IoError { .. } => return .None
     }
-    let out = child.close() catch {
+    let bytes = std.bytes.Bytes.new()
+    let slices = timeout_ns / 5_000_000u64 + 1u64
+    let slice = 0u64
+    let status_opt: Option<std.sys.Exit> = .None
+    while status_opt is .None {
+        if cancel_requested(cancel) {
+            std.sys.IoChild.abort(move c)
+            return .None
+        }
+        if slice >= slices {
+            std.sys.IoChild.abort(move c)
+            return .None
+        }
+        slice += 1u64
+        let failed = false
+        try {
+            let _ = c.read_stdout_within(mut bytes, 5_000_000u64)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .TimedOut) {
+                    failed = true
+                }
+            }
+        }
+        if failed {
+            std.sys.IoChild.abort(move c)
+            return .None
+        }
+        let exited: Option<std.sys.Exit> = try {
+            std.sys.IoChild.try_wait(mut c)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.IoChild.abort(move c)
+                return .None
+            }
+        }
+        if exited is .Some(exit) {
+            status_opt = .Some(exit)
+        }
+    }
+    let draining = true
+    let drain_slice = 0u64
+    while draining {
+        if cancel_requested(cancel) || drain_slice >= 200u64 {
+            std.sys.IoChild.abort(move c)
+            return .None
+        }
+        drain_slice += 1u64
+        let got = 0u64
+        let stop = false
+        try {
+            got = c.read_stdout_within(mut bytes, 1_000_000u64)?
+        } catch {
+            std.sys.IoError { .. } => stop = true
+        }
+        if stop || got == 0u64 {
+            draining = false
+        }
+    }
+    let reaped = std.sys.IoChild.close(move c) catch {
         std.sys.IoError { .. } => return .None
     }
-    .Some(out)
+    let _ = reaped.elapsed_ms
+    let .Some(status) = status_opt else { return .None }
+    let stdout = std.text.from_utf8_lossy(bytes.view_of())
+    .Some(std.sys.Output { status, stdout, stderr: "" })
 }
 
 priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
@@ -266,7 +333,7 @@ priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
     (st.mode & 0o111u16) != 0u16
 }
 
-priv fn find_engine(engine: EngineKind, path: str, timeout_ns: u64) -> EngineSearch needs { std.sys.Fs, std.sys.Process } {
+priv fn find_engine(engine: EngineKind, path: str, timeout_ns: u64, cancel: std.sync.Shared<std.sync.Atomic<u64>>) -> EngineSearch needs { std.sys.Fs, std.sys.Process } {
     let exe = executable_name(engine)
     let old_version: Option<EngineVersion> = .None
     for dir in path_entries(path) {
@@ -275,7 +342,7 @@ priv fn find_engine(engine: EngineKind, path: str, timeout_ns: u64) -> EngineSea
             continue
         }
         let args: Vec<str> = ["--version"]
-        let out_opt = run_capture(candidate, move args, timeout_ns)
+        let out_opt = run_capture(candidate, move args, timeout_ns, cancel)
         let .Some(out) = out_opt else { continue }
         if !exit_success(out.status) {
             continue
@@ -325,7 +392,7 @@ priv fn launch_failure_message(choice: EngineChoice, too_old: Option<EngineVersi
     }
 }
 
-priv fn resolve_launch_within(manifest: ExtensionManifest, path: str, timeout_ns: u64) -> LaunchSpec needs { std.sys.Fs, std.sys.Process } fails { LaunchError } {
+priv fn resolve_launch_within(manifest: ExtensionManifest, path: str, timeout_ns: u64, cancel: std.sync.Shared<std.sync.Atomic<u64>>) -> LaunchSpec needs { std.sys.Fs, std.sys.Process } fails { LaunchError } {
     let entry_path = std.path.join(manifest.dir, manifest.entry)
     match manifest.runtime {
         .Lua => {
@@ -344,7 +411,7 @@ priv fn resolve_launch_within(manifest: ExtensionManifest, path: str, timeout_ns
         .TypeScript => {
             let too_old: Option<EngineVersion> = .None
             for engine in engine_order(manifest.engine) {
-                match find_engine(engine, path, timeout_ns) {
+                match find_engine(engine, path, timeout_ns, cancel) {
                     .Found { program } => return ts_launch_spec(engine, program, entry_path, manifest, path)
                     .TooOld { version } => {
                         if too_old.is_none() {
@@ -360,21 +427,33 @@ priv fn resolve_launch_within(manifest: ExtensionManifest, path: str, timeout_ns
 }
 
 pub fn resolve_launch(manifest: ExtensionManifest, path: str) -> LaunchSpec needs { std.sys.Fs, std.sys.Process } fails { LaunchError } {
-    resolve_launch_within(manifest, path, ENGINE_PROBE_TIMEOUT_NS)?
+    let cancel: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic<u64>(move cancel)
+    resolve_launch_within(manifest, path, ENGINE_PROBE_TIMEOUT_NS, cancel)?
 }
 
-pub fn discover_path_with(shell: Option<str>, env_path: Option<str>, home: str, user: str) -> str needs { std.sys.Fs, std.sys.Process } {
-    discover_path_with_timeout(ENGINE_PROBE_TIMEOUT_NS, shell, env_path, home, user)
+pub fn resolve_launch_with_cancel(
+    manifest: ExtensionManifest,
+    path: str,
+    cancel: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> LaunchSpec needs { std.sys.Fs, std.sys.Process } fails { LaunchError } {
+    resolve_launch_within(manifest, path, ENGINE_PROBE_TIMEOUT_NS, cancel)?
 }
 
-priv fn discover_path_with_timeout(
-    timeout_ns: u64,
-    shell_in: Option<str>,
-    env_path_in: Option<str>,
-    home: str,
-    user: str,
-) -> str needs { std.sys.Fs, std.sys.Process } {
-    let shell = choose_shell(shell_in)
+pub struct ShellEnv {
+    pub shell: Option<str>
+    pub path: Option<str>
+    pub home: str
+    pub user: str
+    pub cancel: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+pub fn ShellEnv.close(move env: ShellEnv) {
+    std.sync.Shared.release_atomic<u64>(move env.cancel)
+}
+
+pub fn discover_path(env: ShellEnv, timeout_ns: u64) -> str needs { std.sys.Fs, std.sys.Process } {
+    let shell = choose_shell(env.shell)
     let shell_exists_opt: Option<bool> = try {
         .Some(std.sys.Fs.exists(shell)?)
     } catch {
@@ -384,7 +463,7 @@ priv fn discover_path_with_timeout(
     let probe = "printf '%s' '${RUNTIME_PATH_BEGIN}'; printenv PATH; printf '%s' '${RUNTIME_PATH_END}'"
     let out_opt: Option<std.sys.Output> = if shell_exists {
         let args: Vec<str> = ["-ilc", probe]
-        run_capture(shell, move args, timeout_ns)
+        run_capture(shell, move args, timeout_ns, env.cancel)
     } else {
         .None
     }
@@ -392,7 +471,7 @@ priv fn discover_path_with_timeout(
         .Some(out) => extract_between_markers(out.stdout, RUNTIME_PATH_BEGIN, RUNTIME_PATH_END)
         .None => .None
     }
-    let fallback: str = match env_path_in {
+    let fallback: str = match env.path {
         .Some(p) => p.clone()
         .None => ""
     }
@@ -404,15 +483,5 @@ priv fn discover_path_with_timeout(
         }
         .None => fallback
     }
-    merge_path(raw_path, home, user)
-}
-
-priv fn discover_path_within(timeout_ns: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    discover_path_with_timeout(
-        timeout_ns,
-        std.sys.Env.var("SHELL"),
-        std.sys.Env.var("PATH"),
-        std.sys.Env.var("HOME") ?? "",
-        std.sys.Env.var("USER") ?? "",
-    )
+    merge_path(raw_path, env.home, env.user)
 }
