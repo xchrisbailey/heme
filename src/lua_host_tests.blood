@@ -38,10 +38,22 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(data)))
             self.end_headers()
             self.wfile.write(data)
+        elif self.path.startswith('/path'):
+            data = self.path.encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
         else:
             self.send_response(404)
             self.send_header('Content-Length', '0')
             self.end_headers()
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/plain')
+        self.send_header('X-Final', 'yes')
+        self.send_header('Content-Length', '5')
+        self.end_headers()
     def do_POST(self):
         data = self.body()
         if self.path == '/echo':
@@ -171,7 +183,7 @@ test "lua host initializes, runs every callback, and encodes empty arrays" {
         defer { tmp.close_quiet() }
         let dir = test_extension(tmp.path())
         let source = """
-assert(heme.settings().token == "abc" and heme.data_dir() == "/data/demo")
+assert(type(heme.settings) == "table" and heme.settings.token == "abc" and heme.data_dir == "/data/demo" and heme.cache_dir == "/cache/demo")
 function open(command, query)
   return { view = { type = "list", placeholder = command, empty = query, items = {} }, effects = {} }
 end
@@ -182,11 +194,7 @@ function action(command, action, item)
   return { view = { type = "detail", markdown = command .. "|" .. action .. "|" .. tostring(item), metadata = {}, actions = {} }, effects = { { type = "copy", text = "copied" } } }
 end
 function submit(command, form, values)
-  local parts = {}
-  for i = 1, #values do
-    parts[#parts + 1] = values[i].id .. "=" .. tostring(values[i].value)
-  end
-  return { view = { type = "detail", markdown = command .. "|" .. form .. "|" .. table.concat(parts, ",") } }
+  return { view = { type = "detail", markdown = command .. "|" .. form .. "|title=" .. tostring(values.title) .. ",private=" .. tostring(values.private) } }
 end
 """
         write_extension(dir, source)?
@@ -236,9 +244,42 @@ end
         let no_item_raw = reply_raw(no_item_lines, 5i64)
         assert detail_markdown(no_item_raw)? == "search|go|nil"
 
-        let submit_lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"submit\",\"params\":{\"command\":\"new\",\"form\":\"issue\",\"values\":[{\"id\":\"title\",\"value\":\"Fix login\"},{\"id\":\"private\",\"value\":false}]},\"id\":6}")
+        let submit_lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"submit\",\"params\":{\"command\":\"new\",\"form\":\"issue\",\"values\":{\"title\":\"Fix login\",\"private\":false}},\"id\":6}")
         let submit_raw = reply_raw(submit_lines, 6i64)
         assert detail_markdown(submit_raw)? == "new|issue|title=Fix login,private=false"
+    }
+}
+
+test "lua host allows action and submit to return nothing and requires returns from open and query" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-lua-noreturn-")?
+        defer { tmp.close_quiet() }
+        let dir = test_extension(tmp.path())
+        write_extension(dir, """
+function open()
+end
+function query()
+end
+function action()
+end
+function submit()
+end
+""")?
+        let host = LuaHost.open(dir)?
+        init_ok(mut host)
+        let open_lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"open\",\"params\":{\"command\":\"c\",\"query\":\"q\"},\"id\":2}")
+        let open_msg = error_message(open_lines, 2i64)
+        assert open_msg.contains("table") && open_msg.contains("return")
+        let query_lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"query\",\"params\":{\"command\":\"c\",\"text\":\"t\"},\"id\":3}")
+        let query_msg = error_message(query_lines, 3i64)
+        assert query_msg.contains("table") && query_msg.contains("return")
+        let action_lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"action\",\"params\":{\"command\":\"c\",\"action\":\"a\"},\"id\":4}")
+        let action_raw = reply_raw(action_lines, 4i64)
+        assert action_raw == "{}"
+        let action_reply = decode_reply(action_raw)?
+        assert action_reply.view is .None && action_reply.effects.is_empty()
+        let submit_lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"submit\",\"params\":{\"command\":\"c\",\"form\":\"f\",\"values\":{}},\"id\":5}")
+        assert reply_raw(submit_lines, 5i64) == "{}"
     }
 }
 
@@ -381,8 +422,10 @@ function open()
   assert(d.a == 1 and d.b == nil and d.c[1] == 10 and d.c[2] == nil and d.c[3] == 30)
   local round = heme.json_decode(heme.json_encode({ s = "h\\195\\169llo\\n" }))
   assert(round.s == "h\\195\\169llo\\n")
-  local ok8 = pcall(heme.json_decode, "{bad")
-  assert(not ok8)
+  local badval, badmsg = heme.json_decode("{bad")
+  assert(badval == nil and badmsg ~= nil)
+  local ok_misuse = pcall(heme.json_decode, 42)
+  assert(not ok_misuse)
   return { view = { type = "detail", markdown = "ok" } }
 end
 function query()
@@ -438,9 +481,9 @@ function open()
   assert(heme.env("HEME_SURELY_MISSING_VAR_12345") == nil)
   assert(type(heme.env("PATH")) == "string")
   assert(type(heme.now()) == "number" and heme.now() > 1000000000)
-  assert(heme.settings().token == "abc")
-  assert(heme.data_dir() == "/data/demo")
-  assert(heme.cache_dir() == "/cache/demo")
+  assert(heme.settings.token == "abc")
+  assert(heme.data_dir == "/data/demo")
+  assert(heme.cache_dir == "/cache/demo")
   return { view = { type = "detail", markdown = "ok" } }
 end
 """
@@ -486,8 +529,19 @@ function open()
   assert(r8 ~= nil and r8.status == 0 and r8.stderr == "err")
   local r9 = heme.run { cmd = "/bin/dd", args = { "if=/dev/zero", "bs=65536", "count=140" } }
   assert(r9 ~= nil and r9.status == 0 and #r9.stdout == 8 * 1024 * 1024, tostring(r9 and #r9.stdout))
-  local r10, err10 = heme.run { }
-  assert(r10 == nil and err10 ~= nil)
+  local ok10 = pcall(heme.run, { })
+  assert(not ok10)
+  local ok11 = pcall(heme.run, "ls")
+  assert(not ok11)
+  local ok12 = pcall(heme.run, { cmd = "/bin/echo", args = "nope" })
+  assert(not ok12)
+  local ok13 = pcall(heme.run, { cmd = "/bin/echo", timeout = -1 })
+  assert(not ok13)
+  local big = string.rep("x", 1100000)
+  local t1 = heme.now()
+  local r11, err11 = heme.run { cmd = "/bin/sleep", args = { "30" }, stdin = big, timeout = 0.2 }
+  assert(r11 == nil and err11 ~= nil)
+  assert(heme.now() - t1 < 2)
   return { view = { type = "detail", markdown = "ok" } }
 end
 """)?
@@ -553,6 +607,10 @@ function open()
   assert(not ok2)
   local ok3 = pcall(heme.http, { url = base .. "/echo", method = "POST", body = "a" .. string.char(0) .. "b" })
   assert(not ok3)
+  local glob = heme.http { url = base .. "/path?q={a}[1]" }
+  assert(glob ~= nil and glob.status == 200 and glob.body == "/path?q={a}[1]", tostring(glob and glob.body))
+  local head = heme.http { url = base .. "/final", method = "HEAD" }
+  assert(head ~= nil and head.status == 200 and head.headers["x-final"] == "yes" and head.body == "", heme.json_encode(head or {}))
   local slow, slow_err = heme.http { url = base .. "/slow", timeout = 0.2 }
   assert(slow == nil and slow_err ~= nil)
   local large = heme.http { url = base .. "/large" }
@@ -610,8 +668,13 @@ end
         init_ok(mut host)
         let bad = send(mut host, "not json")
         assert bad.is_empty()
+        let secret_bad = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"open\",\"params\":{\"password\":\"hunter2\"")
+        assert secret_bad.is_empty()
         let err_text = std.sys.Stdio.Capture.stderr_text()?
         assert err_text.contains("invalid JSON")
+        assert err_text.contains("bytes")
+        assert !err_text.contains("hunter2")
+        assert !err_text.contains("not json")
 
         let unknown = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"nope\",\"id\":5}")
         assert error_code(unknown[0])? == -32601i64

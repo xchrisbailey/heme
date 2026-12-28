@@ -1,0 +1,221 @@
+namespace heme
+
+pub const LUA_JSON_MAX_DEPTH: u64 = 64u64
+
+pub struct JsonFailure {
+    pub message: str
+}
+
+priv fn json_fail(message: str) -> JsonFailure {
+    JsonFailure { message: message.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// JSON encoding/decoding between Lua values and JSON
+// ---------------------------------------------------------------------------
+
+priv fn json_label(path: str) -> str {
+    if path.is_empty() { "$" } else { path.clone() }
+}
+
+priv fn json_field_path(path: str, key: str) -> str {
+    if path.is_empty() { key.clone() } else { "${path}.${key}" }
+}
+
+priv fn json_index_path(path: str, index: u64) -> str {
+    "${path}[${index}]"
+}
+
+priv fn json_empty_array_key(key: str) -> bool {
+    key == "items"
+        || key == "actions"
+        || key == "effects"
+        || key == "keywords"
+        || key == "metadata"
+        || key == "fields"
+        || key == "options"
+}
+
+priv fn lua_json_write_number(mut out: std.bytes.Bytes, x: f64, path: str) fails { JsonFailure } {
+    if !std.f64.is_finite(x) {
+        fail json_fail("number at ${json_label(path)} is not finite")
+    }
+    if std.f64.trunc(x) == x && x >= -9223372036854775808.0 && x < 9223372036854775808.0 {
+        out.push_i64(x.to_i64())
+        return
+    }
+    let scratch: [u8; 32] = [0u8; 32]
+    let at = 0u64
+    std.json.put_f64(mut scratch, mut at, x)
+    out.push_bytes(scratch[0u64..at])
+}
+
+priv fn lua_json_write(mut out: std.bytes.Bytes, value: lua.Value, path: str, empty_array: bool, depth: u64) fails { JsonFailure } {
+    if value is .Nil {
+        out.push_str("null")
+        return
+    }
+    if value is .Bool(b) {
+        if b { out.push_str("true") } else { out.push_str("false") }
+        return
+    }
+    if value is .Num(x) {
+        lua_json_write_number(mut out, x, path)?
+        return
+    }
+    if value is .Function {
+        fail json_fail("cannot encode a function at ${json_label(path)}")
+    }
+    if value is .Str(bs) {
+        let text = std.text.from_utf8_lossy(bs)
+        std.json.push_str(mut out, text)
+        return
+    }
+    if value is .Table(entries) {
+        if depth > LUA_JSON_MAX_DEPTH {
+            fail json_fail("table at ${json_label(path)} is nested deeper than ${LUA_JSON_MAX_DEPTH} levels")
+        }
+        let count = entries.len()
+        if count == 0u64 {
+            if empty_array { out.push_str("[]") } else { out.push_str("{}") }
+            return
+        }
+        let string_count = 0u64
+        let int_count = 0u64
+        let max_key = 0i64
+        for entry in entries {
+            if entry.key is .Str(_) {
+                string_count += 1u64
+            } else if entry.key is .Num(_) {
+                match lua.Value.as_i64(entry.key) {
+                    .Some(k) => {
+                        if k < 1i64 {
+                            fail json_fail("table at ${json_label(path)} has key ${k}; array keys must start at 1")
+                        }
+                        int_count += 1u64
+                        if k > max_key { max_key = k }
+                    }
+                    .None => fail json_fail("table at ${json_label(path)} has a non-integer numeric key")
+                }
+            } else {
+                fail json_fail("table at ${json_label(path)} has a ${lua.Value.type_name(entry.key)} key")
+            }
+        }
+        if string_count > 0u64 && int_count > 0u64 {
+            fail json_fail("table at ${json_label(path)} mixes array and object keys")
+        }
+        if string_count > 0u64 && string_count == count {
+            out.push_byte('{')
+            let first = true
+            for entry in entries {
+                let key_opt = lua.Value.as_bytes_view(entry.key)
+                let key = match key_opt {
+                    .Some(bytes) => std.text.from_utf8_lossy(bytes)
+                    .None => ""
+                }
+                if !first { out.push_byte(',') }
+                first = false
+                std.json.push_str(mut out, key)
+                out.push_byte(':')
+                let child_path = json_field_path(path, key)
+                lua_json_write(mut out, entry.value, child_path, json_empty_array_key(key), depth + 1u64)?
+            }
+            out.push_byte('}')
+            return
+        }
+        if int_count == count && max_key.to_u64() == count {
+            let order: Vec<u64> = Vec.filled(count, std.u64.MAX)
+            let entry_index = 0u64
+            for entry in entries {
+                match lua.Value.as_i64(entry.key) {
+                    .Some(k) => {
+                        let pos = (k - 1i64).to_u64()
+                        if order[pos] != std.u64.MAX {
+                            fail json_fail("table at ${json_label(path)} has duplicate key ${k}")
+                        }
+                        order[pos] = entry_index
+                    }
+                    .None => fail json_fail("table at ${json_label(path)} has a non-integer numeric key")
+                }
+                entry_index += 1u64
+            }
+            out.push_byte('[')
+            for i in 0..count {
+                if i > 0u64 { out.push_byte(',') }
+                let pos = order[i]
+                let .Some(entry) = entries.get_view(pos) else {
+                    fail json_fail("table at ${json_label(path)} is not a sequence of consecutive integers starting at 1")
+                }
+                let child_path = json_index_path(path, i + 1u64)
+                lua_json_write(mut out, entry.value, child_path, false, depth + 1u64)?
+            }
+            out.push_byte(']')
+            return
+        }
+        fail json_fail("table at ${json_label(path)} is not a sequence of consecutive integers starting at 1")
+    }
+}
+
+pub fn lua_value_to_json(value: lua.Value) -> str fails { JsonFailure } {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    lua_json_write(mut out, value, "", false, 0u64)?
+    std.bytes.Bytes.to_str(out) catch {
+        std.Malformed { .. } => fail json_fail("encoded JSON is not valid UTF-8")
+    }
+}
+
+pub fn json_to_lua_value(value: std.json.Value, path: str, depth: u64) -> lua.Value fails { JsonFailure } {
+    // JSON null is omitted from objects (reads as nil) and leaves a hole in arrays at its
+    // original index; remaining array entries keep their 1-based JSON positions.
+    if value is .Null {
+        return .Nil
+    }
+    if value is .Bool { value: b } {
+        return .Bool(b)
+    }
+    if value is .Number { .. } {
+        match value.as_f64() {
+            .Some(x) => return .Num(x)
+            .None => fail json_fail("number at ${json_label(path)} is out of range")
+        }
+    }
+    if value is .Str { value: s } {
+        return .Str(std.bytes.of_str(s))
+    }
+    if depth > LUA_JSON_MAX_DEPTH {
+        fail json_fail("JSON is nested deeper than ${LUA_JSON_MAX_DEPTH} levels at ${json_label(path)}")
+    }
+    if value is .List { items } {
+        let view = std.buf.view_of(items)
+        let entries: Vec<lua.Entry> = []
+        for i in 0..view.len() {
+            let child = json_to_lua_value(view[i], json_index_path(path, i + 1u64), depth + 1u64)?
+            if !(child is .Nil) {
+                entries.push(lua.Entry {
+                    key: lua.Value.from_i64((i + 1u64).to_i64())
+                    value: child
+                })
+            }
+        }
+        return .Table(move entries)
+    }
+    if value is .Object { keys, values } {
+        let key_view = std.buf.view_of(keys)
+        let value_view = std.buf.view_of(values)
+        let entries: Vec<lua.Entry> = []
+        let count = std.num.min(key_view.len(), value_view.len())
+        for i in 0..count {
+            let key = key_view[i].clone()
+            let child = json_to_lua_value(value_view[i], json_field_path(path, key), depth + 1u64)?
+            if !(child is .Nil) {
+                entries.push(lua.Entry {
+                    key: .Str(std.bytes.of_str(key))
+                    value: child
+                })
+            }
+        }
+        return .Table(move entries)
+    }
+    .Nil
+}
+

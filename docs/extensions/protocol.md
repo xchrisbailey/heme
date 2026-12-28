@@ -18,7 +18,7 @@ stdout is only for protocol lines. An extension writes diagnostics to stderr. St
 | `cancel` (notification) | `id` | none |
 | `shutdown` (notification) | none | none |
 
-`settings` is a JSON object from the extension's config. A `submit` value is an object with `id` and `value`; `value` is a string, or a boolean for a checkbox.
+`settings` is a JSON object from the extension's config. `submit` values is a JSON object keyed by field id; values are strings, or booleans for checkboxes.
 
 ```json
 {"jsonrpc":"2.0","method":"initialize","params":{"api":1,"heme_version":"0.2.1","extension_id":"github-prs","settings":{"token":"abc"},"data_dir":"/Users/you/Library/Application Support/heme/extension-data/github-prs","cache_dir":"/Users/you/Library/Caches/heme/extensions/github-prs","appearance":"dark"},"id":1}
@@ -37,7 +37,7 @@ stdout is only for protocol lines. An extension writes diagnostics to stderr. St
 ```
 
 ```json
-{"jsonrpc":"2.0","method":"submit","params":{"command":"new-issue","form":"issue","values":[{"id":"title","value":"Fix login"},{"id":"private","value":false}]},"id":5}
+{"jsonrpc":"2.0","method":"submit","params":{"command":"new-issue","form":"issue","values":{"title":"Fix login","private":false}},"id":5}
 ```
 
 ```json
@@ -107,8 +107,6 @@ An unknown view, field, effect or tone type is an error. Decoding errors name th
 | `action`, `submit` timeout | 60 s |
 | Idle shutdown | 5 minutes |
 
-## Lua host notes
+## Lua host
 
-Heme runs `runtime = "lua"` extensions with its built-in Lua 5.1 host (`heme --extension-host lua <folder>`). The Lua interpreter is sandboxed: `require`, `io`, `os`, `coroutine`, `debug`, `package`, `load`, `loadstring`, `dofile` and `loadfile` are not available. Errors do not include file or line numbers; `error("message")` and runtime errors report the message plus the entry file name (for example `main.lua: message`).
-
-Host functions live in the `heme` table: `run`, `http`, `read_file`, `write_file`, `list_dir`, `json_encode`, `json_decode`, `env`, `now`, `log`, `settings`, `data_dir` and `cache_dir`. `print` and `heme.log` write to stderr, never stdout. `heme.http` accepts only `http` and `https`, follows at most 5 redirects, returns response header names in lowercase, and fails with `nil, message` on transport errors. `heme.json_decode` maps JSON `null` in objects to `nil` (the key is omitted); in arrays it leaves a hole at that index. Each callback runs with limits of 50,000,000 steps and 64 MiB.
+Extensions with `runtime = "lua"` run under Heme's built-in Lua host, which speaks this protocol on stdin and stdout. See [lua.md](lua.md) for the `heme` functions, limits and Lua notes.

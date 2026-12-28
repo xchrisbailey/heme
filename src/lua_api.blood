@@ -1,0 +1,828 @@
+namespace heme
+
+pub const LUA_MAX_FILE_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+pub const LUA_MAX_CAPTURE_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+pub const LUA_DEFAULT_TIMEOUT_S: f64 = 30.0
+
+priv struct HostArgError {
+    pub message: str
+}
+
+priv struct RunRequest {
+    cmd: str
+    args: Vec<str>
+    stdin: Vec<u8>
+    timeout_ns: u64
+}
+
+priv struct HttpHeader {
+    name: Vec<u8>
+    value: Vec<u8>
+}
+
+priv struct HttpRequest {
+    url: str
+    method: Option<str>
+    headers: Vec<HttpHeader>
+    body: Option<Vec<u8>>
+    timeout_ns: u64
+}
+
+priv struct HttpMeta {
+    status: i64
+    headers: Vec<(str, str)>
+}
+
+priv struct ChildRun {
+    ok: bool
+    timed_out: bool
+    status: i64
+    stdout: std.bytes.Bytes
+    stderr: std.bytes.Bytes
+    error: str
+}
+
+priv fn host_arg(message: str) -> HostArgError {
+    HostArgError { message: message.clone() }
+}
+
+priv fn bytes_clone(data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    out.push_bytes(data)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------------------------------------------------------------------------
+// Child process capture (heme.run and heme.http)
+// ---------------------------------------------------------------------------
+
+priv fn exit_status_value(exit: std.sys.Exit) -> i64 {
+    match exit {
+        .Code { code } => code.to_i64()
+        .Signal { number } => 128i64 + number.to_i64()
+        .Unknown => -1i64
+    }
+}
+
+priv fn append_capture_capped(mut captured: std.bytes.Bytes, chunk: [u8]) {
+    if captured.len() >= LUA_MAX_CAPTURE_BYTES {
+        return
+    }
+    let room = LUA_MAX_CAPTURE_BYTES - captured.len()
+    let take = std.num.min<u64>(room, chunk.len())
+    if take > 0u64 {
+        captured.push_bytes(chunk[0u64..take])
+    }
+}
+
+priv fn timeout_error(timeout_ns: u64) -> str {
+    "timed out after ${timeout_ns / 1_000_000_000u64}s"
+}
+
+priv fn run_child_process(
+    program: str,
+    args: Vec<str>,
+    stdin_data: [u8],
+    timeout_ns: u64,
+) -> ChildRun needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let cmd = std.sys.command(program)
+    for arg in args {
+        cmd.args.push(arg.clone())
+    }
+    cmd.timeout_ns = timeout_ns
+    let opts = std.sys.SpawnOptions.piped()
+    let start_ns = std.sys.Clock.now()
+    let child = try {
+        std.sys.spawn_io(cmd, opts)?
+    } catch {
+        std.sys.IoError { .. } => return ChildRun {
+            ok: false
+            timed_out: false
+            status: -1i64
+            stdout: std.bytes.Bytes.new()
+            stderr: std.bytes.Bytes.new()
+            error: "could not start ${program}"
+        }
+    }
+    let c = child
+    let timed_out = false
+    if stdin_data.len() > 0u64 {
+        let write_timeout = false
+        try {
+            std.sys.IoChild.write_all(mut c, stdin_data)?
+        } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => write_timeout = true
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("heme: child closed stdin before reading all input")
+        }
+        if write_timeout {
+            timed_out = true
+        }
+    }
+    if timed_out {
+        std.sys.IoChild.abort(move c)
+        return ChildRun {
+            ok: false
+            timed_out: true
+            status: -1i64
+            stdout: std.bytes.Bytes.new()
+            stderr: std.bytes.Bytes.new()
+            error: timeout_error(timeout_ns)
+        }
+    }
+    std.sys.IoChild.close_stdin(mut c)
+    let stdout = std.bytes.Bytes.with_capacity(1024u64)
+    let stderr = std.bytes.Bytes.with_capacity(1024u64)
+    let chunk = std.bytes.Bytes.with_capacity(65_536u64)
+    let out_eof = false
+    let err_eof = false
+    let read_failed = false
+    let poll_ns = 5_000_000u64
+    let timed_out_reading = false
+    while !out_eof || !err_eof {
+        let now = std.sys.Clock.now()
+        if now >= start_ns && now - start_ns >= timeout_ns {
+            timed_out_reading = true
+            break
+        }
+        let made_progress = false
+        if !out_eof {
+            chunk.clear()
+            let got: Option<u64> = try {
+                .Some(std.sys.IoChild.read_stdout_within(mut c, mut chunk, poll_ns)?)
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => .None
+                std.sys.IoError { .. } => {
+                    read_failed = true
+                    .None
+                }
+            }
+            if read_failed {
+                break
+            }
+            match got {
+                .Some(n) => {
+                    if n == 0u64 {
+                        out_eof = true
+                    } else {
+                        append_capture_capped(mut stdout, chunk.view_of())
+                        made_progress = true
+                    }
+                }
+                .None => ()
+            }
+        }
+        if !err_eof && !read_failed {
+            let second_wait = if made_progress { 0u64 } else { poll_ns }
+            chunk.clear()
+            let got: Option<u64> = try {
+                .Some(std.sys.IoChild.read_stderr_within(mut c, mut chunk, second_wait)?)
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => .None
+                std.sys.IoError { .. } => {
+                    read_failed = true
+                    .None
+                }
+            }
+            if read_failed {
+                break
+            }
+            match got {
+                .Some(n) => {
+                    if n == 0u64 {
+                        err_eof = true
+                    } else {
+                        append_capture_capped(mut stderr, chunk.view_of())
+                    }
+                }
+                .None => ()
+            }
+        }
+    }
+    if timed_out_reading {
+        std.sys.IoChild.abort(move c)
+        return ChildRun {
+            ok: false
+            timed_out: true
+            status: -1i64
+            stdout: std.bytes.Bytes.new()
+            stderr: std.bytes.Bytes.new()
+            error: timeout_error(timeout_ns)
+        }
+    }
+    if read_failed {
+        std.sys.IoChild.abort(move c)
+        return ChildRun {
+            ok: false
+            timed_out: false
+            status: -1i64
+            stdout: std.bytes.Bytes.new()
+            stderr: std.bytes.Bytes.new()
+            error: "could not read ${program} output"
+        }
+    }
+    let exit_res: Result<std.sys.Exit, std.sys.IoError> = try {
+        std.sys.IoChild.close_exit(move c)?
+    }
+    match exit_res {
+        .Ok(exit) => ChildRun {
+            ok: true
+            timed_out: false
+            status: exit_status_value(exit)
+            stdout
+            stderr
+            error: ""
+        }
+        .Err(err) => if err.kind is .TimedOut {
+            ChildRun {
+                ok: false
+                timed_out: true
+                status: -1i64
+                stdout: std.bytes.Bytes.new()
+                stderr: std.bytes.Bytes.new()
+                error: timeout_error(timeout_ns)
+            }
+        } else {
+            ChildRun {
+                ok: false
+                timed_out: false
+                status: -1i64
+                stdout: std.bytes.Bytes.new()
+                stderr: std.bytes.Bytes.new()
+                error: "could not wait for ${program}"
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lua host functions
+// ---------------------------------------------------------------------------
+
+priv fn opt_field_str(table: lua.Value, key: str, what: str) -> Option<str> fails { HostArgError } {
+    match lua.Value.get_view(table, key) {
+        .None => .None
+        .Some(v) => match lua.Value.to_str(v) {
+            .Some(s) => .Some(s)
+            .None => fail host_arg("${what}.${key} must be a string")
+        }
+    }
+}
+
+priv fn opt_field_bytes(table: lua.Value, key: str, what: str) -> Option<Vec<u8>> fails { HostArgError } {
+    match lua.Value.get_view(table, key) {
+        .None => .None
+        .Some(v) => match lua.Value.as_bytes_view(v) {
+            .Some(bs) => .Some(bytes_clone(bs))
+            .None => fail host_arg("${what}.${key} must be a string")
+        }
+    }
+}
+
+priv fn field_timeout_ns(table: lua.Value, what: str) -> u64 fails { HostArgError } {
+    match lua.Value.get_view(table, "timeout") {
+        .None => (LUA_DEFAULT_TIMEOUT_S * 1_000_000_000.0).to_u64()
+        .Some(v) => match lua.Value.as_num(v) {
+            .Some(x) => {
+                if !std.f64.is_finite(x) || x <= 0.0 {
+                    fail host_arg("${what}.timeout must be a positive number")
+                }
+                let seconds = x
+                let max_seconds = 18_446_744_073.0
+                if seconds >= max_seconds {
+                    std.u64.MAX
+                } else {
+                    let ns = (seconds * 1_000_000_000.0).to_u64()
+                    if ns == 0u64 { 1u64 } else { ns }
+                }
+            }
+            .None => fail host_arg("${what}.timeout must be a number")
+        }
+    }
+}
+
+priv fn parse_string_array(value: lua.Value, path: str) -> Vec<str> fails { HostArgError } {
+    let entries = match value {
+        .Table(entries) => entries
+        _ => fail host_arg("${path} must be an array of strings")
+    }
+    let count = entries.len()
+    if count == 0u64 {
+        return []
+    }
+    let order: Vec<u64> = Vec.filled(count, std.u64.MAX)
+    let index = 0u64
+    for entry in entries {
+        match lua.Value.as_i64(entry.key) {
+            .Some(k) => {
+                if k < 1i64 || k.to_u64() > count {
+                    fail host_arg("${path} must be an array of strings")
+                }
+                let pos = (k - 1i64).to_u64()
+                if order[pos] != std.u64.MAX {
+                    fail host_arg("${path} must be an array of strings")
+                }
+                order[pos] = index
+            }
+            .None => fail host_arg("${path} must be an array of strings")
+        }
+        index += 1u64
+    }
+    let out: Vec<str> = Vec.with_capacity(count)
+    for i in 0..count {
+        let .Some(entry) = entries.get_view(order[i]) else {
+            fail host_arg("${path} must be an array of strings")
+        }
+        match lua.Value.to_str(entry.value) {
+            .Some(s) => out.push(s)
+            .None => fail host_arg("${path} must be an array of strings")
+        }
+    }
+    out
+}
+
+priv fn parse_run_request(args: [lua.Value]) -> RunRequest fails { HostArgError } {
+    if args.is_empty() {
+        fail host_arg("heme.run expects a table of options")
+    }
+    if !(args[0] is .Table(_)) {
+        fail host_arg("heme.run expects a table of options")
+    }
+    let table = args[0]
+    let cmd = match opt_field_str(table, "cmd", "heme.run")? {
+        .Some(s) => s
+        .None => fail host_arg("heme.run.cmd is required")
+    }
+    if cmd.is_empty() {
+        fail host_arg("heme.run.cmd must not be empty")
+    }
+    let arg_list: Vec<str> = match lua.Value.get_view(table, "args") {
+        .None => []
+        .Some(v) => parse_string_array(v, "heme.run.args")?
+    }
+    let stdin_data: Vec<u8> = opt_field_bytes(table, "stdin", "heme.run")? ?? []
+    let timeout_ns = field_timeout_ns(table, "heme.run")?
+    RunRequest { cmd, args: arg_list, stdin: stdin_data, timeout_ns }
+}
+
+priv fn failure_pair(message: str) -> Vec<lua.Value> {
+    [.Nil, .Str(std.bytes.of_str(message))]
+}
+
+priv fn host_run(args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { lua.Error } {
+    let req = parse_run_request(args) catch {
+        HostArgError { message } => fail lua.Error.host(message)
+    }
+    let run = run_child_process(req.cmd, req.args, req.stdin.view_of(), req.timeout_ns)
+    if !run.ok {
+        return failure_pair(run.error)
+    }
+    let out = std.bytes.Bytes.into_vec(move run.stdout)
+    let err = std.bytes.Bytes.into_vec(move run.stderr)
+    let entries: Vec<lua.Entry> = [
+        lua.Entry { key: lua.Value.from_str("status"), value: .Num(run.status.to_f64()) },
+        lua.Entry { key: lua.Value.from_str("stdout"), value: .Str(out) },
+        lua.Entry { key: lua.Value.from_str("stderr"), value: .Str(err) },
+    ]
+    [.Table(move entries)]
+}
+
+priv fn parse_http_headers(table: lua.Value) -> Vec<HttpHeader> fails { HostArgError } {
+    let entries = match table {
+        .Table(entries) => entries
+        _ => fail host_arg("heme.http.headers must be a table")
+    }
+    let headers: Vec<HttpHeader> = []
+    for entry in entries {
+        let name_bytes = match lua.Value.as_bytes_view(entry.key) {
+            .Some(bs) => bytes_clone(bs)
+            .None => fail host_arg("heme.http header names must be strings")
+        }
+        let value_bytes = match lua.Value.as_bytes_view(entry.value) {
+            .Some(bs) => bytes_clone(bs)
+            .None => fail host_arg("heme.http header values must be strings")
+        }
+        if name_bytes.is_empty() {
+            fail host_arg("heme.http header name must not be empty")
+        }
+        for i in 0..name_bytes.len() {
+            let b = name_bytes[i]
+            let ok = b > 32u8 && b < 127u8 && b != 58u8
+            if !ok {
+                fail host_arg("heme.http header name contains an invalid character")
+            }
+        }
+        let display_name = std.text.from_utf8_lossy(name_bytes.view_of())
+        for i in 0..value_bytes.len() {
+            let b = value_bytes[i]
+            if b == 10u8 || b == 13u8 {
+                fail host_arg("heme.http header value for \"${display_name}\" contains a newline")
+            }
+            if b == 0u8 {
+                fail host_arg("heme.http header value for \"${display_name}\" contains a NUL byte")
+            }
+        }
+        headers.push(HttpHeader { name: name_bytes, value: value_bytes })
+    }
+    headers
+}
+
+priv fn parse_http_request(args: [lua.Value]) -> HttpRequest fails { HostArgError } {
+    if args.is_empty() {
+        fail host_arg("heme.http expects a table of options")
+    }
+    if !(args[0] is .Table(_)) {
+        fail host_arg("heme.http expects a table of options")
+    }
+    let table = args[0]
+    let url = match opt_field_str(table, "url", "heme.http")? {
+        .Some(s) => s
+        .None => fail host_arg("heme.http.url is required")
+    }
+    let lower_url = ascii_lower_str(url)
+    if !(lower_url.starts_with("http://") || lower_url.starts_with("https://")) {
+        fail host_arg("heme.http.url must use http or https")
+    }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b < 32u8 || b == 127u8 {
+            fail host_arg("heme.http.url contains a control character")
+        }
+    }
+    let method = opt_field_str(table, "method", "heme.http")?
+    if method is .Some(m) {
+        if m.is_empty() {
+            fail host_arg("heme.http.method must not be empty")
+        }
+        for i in 0..m.len() {
+            let b = m.byte(i)
+            if b <= 32u8 || b >= 127u8 {
+                fail host_arg("heme.http.method contains an invalid character")
+            }
+        }
+    }
+    let headers: Vec<HttpHeader> = match lua.Value.get_view(table, "headers") {
+        .None => []
+        .Some(v) => parse_http_headers(v)?
+    }
+    let body: Option<Vec<u8>> = match opt_field_bytes(table, "body", "heme.http")? {
+        .None => .None
+        .Some(bytes) => {
+            for i in 0..bytes.len() {
+                if bytes[i] == 0u8 {
+                    fail host_arg("heme.http.body must not contain a NUL byte")
+                }
+            }
+            .Some(bytes)
+        }
+    }
+    let timeout_ns = field_timeout_ns(table, "heme.http")?
+    HttpRequest { url, method, headers, body, timeout_ns }
+}
+
+priv fn quote_config_value(value: [u8]) -> Vec<u8> fails { HostArgError } {
+    let out = std.bytes.Bytes.with_capacity(value.len() + 16u64)
+    out.push_byte(34u8)
+    for i in 0..value.len() {
+        let b = value[i]
+        if b == 0u8 {
+            fail host_arg("curl option contains a NUL byte")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_curl_line(mut cfg: std.bytes.Bytes, name: str, value: [u8]) fails { HostArgError } {
+    cfg.push_str(name)
+    cfg.push_str(" = ")
+    let quoted = quote_config_value(value)?
+    cfg.push_bytes(quoted)
+    cfg.push_byte(10u8)
+}
+
+priv fn build_curl_config(req: HttpRequest, header_path: str) -> Vec<u8> fails { HostArgError } {
+    let cfg = std.bytes.Bytes.with_capacity(512u64)
+    cfg.push_str("silent\nshow-error\nlocation\ngloboff\nmax-redirs = \"5\"\nproto = \"=http,https\"\nproto-redir = \"=http,https\"\n")
+    let url_bytes = std.bytes.of_str(req.url)
+    push_curl_line(mut cfg, "url", url_bytes.view_of())?
+    if req.method is .Some(m) {
+        if ascii_lower_str(m) == "head" {
+            cfg.push_str("head\noutput = \"/dev/null\"\n")
+        } else {
+            let method_bytes = std.bytes.of_str(m)
+            push_curl_line(mut cfg, "request", method_bytes.view_of())?
+        }
+    }
+    for header in req.headers {
+        let line = std.bytes.Bytes.with_capacity(header.name.len() + header.value.len() + 2u64)
+        line.push_bytes(header.name.view_of())
+        line.push_str(": ")
+        line.push_bytes(header.value.view_of())
+        push_curl_line(mut cfg, "header", line.view_of())?
+    }
+    if req.body is .Some(body) {
+        push_curl_line(mut cfg, "data-raw", body)?
+    }
+    let header_path_bytes = std.bytes.of_str(header_path)
+    push_curl_line(mut cfg, "dump-header", header_path_bytes.view_of())?
+    std.bytes.Bytes.into_vec(move cfg)
+}
+
+priv fn parse_status_line(line: str) -> i64 fails { HostArgError } {
+    let bytes = line
+    if !line.starts_with("HTTP/") {
+        fail host_arg("response has no HTTP status line")
+    }
+    let i = 0u64
+    let n = line.len()
+    while i < n && bytes.byte(i) != 32u8 && bytes.byte(i) != 9u8 {
+        i += 1u64
+    }
+    while i < n && (bytes.byte(i) == 32u8 || bytes.byte(i) == 9u8) {
+        i += 1u64
+    }
+    let start = i
+    let code = 0i64
+    let digits = 0u64
+    while i < n {
+        let b = bytes.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        code = code * 10i64 + (b - 48u8).to_i64()
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 || digits > 3u64 || start == i {
+        fail host_arg("response has an invalid HTTP status line")
+    }
+    code
+}
+
+priv fn parse_response_headers(text: str) -> HttpMeta fails { HostArgError } {
+    let lines = text.lines()
+    let last_status = std.u64.MAX
+    for i in 0..lines.len() {
+        if lines[i].starts_with("HTTP/") {
+            last_status = i
+        }
+    }
+    if last_status == std.u64.MAX {
+        fail host_arg("response has no HTTP status line")
+    }
+    let status = parse_status_line(lines[last_status].clone())?
+    let headers: Vec<(str, str)> = []
+    let i = last_status + 1u64
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if line.trim().is_empty() {
+            break
+        }
+        let colon = std.u64.MAX
+        for j in 0..line.len() {
+            if line.byte(j) == 58u8 && colon == std.u64.MAX {
+                colon = j
+            }
+        }
+        if colon != std.u64.MAX {
+            let name = ascii_lower_str(line[0u64..colon].trim())
+            let value = line[colon + 1u64..line.len()].trim()
+            if !name.is_empty() {
+                headers.push((name, value))
+            }
+        }
+        i += 1u64
+    }
+    HttpMeta { status, headers }
+}
+
+priv fn host_http(args: [lua.Value]) -> Vec<lua.Value> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+} fails { lua.Error } {
+    let req = parse_http_request(args) catch {
+        HostArgError { message } => fail lua.Error.host(message)
+    }
+    let temp = try {
+        std.fs_ops.TempFile.create("heme-http-")?
+    } catch {
+        std.sys.IoError { .. } => return failure_pair("could not create a temporary file for response headers")
+    }
+    let header_path = std.fs_ops.TempFile.path(temp)
+    try {
+        std.fs_ops.TempFile.close(move temp)?
+    } catch {
+        std.sys.IoError { .. } => return failure_pair("could not create a temporary file for response headers")
+    }
+    defer {
+        try {
+            std.sys.Fs.remove(header_path)?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("heme: could not remove HTTP response header file")
+        }
+    }
+    let config = build_curl_config(req, header_path) catch {
+        HostArgError { message } => fail lua.Error.host(message)
+    }
+    let curl_args: Vec<str> = ["-q", "--config", "-"]
+    let run = run_child_process("/usr/bin/curl", curl_args, config.view_of(), req.timeout_ns)
+    if run.timed_out {
+        return failure_pair("request timed out")
+    }
+    if !run.ok {
+        return failure_pair(run.error)
+    }
+    if run.status != 0i64 {
+        let err_text = std.text.from_utf8_lossy(run.stderr.view_of()).trim()
+        if err_text.is_empty() {
+            return failure_pair("curl failed with status ${run.status}")
+        }
+        return failure_pair(err_text)
+    }
+    let header_bytes = try {
+        std.sys.Fs.read_regular_bounded(header_path, 1_048_576u64)?
+    } catch {
+        std.sys.IoError { .. } => return failure_pair("could not read response headers")
+    }
+    let header_text = std.text.from_utf8_lossy(header_bytes.view_of())
+    let meta = parse_response_headers(header_text) catch {
+        HostArgError { message } => return failure_pair(message)
+    }
+    let header_entries: Vec<lua.Entry> = []
+    for pair in meta.headers {
+        header_entries.push(lua.Entry {
+            key: .Str(std.bytes.of_str(pair.0))
+            value: .Str(std.bytes.of_str(pair.1))
+        })
+    }
+    let body_bytes = std.bytes.Bytes.into_vec(move run.stdout)
+    let entries: Vec<lua.Entry> = [
+        lua.Entry { key: lua.Value.from_str("status"), value: .Num(meta.status.to_f64()) },
+        lua.Entry { key: lua.Value.from_str("headers"), value: .Table(move header_entries) },
+        lua.Entry { key: lua.Value.from_str("body"), value: .Str(body_bytes) },
+    ]
+    [.Table(move entries)]
+}
+
+priv fn require_str_arg(args: [lua.Value], index: u64, what: str) -> str fails { lua.Error } {
+    if index >= args.len() {
+        fail lua.Error.host("${what} expects a string")
+    }
+    match lua.Value.to_str(args[index]) {
+        .Some(s) => s
+        .None => fail lua.Error.host("${what} expects a string")
+    }
+}
+
+priv fn host_read_file(args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Fs } fails { lua.Error } {
+    let path = require_str_arg(args, 0u64, "heme.read_file")?
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, LUA_MAX_FILE_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return failure_pair("could not read ${path}")
+    }
+    let content = std.bytes.Bytes.into_vec(move bytes)
+    [.Str(content)]
+}
+
+priv fn host_write_file(args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Fs } fails { lua.Error } {
+    if args.len() < 2u64 {
+        fail lua.Error.host("heme.write_file expects a path and contents")
+    }
+    let path = match lua.Value.to_str(args[0]) {
+        .Some(s) => s
+        .None => fail lua.Error.host("heme.write_file expects a path string")
+    }
+    let content = match lua.Value.as_bytes_view(args[1]) {
+        .Some(bs) => bytes_clone(bs)
+        .None => fail lua.Error.host("heme.write_file expects a contents string")
+    }
+    try {
+        std.sys.Fs.write_atomic(path, content.view_of())?
+    } catch {
+        std.sys.IoError { .. } => return failure_pair("could not write ${path}")
+    }
+    [.Bool(true)]
+}
+
+priv fn file_kind_name(kind: std.sys.FileKind) -> str {
+    match kind {
+        .File => "file"
+        .Dir => "dir"
+        .Symlink => "symlink"
+        .Other => "other"
+    }
+}
+
+priv fn host_list_dir(args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Fs } fails { lua.Error } {
+    let path = require_str_arg(args, 0u64, "heme.list_dir")?
+    let entries = try {
+        std.sys.Fs.list(path)?
+    } catch {
+        std.sys.IoError { .. } => return failure_pair("could not list ${path}")
+    }
+    entries.sort_by { a, b => compare_str_asc(a.name, b.name) }
+    let items: Vec<lua.Entry> = []
+    let index = 1u64
+    for entry in entries {
+        let fields: Vec<lua.Entry> = [
+            lua.Entry { key: lua.Value.from_str("name"), value: .Str(std.bytes.of_str(entry.name)) },
+            lua.Entry { key: lua.Value.from_str("kind"), value: .Str(std.bytes.of_str(file_kind_name(entry.kind))) },
+        ]
+        items.push(lua.Entry {
+            key: lua.Value.from_i64(index.to_i64())
+            value: .Table(fields)
+        })
+        index += 1u64
+    }
+    [.Table(move items)]
+}
+
+priv fn host_json_encode(args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    if args.is_empty() {
+        fail lua.Error.host("heme.json_encode expects a value")
+    }
+    let encoded = try {
+        lua_value_to_json(args[0])?
+    } catch {
+        JsonFailure { message } => fail lua.Error.host(message)
+    }
+    [.Str(std.bytes.of_str(encoded))]
+}
+
+priv fn host_json_decode(args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+    let text = require_str_arg(args, 0u64, "heme.json_decode")?
+    let root = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return failure_pair("heme.json_decode could not parse JSON")
+    }
+    let value = try {
+        json_to_lua_value(root, "", 0u64)?
+    } catch {
+        JsonFailure { message } => return failure_pair(message)
+    }
+    [value]
+}
+
+priv fn host_env(args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Env } fails { lua.Error } {
+    let name = require_str_arg(args, 0u64, "heme.env")?
+    match std.sys.Env.var(name) {
+        .Some(value) => [.Str(std.bytes.of_str(value))]
+        .None => [.Nil]
+    }
+}
+
+priv fn host_now() -> Vec<lua.Value> needs { std.sys.Clock } {
+    let seconds = std.time.wall_ns().to_f64() / 1_000_000_000.0
+    [.Num(seconds)]
+}
+
+priv fn host_log(args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Stdio } {
+    let line = if args.is_empty() {
+        ""
+    } else {
+        match lua.Value.as_bytes_view(args[0]) {
+            .Some(bs) => std.text.from_utf8_lossy(bs)
+            .None => ""
+        }
+    }
+    std.sys.Stdio.eprintln(line)
+    []
+}
+
+pub layer LuaCallHost(): lua.Host needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
+        if name == "__heme_run" { return host_run(args)? }
+        if name == "__heme_http" { return host_http(args)? }
+        if name == "__heme_read_file" { return host_read_file(args)? }
+        if name == "__heme_write_file" { return host_write_file(args)? }
+        if name == "__heme_list_dir" { return host_list_dir(args)? }
+        if name == "__heme_json_encode" { return host_json_encode(args)? }
+        if name == "__heme_json_decode" { return host_json_decode(args)? }
+        if name == "__heme_env" { return host_env(args)? }
+        if name == "__heme_now" { return host_now() }
+        if name == "__heme_log" { return host_log(args) }
+        fail lua.Error.host("unknown Lua host function '${name}'")
+    }
+    fn print(line: str) {
+        std.sys.Stdio.eprintln(line)
+    }
+}
