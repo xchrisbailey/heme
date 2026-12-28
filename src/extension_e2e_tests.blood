@@ -86,7 +86,9 @@ priv layer E2ePlatform: MacPlatform, HostClipboard, E2eControl needs { HemeMacSy
     fn menubar_destroy(_handle: MenuBarHandle) {}
     fn app_version() -> str { "0.2.1" }
     fn info_string(_key: str) -> str { "" }
+    fn decode_icon(_path: str) -> Option<DecodedImage> { .None }
     fn decode_image(_path: str) -> Option<DecodedImage> { .None }
+    fn resource_dir() -> str { "" }
     fn secure_input(_on: bool) {}
     fn pipe_create() -> Option<(i32, i32)> {
         let rd: Vec<i32> = [-1]
@@ -407,7 +409,7 @@ priv fn E2e.apply_actions(mut e: E2e, mut host: ExtensionHost, move actions: Vec
         let rest = execute_extension_action(move act, mut e.app, mut e.sh, mut e.w, mut host)
         let .Some(other) = move rest else { continue }
         match move other {
-            .UpdateTheme { theme } => {
+            .UpdateTheme { theme, .. } => {
                 let _ = e.sh.set_theme(theme)
                 e.w.invalidate()
             }

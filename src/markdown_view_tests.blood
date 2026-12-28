@@ -428,7 +428,7 @@ test "markdown draw_markdown paints only visible lines and exposes headings to a
     let v = ui.View.new<LauncherMsg>(16u64, width, 100.0)
     let layout = MarkdownLayout.wrap(doc, width, 1.0, mut v)
     assert layout.total_height > 300.0
-    let pal = palette_for(.Dark)
+    let pal = palette_for(.Glass, .Dark)
     let top_runs = md_draw_and_collect(layout, pal, width, 120.0, 0.0)
     assert md_has_drawn(top_runs.view_of(), "Heading One")
     assert !md_has_drawn(top_runs.view_of(), "Last paragraph.")
@@ -508,7 +508,7 @@ test "markdown 200KB document parses and lays out once then scrolls with zero al
     let layout = MarkdownLayout.wrap(doc, 480.0, 1.0, mut v)
     let total_h = layout.total_height
     assert total_h > 1000.0
-    let pal = palette_for(.Dark)
+    let pal = palette_for(.Glass, .Dark)
     let app = MdDrawApp { layout: move layout, pal, scroll_y: 0.0, viewport_h: 456.0 }
     let w = ui.Scene.open<LauncherMsg>(256u64, 480.0, 456.0)
     let shell = ui.FakeShell {}
@@ -607,7 +607,7 @@ test "markdown quote bars stay ordered around quoted tables and join neighbourin
     }
     assert next_top > table_bottom
     let gap_scroll = (table_bottom + next_top) * 0.5
-    let pal = palette_for(.Dark)
+    let pal = palette_for(.Glass, .Dark)
     let drawn = md_draw_scene_quads(lay, pal, width, 1.0, gap_scroll)
     let found_bar = false
     for i in 0..drawn.quads.len() {

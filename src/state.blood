@@ -68,7 +68,7 @@ pub enum LauncherAction {
     InstallUpdate
     SaveConfig
     SaveFrecency
-    UpdateTheme { pub theme: ui.tokens.Theme }
+    UpdateTheme { pub theme: ui.tokens.Theme, pub id: ThemeId }
     FocusSearch
     Quit
     SendExtRequest { pub token: u64, pub ext_id: str, pub req: ExtRequest }
@@ -118,6 +118,10 @@ pub struct LauncherState {
     pub ext_store: ExtensionStore
     pub ext_snapshot: ExtScanSnapshot
     pub ext_scan: ExtensionScan
+}
+
+pub fn LauncherState.theme_id(state: LauncherState) -> ThemeId {
+    ThemeId.of(state.config.theme)
 }
 
 priv fn format_update_ui(
@@ -319,7 +323,7 @@ pub fn LauncherState.on_summon(
         state.running_bundle_ids = move running
         state.rerank(index, mut ranker, frecency, now_s)
         let acts: Vec<LauncherAction> = [
-            .UpdateTheme { theme: state.effective_theme }
+            .UpdateTheme { theme: state.effective_theme, id: ThemeId.of(state.config.theme) }
             .ResizePanel { height_pt: compute_panel_height(state) }
             .ShowPanel
         ]
@@ -346,7 +350,7 @@ pub fn LauncherState.on_summon(
         .None => ()
     }
     [
-        .UpdateTheme { theme: state.effective_theme }
+        .UpdateTheme { theme: state.effective_theme, id: ThemeId.of(state.config.theme) }
         .ResizePanel { height_pt: compute_panel_height(state) }
         .ShowPanel
         .FocusSearch
@@ -375,7 +379,7 @@ pub fn LauncherState.on_summon_settings(
     state.running_bundle_ids = move running
     state.rerank(index, mut ranker, frecency, now_s)
     [
-        .UpdateTheme { theme: state.effective_theme }
+        .UpdateTheme { theme: state.effective_theme, id: ThemeId.of(state.config.theme) }
         .ResizePanel { height_pt: compute_panel_height(state) }
         .ShowPanel
     ]
@@ -778,7 +782,7 @@ pub fn LauncherState.reduce(
             state.config.theme = next_mode
             state.effective_theme = resolve_theme(next_mode, state.system_is_dark)
             [
-                .UpdateTheme { theme: state.effective_theme }
+                .UpdateTheme { theme: state.effective_theme, id: ThemeId.of(next_mode) }
                 .SaveConfig
             ]
         }

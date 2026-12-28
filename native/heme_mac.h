@@ -57,10 +57,10 @@ void     heme_mac_menubar_destroy(uint64_t handle);
 size_t   heme_mac_app_version(uint8_t *out_buf, size_t out_cap);
 size_t   heme_mac_info_string(const uint8_t *key, size_t key_len,
                               uint8_t *out_buf, size_t out_cap);
-// Decodes an image file into a 64x64 premultiplied RGBA icon (aspect fit, transparent background).
+// Decodes an image file into a 64x64 straight RGBA icon (aspect fit, transparent background).
 // Returns (width << 32) | height on success, 0 on failure, missing file, or files above 4 MiB.
-uint64_t heme_mac_decode_image(const uint8_t *path, size_t path_len,
-                               uint8_t *out_rgba, size_t out_cap);
+uint64_t heme_mac_decode_icon(const uint8_t *path, size_t path_len,
+                              uint8_t *out_rgba, size_t out_cap);
 void     heme_mac_secure_input(int32_t on);
 
 // Self-pipe wakeup helpers: both ends are non-blocking and close-on-exec.
@@ -68,5 +68,10 @@ int32_t  heme_mac_pipe_create(int32_t *out_rd, int32_t *out_wr);
 void     heme_mac_pipe_notify(int32_t wr_fd);
 void     heme_mac_pipe_drain(int32_t rd_fd);
 void     heme_mac_pipe_close(int32_t fd);
+
+size_t   heme_mac_decode_image(const uint8_t *path, size_t path_len,
+                               uint8_t *out_buf, size_t out_cap,
+                               int32_t *out_dims);
+size_t   heme_mac_resource_dir(uint8_t *out_buf, size_t out_cap);
 
 #endif

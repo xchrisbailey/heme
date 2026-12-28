@@ -1743,7 +1743,7 @@ test "a burst of fifty file events gives one debounced extension scan" {
     }
 }
 
-test "settings page keeps every row and note inside 456 pt" {
+test "settings page keeps every row and note inside the panel" {
     let app = xst_app(xst_sample_scan(), xst_store_enabled(["alpha"]), "/cfg/extensions")
     let _ = xst_reduce(mut app, .ToggleSettings)
     app.state.mode = .Settings { recording_hotkey: false, status_note: .Some("status note") }
@@ -1775,6 +1775,7 @@ test "settings page keeps every row and note inside 456 pt" {
         body.child("menubar_row")
         body.child("upd_row")
         body.child("theme_row")
+        body.child("themes_block")
         body.child("extensions_row")
         body.child("st_note")
     ]
@@ -1782,7 +1783,7 @@ test "settings page keeps every row and note inside 456 pt" {
     for i in 0..rows.len() {
         let .Some(rect) = w.rect_of(rows[i]) else { assert false; return }
         assert rect.y >= 0.0
-        assert rect.y + rect.h <= 456.0
+        assert rect.y + rect.h <= SETTINGS_H_PT
         if i > 0u64 {
             let .Some(prev) = w.rect_of(rows[i - 1u64]) else { assert false; return }
             assert prev.y + prev.h <= rect.y + 0.01
@@ -1793,7 +1794,7 @@ test "settings page keeps every row and note inside 456 pt" {
     }
     let .Some(ftr) = w.rect_of(ui.key("root").child("settings_ftr")) else { assert false; return }
     assert max_bottom <= ftr.y + 0.01
-    assert ftr.y + ftr.h <= 456.0
+    assert ftr.y + ftr.h <= SETTINGS_H_PT
 }
 
 

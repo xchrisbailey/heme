@@ -1,6 +1,5 @@
 namespace heme
 
-@derive(Copy)
 pub struct HemeListStyles {
     pub divider: ui.StyleId
     pub row_normal: ui.StyleId
@@ -14,47 +13,74 @@ pub struct HemeListStyles {
     pub footer_hint: ui.StyleId
     pub footer_btn: ui.StyleId
     pub chip: ui.StyleId
+    pub subtitle_selected: ui.StyleId
+    pub dir_selected: ui.StyleId
+    pub custom: bool
+    pub row_art: ui.ImageId
+    pub row_pad: ui.Insets
 }
 
 /// Shared row, text, footer and search-chrome styles for app results and extension lists.
-pub fn heme_list_styles(mut v: ui.View<LauncherMsg>, pal: HemePalette) -> HemeListStyles {
+pub fn heme_list_styles(app: LauncherApp, pal: HemePalette, mut v: ui.View<LauncherMsg>) -> HemeListStyles {
+    let id = app.state.theme_id()
+    let custom = ThemeId.is_custom(id)
+    let row_art = if custom { app.art.row } else { ui.ImageId.none() }
     let divider = v.style(ui.Style { bg: .Some(pal.divider) })
     let row_normal = v.style(ui.Style {
         radius: 10.0
         hover_bg: .Some(pal.row_hover_bg)
     })
-    let row_selected = v.style(ui.Style {
-        bg: .Some(pal.row_selected_bg)
-        radius: 10.0
-        hover_bg: .Some(pal.row_selected_bg)
-    })
+    let row_selected = if row_art.is_none() {
+        v.style(ui.Style {
+            bg: .Some(pal.row_selected_bg)
+            radius: 10.0
+            hover_bg: .Some(pal.row_selected_bg)
+        })
+    } else {
+        v.style(ui.Style { radius: 10.0 })
+    }
     let name = v.style(ui.Style {
         color: .Some(pal.text_primary)
-        font: ui.Font.sized(15.0, ui.FACE_MEDIUM)
+        font: ui.Font.sized(15.0, theme_face(app.art, ui.FACE_MEDIUM))
         text_trim: .Cap
     })
     let name_selected = v.style(ui.Style {
-        color: .Some(pal.text_primary)
-        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+        color: .Some(pal.row_selected_text)
+        font: ui.Font.sized(15.0, theme_face(app.art, ui.FACE_SEMIBOLD))
         text_trim: .Cap
     })
     let subtitle = v.style(ui.Style {
         color: .Some(pal.text_muted)
-        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+        font: ui.Font.sized(12.0, theme_face(app.art, ui.FACE_REGULAR))
         text_trim: .Cap
     })
+    let subtitle_selected = if custom {
+        v.style(ui.Style {
+            color: .Some(pal.row_selected_text)
+            font: ui.Font.sized(12.0, theme_face(app.art, ui.FACE_REGULAR))
+            text_trim: .Cap
+        })
+    } else {
+        subtitle
+    }
+    let row_pad = if id is .PixelDungeon {
+        // Leaves room for the sword cursor in the row art.
+        ui.Insets { left: 36.0, right: 10.0, top: 0.0, bottom: 0.0 }
+    } else {
+        ui.Insets.xy(10.0, 0.0)
+    }
     let dot = v.style(ui.Style { bg: .Some(pal.running_dot), radius: 2.5 })
     let empty = v.style(ui.Style {
         color: .Some(pal.text_muted)
-        font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+        font: ui.Font.sized(14.0, theme_face(app.art, ui.FACE_REGULAR))
     })
     let footer_hint = v.style(ui.Style {
         color: .Some(pal.text_muted)
-        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        font: ui.Font.sized(11.5, theme_face(app.art, ui.FACE_REGULAR))
     })
     let footer_btn = v.style(ui.Style {
         color: .Some(pal.text_secondary)
-        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        font: ui.Font.sized(11.5, theme_face(app.art, ui.FACE_MEDIUM))
         radius: 5.0
         pad: ui.Insets.xy(6.0, 3.0)
         hover_bg: .Some(pal.row_hover_bg)
@@ -80,6 +106,11 @@ pub fn heme_list_styles(mut v: ui.View<LauncherMsg>, pal: HemePalette) -> HemeLi
         footer_hint
         footer_btn
         chip
+        subtitle_selected
+        dir_selected: subtitle_selected
+        custom
+        row_art
+        row_pad
     }
 }
 
@@ -89,8 +120,34 @@ pub fn heme_row_box(selected: bool, styles: HemeListStyles) -> ui.Box {
         h: .Fixed { pt: ROW_H_PT }
         align: .Center
         gap: 12.0
-        pad: ui.Insets.xy(10.0, 0.0)
+        pad: styles.row_pad
         style: if selected { styles.row_selected } else { styles.row_normal }
+    }
+}
+
+/// Outer box of a row in a theme with art; the art and `heme_row_content_box` stack inside it.
+pub fn heme_art_row_box(selected: bool, styles: HemeListStyles) -> ui.Box {
+    ui.Box {
+        w: .Fill
+        h: .Fixed { pt: ROW_H_PT }
+        style: if selected { styles.row_selected } else { styles.row_normal }
+    }
+}
+
+pub fn heme_row_content_box(styles: HemeListStyles) -> ui.Box {
+    ui.Box {
+        w: .Fill
+        h: .Fill
+        align: .Center
+        gap: 12.0
+        pad: styles.row_pad
+    }
+}
+
+pub fn draw_heme_row_art(selected: bool, styles: HemeListStyles, mut v: ui.View<LauncherMsg>) {
+    if selected && !styles.row_art.is_none() {
+        v.image("row_art", ui.Size { w: PANEL_WIDTH_PT - 16.0, h: ROW_H_PT }, styles.row_art)
+        v.decorative()
     }
 }
 
@@ -119,16 +176,19 @@ pub fn heme_shortcut_label(ix: u64) -> str {
     }
 }
 
-pub fn heme_field_font() -> ui.Font {
-    ui.Font.sized(20.0, ui.FACE_REGULAR)
+pub fn heme_field_font(art: ThemeArt) -> ui.Font {
+    ui.Font.sized(20.0, theme_face(art, ui.FACE_REGULAR))
 }
 
-pub fn heme_field_style(mut v: ui.View<LauncherMsg>, pal: HemePalette) -> ui.StyleId {
-    let font = heme_field_font()
+pub fn heme_field_style(app: LauncherApp, pal: HemePalette, mut v: ui.View<LauncherMsg>) -> ui.StyleId {
+    let font = heme_field_font(app.art)
+    let id = app.state.theme_id()
+    let caret_ink: Option<ui.Color> = if ThemeId.is_custom(id) { .Some(caret_color(id, pal)) } else { .None }
     v.style(ui.Style {
         bg: .Some(pal.field_bg)
         color: .Some(pal.text_primary)
         font
+        caret_ink
         border_w: 0.0
         pad: ui.Insets.zero()
     })
@@ -231,8 +291,8 @@ pub const EXT_NOTE_H_PT: f32 = 40.0
 pub fn ext_tone_color(tone: ExtTone, pal: HemePalette) -> ui.Color {
     match tone {
         .Info => pal.text_secondary
-        .Success => ui.Color.srgb(48u8, 185u8, 96u8, 1.0)
-        .Error => ui.Color.srgb(235u8, 76u8, 66u8, 1.0)
+        .Success => pal.success
+        .Error => pal.danger
     }
 }
 
@@ -291,6 +351,51 @@ priv fn ext_tail_end(log_tail: str) -> str {
     b.finish()
 }
 
+// Passes the stored label straight through: binding it first would copy it on every frame.
+priv fn describe_ext_row(view: ExtensionView, item_ix: u64, is_sel: bool, mut v: ui.View<LauncherMsg>) {
+    let flags = ui.SELECTABLE | (if is_sel { ui.SELECTED } else { 0u8 })
+    if item_ix < view.row_labels.len() {
+        v.describe(flags, view.row_labels[item_ix])
+    } else {
+        v.describe(flags, "")
+    }
+}
+
+priv fn draw_ext_row_content(
+    app: LauncherApp,
+    item: ExtItem,
+    icons: Vec<Option<ExtIcon>>,
+    item_ix: u64,
+    offset: u64,
+    is_sel: bool,
+    pal: HemePalette,
+    styles: HemeListStyles,
+    mut v: ui.View<LauncherMsg>,
+) {
+    let size = ui.Size { w: 32.0, h: 32.0 }
+    let has_icon = item_ix < icons.len() && icons[item_ix].is_some()
+    if has_icon {
+        if icons[item_ix] is .Some(ic) {
+            draw_ext_icon(mut v, "ic", ic, size, if is_sel { pal.row_selected_text } else { pal.text_primary }, app.ext_images)
+        }
+    } else {
+        v.spacer("ic", .Fixed { pt: size.w }, .Fixed { pt: size.h })
+    }
+    // The pixel font has taller lines, which would push the subtitle out of the row art.
+    v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: if app.art.font_ok { 0.0 } else { 2.0 } }, |mut v| {
+        v.text_box("nm", item.title, .Fill, .Hug, if is_sel { styles.name_selected } else { styles.name })
+        if !item.subtitle.is_empty() {
+            v.text_box("sub", item.subtitle, .Fill, .Hug, if is_sel { styles.subtitle_selected } else { styles.subtitle })
+        }
+    })
+    if !item.accessory.is_empty() {
+        v.text("acc", item.accessory, if is_sel { styles.dir_selected } else { styles.dir })
+    }
+    if offset < 9u64 {
+        draw_heme_key("k", heme_shortcut_label(offset), is_sel, app, pal, mut v)
+    }
+}
+
 priv fn draw_ext_rows(
     app: LauncherApp,
     view: ExtensionView,
@@ -315,44 +420,18 @@ priv fn draw_ext_rows(
                     continue
                 }
                 let is_sel = pos == view.selected
-                v.row_ix(pos, heme_row_box(is_sel, styles)) { mut v =>
-                    if item_ix < view.row_labels.len() {
-                        v.describe(ui.SELECTABLE | (if is_sel { ui.SELECTED } else { 0u8 }), view.row_labels[item_ix])
-                    } else {
-                        v.describe(ui.SELECTABLE | (if is_sel { ui.SELECTED } else { 0u8 }), "")
-                    }
-                    if item_ix < view.row_icons.len() {
-                        match view.row_icons[item_ix] {
-                            .Some(icon) => draw_ext_icon(
-                                mut v,
-                                "ic",
-                                icon,
-                                ui.Size { w: 32.0, h: 32.0 },
-                                pal.text_primary,
-                                app.ext_images,
-                            )
-                            .None => v.spacer("ic", .Fixed { pt: 32.0 }, .Fixed { pt: 32.0 })
+                if styles.custom {
+                    v.stack_ix(pos, heme_art_row_box(is_sel, styles)) { mut v =>
+                        describe_ext_row(view, item_ix, is_sel, mut v)
+                        draw_heme_row_art(is_sel, styles, mut v)
+                        v.row("content", heme_row_content_box(styles)) { mut v =>
+                            draw_ext_row_content(app, items[item_ix], view.row_icons, item_ix, offset, is_sel, pal, styles, mut v)
                         }
-                    } else {
-                        v.spacer("ic", .Fixed { pt: 32.0 }, .Fixed { pt: 32.0 })
                     }
-                    v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
-                        v.text_box(
-                            "nm",
-                            items[item_ix].title,
-                            .Fill,
-                            .Hug,
-                            if is_sel { styles.name_selected } else { styles.name },
-                        )
-                        if !items[item_ix].subtitle.is_empty() {
-                            v.text_box("sub", items[item_ix].subtitle, .Fill, .Hug, styles.subtitle)
-                        }
-                    })
-                    if !items[item_ix].accessory.is_empty() {
-                        v.text("acc", items[item_ix].accessory, styles.dir)
-                    }
-                    if offset < 9u64 {
-                        ui.kit.kbd(mut v, "k", heme_shortcut_label(offset), theme)
+                } else {
+                    v.row_ix(pos, heme_row_box(is_sel, styles)) { mut v =>
+                        describe_ext_row(view, item_ix, is_sel, mut v)
+                        draw_ext_row_content(app, items[item_ix], view.row_icons, item_ix, offset, is_sel, pal, styles, mut v)
                     }
                 }
                 v.on_click(.ActivateIndex(offset))
@@ -444,7 +523,7 @@ pub fn draw_ext_menu(
                                 v.describe(ui.SELECTABLE | (if is_sel { ui.SELECTED } else { 0u8 }), label)
                                 v.text_box("menu_txt", label, .Fill, .Hug, if is_sel { styles.name_selected } else { styles.name })
                                 if is_sel {
-                                    ui.kit.kbd(mut v, "k", "↵", app.state.effective_theme)
+                                    draw_heme_key("k", "↵", true, app, pal, mut v)
                                 }
                             }
                             v.on_click(.RunAction(ax))
@@ -466,10 +545,10 @@ pub fn draw_ext_failure(
     mut v: ui.View<LauncherMsg>,
 ) {
     let theme = app.state.effective_theme
-    let pal = palette_for(theme)
+    let pal = palette_for(app.state.theme_id(), theme)
     let title_st = v.style(ui.Style {
         color: .Some(ext_tone_color(.Error, pal))
-        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+        font: ui.Font.sized(14.0, theme_face(app.art, ui.FACE_SEMIBOLD))
     })
     let log_st = v.style(ui.Style {
         color: .Some(pal.text_muted)
@@ -488,20 +567,24 @@ pub fn draw_ext_failure(
             v.text_box("err_log", tail, .Fill, .Hug, log_st)
         }
         v.row("err_actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
-            ui.kit.button(
+            heme_button(
                 mut v,
                 "retry_btn",
                 "Retry (⌘R)",
                 ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
                 theme,
+                app.state.theme_id(),
+                pal,
                 .Retry,
             )
-            ui.kit.button(
+            heme_button(
                 mut v,
                 "log_btn",
                 "Open Log",
                 ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
                 theme,
+                app.state.theme_id(),
+                pal,
                 .OpenLog,
             )
         })
@@ -512,33 +595,40 @@ pub fn ext_footer_has_failure(view: ExtensionView) -> bool {
     (view.status is .Failed) && (view.body is .Some(_))
 }
 
-pub fn draw_ext_failure_footer(message: str, pal: HemePalette, theme: ui.tokens.Theme, mut v: ui.View<LauncherMsg>) {
+pub fn draw_ext_failure_footer(app: LauncherApp, message: str, pal: HemePalette, mut v: ui.View<LauncherMsg>) {
+    let theme = app.state.effective_theme
+    let id = app.state.theme_id()
     let err_st = v.style(ui.Style {
         color: .Some(ext_tone_color(.Error, pal))
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        font: ui.Font.sized(12.0, theme_face(app.art, ui.FACE_MEDIUM))
         text_trim: .Cap
     })
     v.text_box("footer_error", message, .Fill, .Hug, err_st)
     v.describe_live_polite()
-    ui.kit.button(
+    heme_button(
         mut v,
         "retry_btn",
         "Retry ⌘R",
         ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
         theme,
+        id,
+        pal,
         .Retry,
     )
-    ui.kit.button(
+    heme_button(
         mut v,
         "log_btn",
         "Open Log",
         ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
         theme,
+        id,
+        pal,
         .OpenLog,
     )
 }
 
 pub fn draw_ext_footer_status(
+    app: LauncherApp,
     view: ExtensionView,
     pal: HemePalette,
     styles: HemeListStyles,
@@ -554,7 +644,7 @@ pub fn draw_ext_footer_status(
     if view.toast is .Some(t) {
         let toast_st = v.style(ui.Style {
             color: .Some(ext_tone_color(t.tone, pal))
-            font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, ui.TextAlign.Right)
+            font: ui.Font.aligned(11.5, theme_face(app.art, ui.FACE_MEDIUM), ui.TextAlign.Right)
             text_trim: .Cap
         })
         v.text_box("toast", t.message, .Fill, .Hug, toast_st)
@@ -579,11 +669,11 @@ pub fn draw_ext_loading(pal: HemePalette, styles: HemeListStyles, inner_h: f32, 
     }
 }
 
-pub fn draw_ext_footer_notice(view: ExtensionView, pal: HemePalette, mut v: ui.View<LauncherMsg>) -> bool {
+pub fn draw_ext_footer_notice(app: LauncherApp, view: ExtensionView, pal: HemePalette, mut v: ui.View<LauncherMsg>) -> bool {
     if view.notice.is_empty() { return false }
     let notice_st = v.style(ui.Style {
         color: .Some(pal.text_match)
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        font: ui.Font.sized(12.0, theme_face(app.art, ui.FACE_MEDIUM))
         text_trim: .Cap
     })
     v.text_box("view_notice", view.notice, .Fill, .Hug, notice_st)
@@ -602,11 +692,11 @@ pub fn draw_ext_footer(
     v.row("footer", heme_footer_box()) { mut v =>
         if ext_footer_has_failure(view) {
             match view.status {
-                .Failed { message, .. } => draw_ext_failure_footer(message, pal, theme, mut v),
+                .Failed { message, .. } => draw_ext_failure_footer(app, message, pal, mut v),
                 _ => ()
             }
         } else {
-            if draw_ext_footer_notice(view, pal, mut v) {
+            if draw_ext_footer_notice(app, view, pal, mut v) {
             } else if view.view_kind is .Detail {
                 if view.row_hints.len() > 0u64 {
                     v.text("hints", view.row_hints[0u64], styles.footer_hint)
@@ -634,7 +724,7 @@ pub fn draw_ext_footer(
                 justify: .End
                 gap: 10.0
             }, |mut v| {
-                draw_ext_footer_status(view, pal, styles, mut v)
+                draw_ext_footer_status(app, view, pal, styles, mut v)
             })
         }
     }
@@ -658,12 +748,12 @@ pub fn draw_extension_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<La
     } else {
         attach_extension_shortcuts(mut v, false)
     }
-    let styles = heme_list_styles(mut v, pal)
+    let styles = heme_list_styles(app, pal, mut v)
     if is_detail {
-        draw_ext_detail_header(view, pal, mut v)
+        draw_ext_detail_header(app, view, pal, mut v)
     } else {
-        let field_font = heme_field_font()
-        let field_style = heme_field_style(mut v, pal)
+        let field_font = heme_field_font(app.art)
+        let field_style = heme_field_style(app, pal, mut v)
         let query_empty = view.query.is_empty()
         v.row("search_bar", ui.Box {
             w: .Fill

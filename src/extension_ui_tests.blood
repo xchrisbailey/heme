@@ -928,7 +928,7 @@ test "native image decode keeps row order, centres non-square images and refuses
         eui_write_png(redblue, 8u32, 8u32, 0u8)?
         let buf: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 0u8)
         let pb = std.bytes.of_str(redblue)
-        let packed = HemeMacSys.decode_image(pb.view_of(), mut buf.items.slice_mut(0u64, 64u64 * 64u64 * 4u64))
+        let packed = HemeMacSys.decode_icon(pb.view_of(), mut buf.items.slice_mut(0u64, 64u64 * 64u64 * 4u64))
         assert packed == ((64u64 << 32u64) | 64u64)
         let (tr, tg, tb, ta) = eui_px(buf, 32u64, 0u64)
         assert tr > 200u8 && tg < 40u8 && tb < 40u8 && ta > 200u8
@@ -941,7 +941,7 @@ test "native image decode keeps row order, centres non-square images and refuses
         eui_write_png(wide, 8u32, 4u32, 2u8)?
         let wbuf: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 0u8)
         let wb = std.bytes.of_str(wide)
-        assert HemeMacSys.decode_image(wb.view_of(), mut wbuf.items.slice_mut(0u64, 64u64 * 64u64 * 4u64)) == ((64u64 << 32u64) | 64u64)
+        assert HemeMacSys.decode_icon(wb.view_of(), mut wbuf.items.slice_mut(0u64, 64u64 * 64u64 * 4u64)) == ((64u64 << 32u64) | 64u64)
         let (_, _, _, top_a) = eui_px(wbuf, 32u64, 0u64)
         let (cr, cg, cb, ca) = eui_px(wbuf, 0u64, 32u64)
         let (_, _, _, bot_a) = eui_px(wbuf, 32u64, 63u64)
@@ -952,7 +952,7 @@ test "native image decode keeps row order, centres non-square images and refuses
         eui_write_png(tall, 4u32, 8u32, 2u8)?
         let tbuf: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 0u8)
         let tb = std.bytes.of_str(tall)
-        assert HemeMacSys.decode_image(tb.view_of(), mut tbuf.items.slice_mut(0u64, 64u64 * 64u64 * 4u64)) == ((64u64 << 32u64) | 64u64)
+        assert HemeMacSys.decode_icon(tb.view_of(), mut tbuf.items.slice_mut(0u64, 64u64 * 64u64 * 4u64)) == ((64u64 << 32u64) | 64u64)
         let (_, _, _, left_a) = eui_px(tbuf, 0u64, 32u64)
         let (_, gr, gb, ga) = eui_px(tbuf, 32u64, 32u64)
         let (_, _, _, right_a) = eui_px(tbuf, 63u64, 32u64)
@@ -963,7 +963,7 @@ test "native image decode keeps row order, centres non-square images and refuses
         eui_write_png(huge, 4097u32, 1u32, 2u8)?
         let hbuf: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 0u8)
         let hb = std.bytes.of_str(huge)
-        assert HemeMacSys.decode_image(hb.view_of(), mut hbuf.items.slice_mut(0u64, 64u64 * 64u64 * 4u64)) == 0u64
+        assert HemeMacSys.decode_icon(hb.view_of(), mut hbuf.items.slice_mut(0u64, 64u64 * 64u64 * 4u64)) == 0u64
     }
 }
 
@@ -1088,5 +1088,38 @@ pub fn ExtImageCache.mark_ready(
                 last_used: cache.tick
             })
         }
+    }
+}
+
+test "extension rows in art themes take clicks and stay allocation free when warm" {
+    let modes: Vec<ThemeMode> = [.BloodRush, .NeonRonin, .SpiritGrove, .PixelDungeon]
+    for mode in modes {
+        let app = eui_app()
+        app.state.config.theme = mode
+        app.state.effective_theme = resolve_theme(mode, true)
+        let img = ui.ImageId { raw: 7u32 }
+        app.art = ThemeArt { id: ThemeId.of(mode), backdrop: img, hero: img, footer: img, row: img, font_ok: false }
+        let items: Vec<ExtItem> = []
+        for i in 0..4u64 {
+            items.push(eui_item("i${i}", "Item ${i}", "Subtitle ${i}", "acc", "star", [], [eui_act("open", "Open", .None)]))
+        }
+        let _ = eui_open_with(mut app, "Themed", "/ext/alpha", .Heme, eui_list_data(move items, "Search", "Empty", false))
+        let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, compute_panel_height(app.state))
+        let shell = ui.FakeShell {}
+        let outline = ui.OutlineText {}
+        let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+        w.invalidate()
+        let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+        eui_warm_list_frame(app, mut w, mut shell, outline)
+
+        let body = ui.key("root").child("ext_body")
+        let row0 = eui_row(body, 0u64)
+        assert eui_realized(w, row0.child("row_art"))
+        assert !eui_realized(w, eui_row(body, 1u64).child("row_art"))
+        // Row 0 is already selected, so only a sent request proves the click got through its art.
+        let .Some(rect) = w.rect_of(row0) else { assert false; return }
+        app.pending_actions.clear()
+        eui_click(mut w, mut app, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+        assert eui_token_of(app.pending_actions) > 0u64
     }
 }

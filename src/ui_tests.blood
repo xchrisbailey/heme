@@ -24,6 +24,7 @@ priv fn build_ui_test_app() -> LauncherApp {
         frecency: move frec
         now_s: 10_000u64
         pending_actions: []
+        art: ThemeArt.none(.Glass)
     }
 }
 
@@ -342,6 +343,43 @@ test "headless UI warm search frame rebuilds with zero heap allocations" {
     assert shell.presented >= 6u64
 }
 
+test "warm search frames allocate nothing for every theme and keep row 0 inside the viewport" {
+    let modes: Vec<ThemeMode> = [.Dark, .Light, .BloodRush, .NeonRonin, .SpiritGrove, .PixelDungeon]
+    for mode in modes {
+        let app = build_ui_test_app()
+        let id = ThemeId.of(mode)
+        app.state.config.theme = mode
+        app.state.effective_theme = resolve_theme(mode, true)
+        app.art = ThemeArt.none(id)
+        let _ = app.state.reduce(.QueryChanged("s"), app.index, mut app.ranker, mut app.frecency, app.now_s)
+        assert app.state.results.len() >= 2u64
+
+        let h = compute_panel_height(app.state)
+        let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+        let shell = ui.FakeShell {}
+        let outline = ui.OutlineText {}
+
+        let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+        w.invalidate()
+        let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+        warm_frame_step_zero_alloc(app, mut w, mut shell, outline)
+        assert shell.presented >= 3u64
+        assert w.slab.shown.find(ui.key("root").child("search_bar")).is_some()
+        assert w.slab.shown.find(ui.key("root").child("results")).is_some()
+        assert w.slab.shown.find(ui.key("root").child("footer")).is_some()
+
+        let row0_id = ui.key("root").child("results").index(0u64)
+        let .Some(row0_ix) = w.slab.shown.find(row0_id) else {
+            assert false
+            return
+        }
+        let row0_rect = w.slab.shown.laid[row0_ix]
+        assert row0_rect.h >= 40.0
+        assert row0_rect.y >= 0.0
+        assert row0_rect.y + row0_rect.h <= w.slab.v.vh
+    }
+}
+
 priv fn apply_test_actions(
     move actions: Vec<LauncherAction>,
     mut app: LauncherApp,
@@ -472,4 +510,209 @@ test "returning from settings restores search field focus" {
     drain_test_actions(mut app, mut w, mut shell, outline)
     let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
     assert app.state.query == "t"
+}
+
+test "theme tiles activate each custom theme through the scene" {
+    let app = build_ui_test_app()
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let _ = app.state.reduce(.ToggleSettings, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    w.input_with(mut app, ui.Input.Resize { width: PANEL_WIDTH_PT, height: SETTINGS_H_PT }, draw_launcher, on_launcher_msg)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+
+    let keys = ["tile_blood_rush", "tile_neon_ronin", "tile_spirit_grove", "tile_pixel_dungeon"]
+    let names = ["Blood Rush", "Neon Ronin", "Spirit Grove", "Pixel Dungeon"]
+    let modes: Vec<ThemeMode> = [.BloodRush, .NeonRonin, .SpiritGrove, .PixelDungeon]
+    let ids: Vec<ThemeId> = [.BloodRush, .NeonRonin, .SpiritGrove, .PixelDungeon]
+    let row_id = ui.key("root").child("settings_body").child("themes_block").child("themes_row")
+
+    for i in 0..4u64 {
+        let tile_id = row_id.child(keys[i]).child("action")
+        let .Some(sem) = w.a11y.node(tile_id) else { assert false; return }
+        assert sem.role is .Button
+        assert sem.label_len.to_u64() == names[i].len()
+        assert (sem.flags & ui.SELECTABLE) != 0u8
+        assert (sem.flags & ui.SELECTED) == 0u8
+        assert w.slab.shown.find(tile_id).is_some()
+
+        w.input_with(mut app, ui.Input.Activate { id: tile_id }, draw_launcher, on_launcher_msg)
+        assert app.state.config.theme == modes[i]
+        assert app.state.theme_id() == ids[i]
+        if ids[i] == ThemeId.SpiritGrove {
+            assert app.state.effective_theme is .Light
+        } else {
+            assert app.state.effective_theme is .Dark
+        }
+        let acts = std.mem.take(mut app.pending_actions)
+        assert acts.len() == 2u64
+        let saw_update = false
+        let saw_save = false
+        for act in acts {
+            match act {
+                .UpdateTheme { theme: act_theme, id: act_id } => {
+                    assert act_id == ids[i]
+                    if ids[i] == ThemeId.SpiritGrove {
+                        assert act_theme is .Light
+                    } else {
+                        assert act_theme is .Dark
+                    }
+                    saw_update = true
+                }
+                .SaveConfig => { saw_save = true }
+                _ => {}
+            }
+        }
+        assert saw_update && saw_save
+
+        w.invalidate()
+        let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+        let .Some(active_sem) = w.a11y.node(tile_id) else { assert false; return }
+        assert (active_sem.flags & ui.SELECTED) != 0u8
+    }
+
+    let seg_id = ui.key("root").child("settings_body").child("theme_row").child("theme_seg").child("items")
+    let sys_id = seg_id.child("System")
+    let .Some(sys_sem) = w.a11y.node(sys_id) else { assert false; return }
+    assert (sys_sem.flags & ui.SELECTABLE) != 0u8
+    assert (sys_sem.flags & ui.SELECTED) == 0u8
+
+    w.input_with(mut app, ui.Input.Activate { id: sys_id }, draw_launcher, on_launcher_msg)
+    assert app.state.config.theme is .System
+    assert app.state.theme_id() == ThemeId.Glass
+    let acts = std.mem.take(mut app.pending_actions)
+    assert acts.len() == 2u64
+    let saw_glass = false
+    for act in acts {
+        match act {
+            .UpdateTheme { theme: act_theme, id: act_id } => {
+                assert act_theme is .Dark
+                assert act_id == ThemeId.Glass
+                saw_glass = true
+            }
+            .SaveConfig => {}
+            _ => {}
+        }
+    }
+    assert saw_glass
+}
+
+test "settings content stays above the footer for glass and a custom theme with a status note" {
+    let app = build_ui_test_app()
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let _ = app.state.reduce(.ToggleSettings, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    w.input_with(mut app, ui.Input.Resize { width: PANEL_WIDTH_PT, height: SETTINGS_H_PT }, draw_launcher, on_launcher_msg)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+
+    let body_id = ui.key("root").child("settings_body")
+    let footer_id = ui.key("root").child("settings_ftr")
+    let themes_row_id = body_id.child("themes_block").child("themes_row")
+
+    let .Some(body_ix) = w.slab.shown.find(body_id) else { assert false; return }
+    let .Some(footer_ix) = w.slab.shown.find(footer_id) else { assert false; return }
+    let .Some(themes_ix) = w.slab.shown.find(themes_row_id) else { assert false; return }
+    let body = w.slab.shown.laid[body_ix]
+    let footer = w.slab.shown.laid[footer_ix]
+    let themes = w.slab.shown.laid[themes_ix]
+    assert body.y + body.h <= footer.y + 0.5
+    assert themes.y + themes.h <= body.y + body.h + 0.5
+    assert themes.y + themes.h <= footer.y + 0.5
+    assert std.f32.abs(themes.h - 56.0) < 0.5
+    assert w.slab.shown.find(body_id.child("st_note")).is_none()
+
+    let keys = ["tile_blood_rush", "tile_neon_ronin", "tile_spirit_grove", "tile_pixel_dungeon"]
+    let first_w = 0.0
+    let prev_right = 0.0
+    for i in 0..4u64 {
+        let .Some(tile_ix) = w.slab.shown.find(themes_row_id.child(keys[i])) else { assert false; return }
+        let tile = w.slab.shown.laid[tile_ix]
+        assert std.f32.abs(tile.h - 56.0) < 0.5
+        if i == 0u64 {
+            first_w = tile.w
+            assert std.f32.abs(tile.x - themes.x) < 0.5
+        } else {
+            assert std.f32.abs(tile.x - prev_right - 10.0) < 0.5
+            assert std.f32.abs(tile.w - first_w) < 0.5
+        }
+        prev_right = tile.x + tile.w
+    }
+    assert std.f32.abs(prev_right - (themes.x + themes.w)) < 0.5
+
+    let _ = app.state.reduce(.SelectTheme(5u64), app.index, mut app.ranker, mut app.frecency, app.now_s)
+    let .Some(chord) = HotkeyChord.parse("ctrl+space") else { assert false; return }
+    let _ = app.state.on_hotkey_rebind_result(chord, true)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+
+    let .Some(body_ix2) = w.slab.shown.find(body_id) else { assert false; return }
+    let .Some(footer_ix2) = w.slab.shown.find(footer_id) else { assert false; return }
+    let .Some(themes_ix2) = w.slab.shown.find(themes_row_id) else { assert false; return }
+    let .Some(note_ix) = w.slab.shown.find(body_id.child("st_note")) else { assert false; return }
+    let body2 = w.slab.shown.laid[body_ix2]
+    let footer2 = w.slab.shown.laid[footer_ix2]
+    let themes2 = w.slab.shown.laid[themes_ix2]
+    let note = w.slab.shown.laid[note_ix]
+    assert body2.y + body2.h <= footer2.y + 0.5
+    assert themes2.y + themes2.h <= body2.y + body2.h + 0.5
+    assert note.y + note.h <= body2.y + body2.h + 0.5
+    assert note.y + note.h <= footer2.y + 0.5
+    assert note.h > 0.0
+}
+
+priv fn click_center(
+    id: ui.Id,
+    mut app: LauncherApp,
+    mut w: ui.Scene<LauncherMsg>,
+    mut shell: ui.FakeShell,
+    outline: ui.OutlineText,
+) -> bool {
+    let .Some(ix) = w.slab.shown.find(id) else { return false }
+    let r = w.slab.shown.laid[ix]
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    w.input_with(mut app, ui.Input.Move { x, y }, draw_launcher, on_launcher_msg)
+    w.input_with(mut app, ui.Input.Down { x, y }, draw_launcher, on_launcher_msg)
+    w.input_with(mut app, ui.Input.Up { x, y }, draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    true
+}
+
+test "theme art never swallows clicks on rows or the settings button" {
+    let modes: Vec<ThemeMode> = [.Dark, .BloodRush, .NeonRonin, .SpiritGrove, .PixelDungeon]
+    // An unbound external slot draws nothing but still lays out every art node.
+    let .Some(slot) = ui.ExternalSlot.new(1u32) else { assert false; return }
+    let img = ui.ImageId.external(slot)
+    for mode in modes {
+        let app = build_ui_test_app()
+        app.state.config.theme = mode
+        app.state.effective_theme = resolve_theme(mode, true)
+        let id = ThemeId.of(mode)
+        app.art = ThemeArt { id, backdrop: img, hero: img, footer: img, row: img, font_ok: false }
+        let _ = app.state.reduce(.QueryChanged("s"), app.index, mut app.ranker, mut app.frecency, app.now_s)
+        let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, compute_panel_height(app.state))
+        let shell = ui.FakeShell {}
+        let outline = ui.OutlineText {}
+        let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+
+        // Row 0 is selected, so it is the one with art behind its content.
+        let row0 = ui.key("root").child("results").index(0u64)
+        assert click_center(row0, mut app, mut w, mut shell, outline)
+        let acts = std.mem.take(mut app.pending_actions)
+        assert acts.len() == 3u64
+        assert acts[0] is .LaunchApp { .. }
+
+        let settings = ui.key("root").child("footer").child("settings_btn")
+        assert click_center(settings, mut app, mut w, mut shell, outline)
+        assert app.state.mode is .Settings { .. }
+    }
 }

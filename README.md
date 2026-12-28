@@ -12,6 +12,7 @@ A dead-fast, native-feeling macOS application launcher written in [Blood](https:
 - **Live directory watching:** `FSEventStream` self-pipe watcher wakes the event loop on app installs, updates, and removals while keeping idle CPU near zero.
 - **Auto-updates (`bsparkle`):** Pure-Blood HTTPS/TLS updater with inline Liquid Glass progress and install controls in Settings and the menu bar, verified with Ed25519 signatures (`update.json`), streaming SHA-256, and `SecStaticCode` Team ID checks, with atomic APFS swaps and automatic Touch ID/admin elevation when needed.
 - **Accessory process:** Runs with `LSUIElement = true` (no Dock icon), an optional macOS menu bar icon (`Open Heme`, `Settings…`, `Check for Updates…`, `Quit Heme`), direct `NSWorkspace` / `NSRunningApplication` launching (no `/usr/bin/open` fork/exec), and `SMAppService` launch-at-login.
+- **Themes:** Optional Blood Rush, Neon Ronin, Spirit Grove, and Pixel Dungeon themes alongside the default glass appearance. Pixel Dungeon uses the DotGothic16 pixel font under the SIL Open Font License.
 
 ## Extensions
 
@@ -37,6 +38,8 @@ blood test         # unit, macOS bridge, and headless UI tests (incl. 0-alloc wa
 blood lint         # soundness, style, and dead-code lints
 blood bench        # search, list filter and Markdown latency benchmarks
 scripts/test-extensions.sh  # end-to-end extension tests against a release build
+blood run heme.theme_shots.main -- OUTDIR  # PNG of every theme and view
+./scripts/render-theme-art.sh               # re-render packaging/themes from scripts/theme-art
 ```
 
 The end-to-end tests also run the TypeScript example on Bun, Node 22.18+ and Deno, so all three must be on `PATH`.
@@ -134,7 +137,7 @@ hotkey = "opt+space"
 launch_at_login = false
 show_menu_bar_icon = true
 auto_check_updates = true
-theme = "system" # "system", "dark", or "light"
+theme = "system" # "system", "dark", "light", "blood-rush", "neon-ronin", "spirit-grove", "pixel-dungeon"
 max_results = 8  # clamped to 4..=15
 extra_dirs = []
 excluded_apps = []

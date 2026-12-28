@@ -358,10 +358,15 @@ priv fn execute_actions(
                     std.sys.IoError { .. } => std.sys.Stdio.eprintln("heme: failed to save frecency")
                 }
             }
-            .UpdateTheme { theme } => {
+            .UpdateTheme { theme, id } => {
                 let _ = sh.set_theme(theme)
-                let _ = sh.set_glass(glass_knobs_for(theme))
+                let _ = sh.set_glass(glass_knobs_for(id, theme))
                 host.update_appearance(if theme is .Light { "light" } else { "dark" })
+                if id != app.art.id {
+                    let prev_art = app.art
+                    app.art = load_theme_art(mut sh, id)
+                    prev_art.release(mut sh)
+                }
                 w.invalidate()
             }
             .Quit => {
@@ -467,7 +472,7 @@ priv fn run_launcher() -> u8 needs {
         defer sh.close()
 
         let _ = sh.set_dock_icon_visible(false)
-        let _ = sh.set_glass(glass_knobs_for(init_theme))
+        let _ = sh.set_glass(glass_knobs_for(app.state.theme_id(), init_theme))
         let _ = sh.register_hotkey(HOTKEY_SUMMON_ID, init_hk.key_code, init_hk.mods)
 
         let upd_wake: Option<ui.FdWake> = if upd_client.wake_fd() >= 0 {
@@ -537,6 +542,7 @@ priv fn run_launcher() -> u8 needs {
             }
         }
 
+        app.art = load_theme_art(mut sh, app.state.theme_id())
         let ext_config_dir = config_dir()
         let extension_watcher = ExtensionWatcher.start(mut sh, ext_root, ext_config_dir, home, EV_EXTENSION_DIR_CHANGED)
         defer { extension_watcher.stop() }

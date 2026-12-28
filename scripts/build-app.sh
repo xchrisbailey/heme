@@ -167,6 +167,10 @@ for icon_name in MenuBarIconTemplate.png MenuBarIconTemplate@2x.png; do
     fi
 done
 
+if [[ -d "$ROOT/packaging/themes" ]]; then
+    cp -R "$ROOT/packaging/themes" "$RESOURCES_DIR/themes"
+fi
+
 echo "==> Signing $APP_DIR (identity: $SIGN_IDENTITY)"
 SIGN_ARGS=(--force --options runtime)
 if [[ "$SIGN_IDENTITY" != "-" ]]; then

@@ -924,7 +924,7 @@ test "form view draws labels, required marker, error live region, footer and dis
     let err_id = field0.child("error_row").child("error")
     let .Some(err_ix) = w.slab.shown.find(err_id) else { assert false; return }
     let .Some(err_color) = w.slab.shown.style[err_ix].color else { assert false; return }
-    assert err_color == ext_tone_color(.Error, palette_for(app.state.effective_theme))
+    assert err_color == ext_tone_color(.Error, palette_for(app.state.theme_id(), app.state.effective_theme))
     let .Some(err_node) = w.slab.v.decl.find(err_id) else { assert false; return }
     let live = false
     for mk in w.slab.v.decl.marks {
@@ -1030,7 +1030,7 @@ test "form focus follows Tab wrap, click and error focus" {
     let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
     assert fv_focused(app) == 4u64
     assert w.focused() == ext_form_focus_id(4u64, .Select)
-    assert fv_first_visible(app) > 0u64
+    assert w.rect_of(ext_form_focus_id(4u64, .Select)) is .Some(_)
 
     fv_step_key(mut w, mut app, .Tab, ui.Mods {})
     let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)

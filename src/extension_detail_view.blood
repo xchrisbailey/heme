@@ -115,13 +115,14 @@ pub fn attach_detail_shortcuts(mut v: ui.View<LauncherMsg>) {
 }
 
 pub fn draw_ext_detail_header(
+    app: LauncherApp,
     view: ExtensionView,
     pal: HemePalette,
     mut v: ui.View<LauncherMsg>,
 ) {
     let title_st = v.style(ui.Style {
         color: .Some(pal.text_primary)
-        font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+        font: ui.Font.sized(16.0, theme_face(app.art, ui.FACE_SEMIBOLD))
         text_trim: .Cap
     })
     v.row("search_bar", ui.Box {

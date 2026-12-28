@@ -277,6 +277,38 @@ test "config loaded broken blocks saving after the file is repaired" {
     }
 }
 
+test "config parses custom theme slugs case-insensitively" {
+    assert ThemeMode.parse("BLOOD-RUSH") is .Some(.BloodRush)
+    assert ThemeMode.parse(" neon-ronin ") is .Some(.NeonRonin)
+    assert ThemeMode.parse("Spirit-Grove") is .Some(.SpiritGrove)
+    assert ThemeMode.parse("PIXEL-DUNGEON") is .Some(.PixelDungeon)
+    assert ThemeMode.parse("not-a-theme").is_none()
+    assert ThemeMode.to_str(.BloodRush) == "blood-rush"
+    assert ThemeMode.to_str(.NeonRonin) == "neon-ronin"
+    assert ThemeMode.to_str(.SpiritGrove) == "spirit-grove"
+    assert ThemeMode.to_str(.PixelDungeon) == "pixel-dungeon"
+    assert Config.parse_toml("theme = \"BlOoD-RuSh\"\n").theme is .BloodRush
+    assert Config.parse_toml("theme = \"unknown\"\n").theme is .System
+}
+
+test "config custom theme round-trips through MemFs" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/heme/config.toml"
+        std.sys.Fs.make_dir_all("/cfg/heme")?
+        std.sys.write_text(path, "# note\nhotkey = \"opt+space\"\ntheme = \"light\"\n")?
+
+        let cfg = Config.load_from(path)
+        cfg.theme = .PixelDungeon
+        cfg.save_to(path)?
+
+        let saved_text = std.sys.Fs.read_text(path)?
+        assert saved_text.contains("# note")
+        assert saved_text.contains("theme = \"pixel-dungeon\"")
+        let reloaded = Config.load_from(path)
+        assert reloaded.theme is .PixelDungeon
+    }
+}
+
 /// Parses a TOML configuration string, falling back field-by-field (or wholly on syntax errors)
 /// to `Config.default()`.
 pub fn Config.parse_toml(text: str) -> Config {

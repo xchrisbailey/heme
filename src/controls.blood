@@ -1,0 +1,254 @@
+namespace heme
+
+priv fn button_ink(pal: HemePalette, kind: ui.kit.ButtonKind) -> (ui.Color, ui.Color) {
+    match kind {
+        .Primary => (pal.accent, pal.on_accent)
+        .Secondary => (pal.pill_bg, pal.text_primary)
+        .Ghost => (ui.Color.clear(), pal.text_secondary)
+        .Danger => (pal.pill_bg, pal.danger)
+    }
+}
+
+priv fn button_states(
+    pal: HemePalette,
+    kind: ui.kit.ButtonKind,
+    bg: ui.Color,
+    fg: ui.Color,
+) -> (Option<ui.Color>, Option<ui.Color>) {
+    match kind {
+        .Ghost => (.Some(pal.row_hover_bg), .Some(pal.row_selected_bg))
+        .Primary => (
+            .Some(ui.Color.mix_srgb(bg, fg, 0.07)),
+            .Some(ui.Color.mix_srgb(bg, fg, 0.14)),
+        )
+        .Secondary => (
+            .Some(ui.Color.mix_srgb(bg, fg, 0.10)),
+            .Some(ui.Color.mix_srgb(bg, fg, 0.18)),
+        )
+        .Danger => (
+            .Some(ui.Color.mix_srgb(bg, fg, 0.10)),
+            .Some(ui.Color.mix_srgb(bg, fg, 0.18)),
+        )
+    }
+}
+
+pub fn heme_button<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    spec: ui.kit.ButtonStyle,
+    theme: ui.tokens.Theme,
+    id: ThemeId,
+    pal: HemePalette,
+    move msg: Msg,
+) {
+    if !id.is_custom() {
+        ui.kit.button(mut v, key, label, spec, theme, move msg)
+        return
+    }
+    let (bg, fg) = button_ink(pal, spec.kind)
+    let m = spec.size.metrics()
+    let w: ui.Sizing = if spec.fill { .Fill } else { .Hug }
+    let font = ui.Font.aligned(m.font_pt, ui.FACE_MEDIUM, .Center)
+    if spec.disabled {
+        let _ = move msg
+        let st = v.style(ui.Style {
+            bg: .Some(bg)
+            radius: spec.radius
+            pad: m.pad
+            opacity: 0.45
+        })
+        v.row(key, ui.Box { style: st, w, h: .Fixed { pt: m.h }, align: .Center }, |mut v| {
+            v.describe(ui.DISABLED, "")
+            let label_st = v.style(ui.Style {
+                font
+                color: .Some(fg)
+            })
+            v.text_box("label", label, w, .Hug, label_st)
+        })
+        return
+    }
+    let (hover_bg, pressed_bg) = button_states(pal, spec.kind, bg, fg)
+    let action_id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font
+        bg: .Some(bg)
+        hover_bg
+        pressed_bg
+        color: .Some(fg)
+        radius: spec.radius
+        pad: m.pad
+        focus_for: action_id
+    })
+    v.button_box(key, label, w, .Fixed { pt: m.h }, st, move msg)
+}
+
+pub fn heme_switch<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    checked: bool,
+    move msg: Msg,
+    theme: ui.tokens.Theme,
+    id: ThemeId,
+    pal: HemePalette,
+) {
+    if !id.is_custom() {
+        ui.kit.switch(mut v, key, label, checked, move msg, theme)
+        return
+    }
+    let size = ui.kit.REGULAR_SWITCH
+    v.stack(key, ui.Box { h: .Fixed { pt: 42.0 } }, |mut v| {
+        let owner = v.scope_id().child("action")
+        let action_st = v.style(ui.Style {
+            pad: ui.Insets { left: 16.0, top: 12.0, right: size.w + 32.0, bottom: 12.0 }
+            bg: .Some(ui.Color.clear())
+        })
+        v.button_box("action", label, ui.Sizing.Fill, ui.Sizing.Fill, action_st, move msg)
+        v.describe_switch(checked)
+        let overlay_st = v.style(ui.Style {
+            pad: ui.Insets { left: 0.0, top: 0.0, right: 16.0, bottom: 0.0 }
+        })
+        v.row("overlay", ui.Box { h: .Fill, align: ui.Align.Center, style: overlay_st }, |mut v| {
+            v.decorative()
+            v.spacer("lead", ui.Sizing.Fill, ui.Sizing.Fill)
+            let response = motion.SNAP.enter
+            let track_st = v.style(ui.Style {
+                corners: .Capsule
+                bg: .Some(pal.control_off)
+                focus_for: owner
+            })
+            v.stack("track", ui.Box { w: .Fixed { pt: size.w }, h: .Fixed { pt: size.h }, style: track_st }, |mut v| {
+                let accent_st = v.style(ui.Style {
+                    corners: .Capsule
+                    bg: .Some(pal.accent)
+                    opacity: if checked { 1.0 } else { 0.0 }
+                    transition: .Curve(response)
+                })
+                v.col("accent", ui.Box { w: .Fill, h: .Fill, style: accent_st }, |mut _v| {})
+                let knob = size.thumb(if checked { 1.0 } else { 0.0 }, 0.0)
+                let rail_st = v.style(ui.Style {
+                    pad: ui.Insets {
+                        left: knob.x
+                        top: knob.y
+                        right: size.w - knob.w - knob.x
+                        bottom: knob.y
+                    }
+                })
+                v.col("rail", ui.Box { w: .Fill, h: .Fill, style: rail_st }, |mut v| {
+                    let thumb_st = v.style(ui.Style {
+                        corners: .Capsule
+                        bg: .Some(pal.on_accent)
+                        transition: .Curve(response)
+                        shadow_blur: 2.0
+                        shadow_dy: 0.5
+                        shadow_alpha: 0.24
+                    })
+                    v.col("thumb", ui.Box { w: .Fixed { pt: knob.w }, h: .Fixed { pt: knob.h }, style: thumb_st }, |mut _v| {})
+                })
+            })
+        })
+    })
+}
+
+// ui.kit keeps these private; they match its own checkbox so rows line up in every theme.
+priv const CHECKBOX_SIZE: f32 = 16.0
+priv const CHECKBOX_ROW_H: f32 = 28.0
+priv const CHECKBOX_GAP: f32 = 8.0
+
+pub fn heme_checkbox<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    checked: bool,
+    move msg: Msg,
+    theme: ui.tokens.Theme,
+    id: ThemeId,
+    pal: HemePalette,
+) {
+    if !id.is_custom() {
+        ui.kit.checkbox(mut v, key, label, if checked { .Checked } else { .Unchecked }, move msg, theme)
+        return
+    }
+    v.stack(key, ui.Box { h: .Fixed { pt: CHECKBOX_ROW_H } }, |mut v| {
+        let owner = v.scope_id().child("action")
+        let action_st = v.style(ui.Style {
+            pad: ui.Insets { left: CHECKBOX_SIZE + CHECKBOX_GAP, top: 6.0, right: 8.0, bottom: 6.0 }
+            bg: .Some(ui.Color.clear())
+            color: .Some(pal.text_primary)
+        })
+        v.button_box("action", label, .Fill, .Fill, action_st, move msg)
+        v.describe_switch(checked)
+        v.row("overlay", ui.Box { h: .Fill, align: .Center }, |mut v| {
+            v.decorative()
+            let box_st = v.style(ui.Style {
+                radius: 4.0
+                corners: .Rounded
+                border_w: if checked { 0.0 } else { 1.5 }
+                bg: .Some(if checked { pal.accent } else { pal.pill_bg })
+                border: if checked { .None } else { .Some(pal.text_muted) }
+                focus_for: owner
+            })
+            v.stack("box", ui.Box { style: box_st, w: .Fixed { pt: CHECKBOX_SIZE }, h: .Fixed { pt: CHECKBOX_SIZE } }, |mut v| {
+                let mark_st = v.style(ui.Style { opacity: if checked { 1.0 } else { 0.0 } })
+                v.system_symbol_styled("mark", "checkmark", CHECKBOX_SIZE, 11.0, 2, .Color { color: pal.on_accent }, mark_st)
+            })
+        })
+    })
+}
+
+pub fn heme_segments<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    labels: [str],
+    choice: u64,
+    width: f32,
+    theme: ui.tokens.Theme,
+    id: ThemeId,
+    pal: HemePalette,
+    pick: |u64| -> Msg,
+) {
+    if !id.is_custom() {
+        ui.kit.segments(mut v, key, labels, choice, width, theme, pick)
+        return
+    }
+    let count = labels.len()
+    if count == 0u64 || !std.f32.is_finite(width) || width <= 4.0 { return }
+    let w = (width - 4.0) / count.to_f32()
+    let st = v.style(ui.Style {
+        radius: 9.0
+        pad: ui.Insets.xy(2.0, 2.0)
+        bg: .Some(pal.pill_bg)
+    })
+    v.stack(key, ui.Box { style: st, w: ui.Sizing.Fixed { pt: width }, h: ui.Sizing.Fixed { pt: 30.0 } }) { mut v =>
+        v.row("rail", ui.Box.fill()) { mut v =>
+            v.decorative()
+            if choice < count {
+                v.spacer("left", .Fixed { pt: choice.to_f32() * w }, .Fill)
+                let choice_st = v.style(ui.Style {
+                    radius: 7.0
+                    transition: .Curve(motion.SNAP.enter)
+                    bg: .Some(pal.accent)
+                })
+                v.rect("choice", ui.Box { style: choice_st, w: ui.Sizing.Fixed { pt: w }, h: .Fill })
+            }
+        }
+        v.row("items", ui.Box.fill()) { mut v =>
+            for i in 0..count {
+                let lbl = labels[i]
+                let selected = i == choice
+                let item_id = v.scope_id().child(lbl)
+                let item_st = v.style(ui.Style {
+                    font: ui.Font.aligned(12.0, 0u8, .Center)
+                    focus_for: item_id
+                    radius: 7.0
+                    bg: .Some(ui.Color.clear())
+                    hover_bg: if selected { .None } else { .Some(pal.row_hover_bg) }
+                    color: .Some(if selected { pal.on_accent } else { pal.text_muted })
+                })
+                v.button_box(lbl, lbl, ui.Sizing.Fixed { pt: w }, .Fill, item_st, pick(i))
+                v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+            }
+        }
+    }
+}

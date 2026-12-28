@@ -97,11 +97,11 @@ pub fn ExtImageCache.ensure_decoded(mut cache: ExtImageCache, path: str) needs {
     }
     cache.tick = cache.tick + 1u64
     cache.decode_attempts = cache.decode_attempts + 1u64
-    match MacPlatform.decode_image(path) {
+    match MacPlatform.decode_icon(path) {
         .Some(img) => {
             cache.entries.push(ExtImageEntry {
                 path: path.clone()
-                state: .Decoded { width: img.width, height: img.height, rgba: img.rgba }
+                state: .Decoded { width: img.w.to_u32(), height: img.h.to_u32(), rgba: img.rgba }
                 last_used: cache.tick
             })
         }

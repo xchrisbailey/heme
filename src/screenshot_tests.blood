@@ -2,7 +2,7 @@ namespace heme
 
 /// Renders app through draw_launcher into an offscreen headless window and saves a PNG.
 /// Add a shot by building a LauncherApp and calling shot(app, compute_panel_height(app.state), path).
-pub fn shot(mut app: LauncherApp, height: f32, path: str) -> bool needs { ui.WindowHost } {
+pub fn shot(mut app: LauncherApp, height: f32, path: str) -> bool needs { std.sys.Env, ui.WindowHost, MacPlatform } {
     let sh = ui.Window.open(
         PANEL_WIDTH_PT,
         height,
@@ -11,6 +11,7 @@ pub fn shot(mut app: LauncherApp, height: f32, path: str) -> bool needs { ui.Win
         ui.SurfaceMode.Headless { scale: ui.BackingScale.Retina2x },
     )
     if !sh.is_open() { return false }
+    app.art = load_theme_art(mut sh, app.state.theme_id())
     let _ = app.ext_images.flush(mut sh)
     let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, height)
     w.invalidate()
@@ -288,7 +289,7 @@ priv fn shot_form_app(theme: ui.tokens.Theme, select_open: bool) -> LauncherApp 
 }
 
 test "writes launcher screenshots when HEME_SHOTS is set" {
-    provide { std.sys.SystemEnv, ui.WindowHost } {
+    provide { std.sys.SystemEnv, ui.WindowHost, HemeMacSys, MacPlatformLive } {
         let dir = shot_dir()
         if dir.is_empty() {
             std.test.skip("HEME_SHOTS is not set")
@@ -431,7 +432,7 @@ priv fn shot_settings_app(theme: ui.tokens.Theme) -> LauncherApp {
 }
 
 test "writes extension settings screenshots when HEME_SHOTS is set" {
-    provide { std.sys.SystemEnv, ui.WindowHost } {
+    provide { std.sys.SystemEnv, ui.WindowHost, HemeMacSys, MacPlatformLive } {
         let dir = shot_dir()
         if dir.is_empty() {
             std.test.skip("HEME_SHOTS is not set")
@@ -445,5 +446,58 @@ test "writes extension settings screenshots when HEME_SHOTS is set" {
         assert shot(mut empty, compute_panel_height(empty.state), shot_join(dir, "extensions-empty-dark.png"))
         let settings = shot_settings_app(.Dark)
         assert shot(mut settings, compute_panel_height(settings.state), shot_join(dir, "settings-dark.png"))
+    }
+}
+
+priv fn shot_search_app() -> LauncherApp {
+    let app = shot_app(.Dark, 6u64)
+    app.index = AppIndex {
+        apps: [
+            AppEntry.make("Safari", "", "/System/Cryptexes/App/System/Applications/Safari.app", "/System/Cryptexes/App/System/Applications/Safari.app", "com.apple.Safari", "System", 5i64)
+            AppEntry.make("Stocks", "", "/System/Applications/Stocks.app", "/System/Applications/Stocks.app", "com.apple.stocks", "System", 3i64)
+        ]
+    }
+    for title in ["Search Bookmarks", "Search GitHub Repositories"] {
+        app.index.apps.push(AppEntry.make_command(CommandEntrySpec {
+            ext_id: "demo"
+            ext_name: "Demo Extension"
+            command_id: title.clone()
+            ext_dir: "/cfg/extensions/demo"
+            title: title.clone()
+            keyword: ""
+            icon: .Symbol("bookmark.fill")
+            view: .List
+            filter: .Heme
+        }))
+    }
+    let _ = shot_reduce(mut app, .QueryChanged("sea"))
+    move app
+}
+
+test "writes themed extension screenshots when HEME_SHOTS is set" {
+    provide { std.sys.SystemEnv, ui.WindowHost, HemeMacSys, MacPlatformLive } {
+        let dir = shot_dir()
+        if dir.is_empty() {
+            std.test.skip("HEME_SHOTS is not set")
+            return
+        }
+        let modes: Vec<ThemeMode> = [.BloodRush, .NeonRonin, .SpiritGrove, .PixelDungeon]
+        for mode in modes {
+            let theme = resolve_theme(mode, true)
+            let pages: Vec<(str, LauncherApp)> = [
+                ("search", shot_search_app())
+                ("list", shot_list_app(theme))
+                ("detail", shot_detail_app(theme, false))
+                ("form", shot_form_app(theme, false))
+                ("extensions", shot_extensions_app(theme, false))
+                ("settings", shot_settings_app(theme))
+            ]
+            for (name, page) in move pages {
+                let app = page
+                app.state.config.theme = mode
+                app.state.effective_theme = theme
+                assert shot(mut app, compute_panel_height(app.state), shot_join(dir, "${ThemeId.slug(ThemeId.of(mode))}-${name}.png"))
+            }
+        }
     }
 }

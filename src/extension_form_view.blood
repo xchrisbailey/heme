@@ -662,7 +662,7 @@ pub fn LauncherState.reduce_ext_form(mut state: LauncherState, move msg: ExtForm
 
 pub fn draw_extension_form(app: LauncherApp, view: ExtensionView, pal: HemePalette, mut v: ui.View<LauncherMsg>) {
     let theme = app.state.effective_theme
-    let styles = heme_list_styles(mut v, pal)
+    let styles = heme_list_styles(app, pal, mut v)
     let .Some(form) = view.form else { return }
     let state = form.state
     let panel_h = ext_form_panel_height(app.state.config.max_results)
@@ -673,22 +673,22 @@ pub fn draw_extension_form(app: LauncherApp, view: ExtensionView, pal: HemePalet
     let end = ext_form_visible_end(form, body_h)
     let label_st = v.style(ui.Style {
         color: .Some(pal.text_secondary)
-        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        font: ui.Font.sized(12.0, theme_face(app.art, ui.FACE_MEDIUM))
         text_trim: .Cap
     })
     let err_st = v.style(ui.Style {
         color: .Some(ext_tone_color(.Error, pal))
-        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        font: ui.Font.sized(11.5, theme_face(app.art, ui.FACE_REGULAR))
         text_trim: .Cap
     })
     let hint_st = v.style(ui.Style {
         color: .Some(if state.discard_armed { ext_tone_color(.Error, pal) } else { pal.text_muted })
-        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        font: ui.Font.sized(11.5, theme_face(app.art, ui.FACE_REGULAR))
         text_trim: .Cap
     })
     let title_st = v.style(ui.Style {
         color: .Some(pal.text_primary)
-        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+        font: ui.Font.sized(15.0, theme_face(app.art, ui.FACE_SEMIBOLD))
         text_trim: .Cap
     })
 
@@ -845,8 +845,16 @@ pub fn draw_extension_form(app: LauncherApp, view: ExtensionView, pal: HemePalet
                                         .Checked(on) => on
                                         _ => false
                                     }
-                                    let cs: ui.kit.CheckState = if checked { .Checked } else { .Unchecked }
-                                    ui.kit.checkbox(mut v, "control", cached.label_text, cs, .ExtForm { msg: .Toggle { field: i } }, theme)
+                                    heme_checkbox(
+                                        mut v,
+                                        "control",
+                                        cached.label_text,
+                                        checked,
+                                        .ExtForm { msg: .Toggle { field: i } },
+                                        theme,
+                                        app.state.theme_id(),
+                                        pal,
+                                    )
                                 }
                                 .Select => {
                                     let selected: Option<u64> = if open_here {
@@ -889,12 +897,12 @@ pub fn draw_extension_form(app: LauncherApp, view: ExtensionView, pal: HemePalet
             if show_failed_footer {
                 match view.status {
                     .Failed { message, .. } => {
-                        draw_ext_failure_footer(message, pal, theme, mut v)
+                        draw_ext_failure_footer(app, message, pal, mut v)
                     }
                     _ => ()
                 }
             } else {
-                if !draw_ext_footer_notice(view, pal, mut v) {
+                if !draw_ext_footer_notice(app, view, pal, mut v) {
                     let hint = if state.discard_armed { EXT_FORM_DISCARD_HINT } else { EXT_FORM_SUBMIT_HINT }
                     v.text_box("hints", hint, .Fill, .Hug, hint_st)
                 }
@@ -905,15 +913,17 @@ pub fn draw_extension_form(app: LauncherApp, view: ExtensionView, pal: HemePalet
                     justify: .End
                     gap: 10.0
                 }, |mut v| {
-                    ui.kit.button(
+                    heme_button(
                         mut v,
                         "submit",
                         state.submit_title,
                         ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: submitting },
                         theme,
+                        app.state.theme_id(),
+                        pal,
                         .ExtForm { msg: .Submit },
                     )
-                    draw_ext_footer_status(view, pal, styles, mut v)
+                    draw_ext_footer_status(app, view, pal, styles, mut v)
                 })
             }
         }
