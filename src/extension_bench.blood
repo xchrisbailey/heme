@@ -1,0 +1,34 @@
+namespace heme
+
+pub fn bench_filter_5000(mut b: std.perf.Bencher) -> u64 {
+    let items: Vec<ExtItem> = Vec.with_capacity(5000u64)
+    for i in 0..5000u64 {
+        let kw1: Vec<str> = ["pr", "github"]
+        let kw2: Vec<str> = ["issue", "bug"]
+        let actions: Vec<ExtAction> = []
+        items.push(ExtItem {
+            id: "item-${i}"
+            title: "Pull Request ${i} in project alpha"
+            subtitle: "opened by user${i}"
+            accessory: "open"
+            icon: "star"
+            keywords: if i % 2u64 == 0u64 { kw1 } else { kw2 }
+            actions
+        })
+    }
+    let data: ExtViewData = .List {
+        items: move items
+        placeholder: "Search pull requests"
+        empty: "No results"
+        truncated: false
+    }
+    let view = ExtensionView.new(1u64, ExtViewIdentity { ext_id: "bench", command_id: "search", title: "Pull Requests", ext_dir: "/ext/bench" }, .Heme, "", .Open { query: "" })
+    view.set_body(move data)
+    view.query = "pr"
+    let acc: u64 = 0u64
+    while b.step() {
+        view.rebuild_visible()
+        acc = acc + view.visible.len()
+    }
+    acc
+}

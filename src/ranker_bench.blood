@@ -66,6 +66,7 @@ priv fn build_bench_catalog_350_mixed() -> AppIndex {
             ext_id: "bench-ext-${i / 20u64}"
             ext_name: "Bench Extension ${i / 20u64}"
             command_id: "cmd${i}"
+            ext_dir: "/cfg/extensions/bench-ext-${i / 20u64}"
             title: title.clone()
             keyword: keyword.clone()
             icon: .Symbol("puzzlepiece.extension")

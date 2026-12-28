@@ -4,6 +4,7 @@ pub const HOTKEY_SUMMON_ID: u32 = 1u32
 pub const EV_APP_DIR_CHANGED: u32 = 0x4001u32
 pub const EV_MENUBAR_ACTION: u32 = 0x4002u32
 pub const EV_UPDATER_EVENT: u32 = 0x4003u32
+pub const EV_EXTENSION_HOST: u32 = 0x4004u32
 pub const PREWARM_LIMIT: u64 = 32u64
 
 pub const DEFAULT_BUNDLE_ID: str = "com.xchrisbailey.heme"
@@ -73,7 +74,8 @@ priv fn execute_actions(
     mut w: ui.Scene<LauncherMsg>,
     mb_handle: Option<MenuBarHandle>,
     upd_client: bsparkle.ClientHandle,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, ui.WindowHost, MacPlatform } {
+    mut host: ExtensionHost,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, MacPlatform } {
     let keep_running = true
     for act in move actions {
         match move act {
@@ -89,6 +91,7 @@ priv fn execute_actions(
                 sh.set_visible(true)
             }
             .HidePanel { restore_pid } => {
+                host.cancel_scheduled()
                 if restore_pid > 0 {
                     let _ = sh.hide_to_app(restore_pid)
                 } else {
@@ -109,7 +112,7 @@ priv fn execute_actions(
                 let ok = sh.register_hotkey(HOTKEY_SUMMON_ID, chord.key_code, chord.mods)
                 let follow = app.state.on_hotkey_rebind_result(chord, ok)
                 if !follow.is_empty() {
-                    let still = execute_actions(move follow, mut app, mut sh, mut w, mb_handle, upd_client)
+                    let still = execute_actions(move follow, mut app, mut sh, mut w, mb_handle, upd_client, mut host)
                     if !still { keep_running = false }
                 }
                 w.invalidate()
@@ -118,7 +121,7 @@ priv fn execute_actions(
                 let status = MacPlatform.set_login_item(enabled)
                 let follow = app.state.on_login_item_result(status)
                 if !follow.is_empty() {
-                    let still = execute_actions(move follow, mut app, mut sh, mut w, mb_handle, upd_client)
+                    let still = execute_actions(move follow, mut app, mut sh, mut w, mb_handle, upd_client, mut host)
                     if !still { keep_running = false }
                 }
                 w.invalidate()
@@ -161,16 +164,22 @@ priv fn execute_actions(
             .UpdateTheme { theme } => {
                 let _ = sh.set_theme(theme)
                 let _ = sh.set_glass(glass_knobs_for(theme))
+                host.update_appearance(if theme is .Light { "light" } else { "dark" })
                 w.invalidate()
             }
             .FocusSearch => {
                 focus_search_field(mut app, mut sh, mut w)
             }
             .Quit => {
+                host.shutdown()
                 keep_running = false
             }
-            .SendExtRequest { .. } => {}
-            .ScheduleExtQuery { .. } => {}
+            .SendExtRequest { token, ext_id, req } => {
+                host.submit(token, ext_id, move req)
+            }
+            .ScheduleExtQuery { token, ext_id, command_id, text } => {
+                host.schedule_query(token, ext_id, command_id, text, std.sys.Clock.now())
+            }
             .CopyText { text } => {
                 let _ = sh.clipboard_write(text)
             }
@@ -244,6 +253,13 @@ priv fn run_launcher() -> u8 needs {
         let index = build_catalog(AppIndex.scan(cfg), ext_scan, ext_store)
         let now_s = now_epoch_s()
         let sys_dark = MacPlatform.system_is_dark()
+        let host_home = std.sys.Env.var("HOME") ?? ""
+        let host_theme = resolve_theme(cfg.theme, sys_dark)
+        let host_appearance = if host_theme is .Light { "light" } else { "dark" }
+        let host_version = if bundle_ver.is_empty() { DEFAULT_APP_VERSION.clone() } else { bundle_ver.clone() }
+        let host_manifests = enabled_extension_manifests(ext_scan.loaded, ext_store)
+        let host_cfg = HostConfig.new(host_manifests, cfg.extension_settings, host_version, host_appearance, host_home)
+        with_extension_host(host_cfg, |mut host| -> u8 {
         let login_st = MacPlatform.login_item_status()
         let init_running = MacPlatform.running_bundle_ids()
 
@@ -292,6 +308,19 @@ priv fn run_launcher() -> u8 needs {
             }
         }
 
+        let host_wake: Option<ui.FdWake> = if host.wake_fd() >= 0 {
+            sh.watch_fd(host.wake_fd(), EV_EXTENSION_HOST)
+        } else {
+            .None
+        }
+        defer {
+            let taken = std.mem.take(mut host_wake)
+            if taken is .Some(fw) {
+                let fw_mut = fw
+                fw_mut.close()
+            }
+        }
+
         let mb_handle = MacPlatform.menubar_create(state.config.show_menu_bar_icon)
         defer {
             if mb_handle is .Some(mb) {
@@ -312,6 +341,7 @@ priv fn run_launcher() -> u8 needs {
         }
 
         let home = std.sys.Env.var("HOME") ?? ""
+        state.home = home.clone()
         let watch_dirs = watch_root_dirs(home, state.config.extra_dirs.view_of())
         let watch_handle = MacPlatform.watch_start(watch_dirs.view_of())
         defer {
@@ -355,12 +385,18 @@ priv fn run_launcher() -> u8 needs {
 
         let running = true
         while running {
+            let wait_now = std.sys.Clock.now()
             let wait_ms: u64 = if !app.state.visible {
                 60_000u64
-            } else if w.wants_frame() {
+            } else if w.wants_frame() || extension_images_pending(app) {
                 16u64
             } else {
                 60_000u64
+            }
+            if host.next_wait_ms(wait_now) is .Some(host_ms) {
+                if host_ms < wait_ms {
+                    wait_ms = host_ms
+                }
             }
             let n = sh.poll_window(wait_ms, mut ev_buf.items.slice_mut(0u64, 32u64), mut w, outline)
             app.now_s = now_epoch_s()
@@ -387,6 +423,27 @@ priv fn run_launcher() -> u8 needs {
                                 running = false
                                 break
                             }
+                        }
+                    }
+                    if !running {
+                        break
+                    }
+                } else if ev.kind == EV_EXTENSION_HOST {
+                    host.ack_wake()
+                    if host_wake is .Some(fw) {
+                        let _ = fw.rearm()
+                    }
+                    let hevents = host.drain_events()
+                    for hev in move hevents {
+                        let msg: LauncherMsg = match move hev {
+                            .Replied { token, reply } => .ExtReplied { token, reply }
+                            .Failed { token, reason, log_tail } => .ExtFailed { token, reason, log_tail }
+                        }
+                        deliver_ext_msg(mut w, mut app, move msg)
+                        let acts = std.mem.take(mut app.pending_actions)
+                        if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
+                            running = false
+                            break
                         }
                     }
                     if !running {
@@ -431,7 +488,7 @@ priv fn run_launcher() -> u8 needs {
                                     app.frecency,
                                     app.now_s,
                                 )
-                                if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client) {
+                                if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
                                     running = false
                                     break
                                 }
@@ -448,7 +505,7 @@ priv fn run_launcher() -> u8 needs {
                                     app.frecency,
                                     app.now_s,
                                 )
-                                if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client) {
+                                if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
                                     running = false
                                     break
                                 }
@@ -467,7 +524,7 @@ priv fn run_launcher() -> u8 needs {
                                 )
                                 app.state.set_update_state(.Checking)
                                 acts.push(.CheckForUpdates)
-                                if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client) {
+                                if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
                                     running = false
                                     break
                                 }
@@ -486,7 +543,7 @@ priv fn run_launcher() -> u8 needs {
                 } else if ev.kind == ui.engine.EV_HOTKEY && ev.a.to_u32() == HOTKEY_SUMMON_ID {
                     if app.state.visible {
                         let acts = app.state.reduce(.Dismiss, app.index, mut app.ranker, mut app.frecency, app.now_s)
-                        if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client) {
+                        if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
                             running = false
                             break
                         }
@@ -503,14 +560,14 @@ priv fn run_launcher() -> u8 needs {
                             app.frecency,
                             app.now_s,
                         )
-                        if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client) {
+                        if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
                             running = false
                             break
                         }
                     }
                 } else if ev.kind == ui.engine.EV_BLUR {
                     let acts = app.state.on_blur()
-                    if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client) {
+                    if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
                         running = false
                         break
                     }
@@ -522,14 +579,14 @@ priv fn run_launcher() -> u8 needs {
                     if ev.input(0.0, 0.0) is .Some(.Key { key, mods }) {
                         if key is .Escape {
                             let acts = app.state.reduce(.CancelRecordHotkey, app.index, mut app.ranker, mut app.frecency, app.now_s)
-                            if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client) {
+                            if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
                                 running = false
                                 break
                             }
                             w.invalidate()
                         } else if HotkeyChord.from_key_event(key, mods) is .Some(chord) {
                             let acts = app.state.reduce(.RecordedHotkey(chord), app.index, mut app.ranker, mut app.frecency, app.now_s)
-                            if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client) {
+                            if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
                                 running = false
                                 break
                             }
@@ -539,7 +596,7 @@ priv fn run_launcher() -> u8 needs {
                     let alive = sh.route_event_with(ev, mut w, mut app, draw_launcher, on_launcher_msg)
                     if !app.pending_actions.is_empty() {
                         let drained = std.mem.take(mut app.pending_actions)
-                        if !execute_actions(move drained, mut app, mut sh, mut w, mb_handle, upd_client) {
+                        if !execute_actions(move drained, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
                             running = false
                             break
                         }
@@ -551,7 +608,14 @@ priv fn run_launcher() -> u8 needs {
                 }
             }
 
+            if running {
+                host.flush_due(std.sys.Clock.now(), app.state.ext_views)
+            }
+
             if running && app.state.visible {
+                if prepare_extension_images(mut app, mut sh) {
+                    w.invalidate()
+                }
                 let kind = w.step_host_with(app, mut sh, draw_launcher)
                 if !(kind is .Idle) || sh.has_pending_submit() {
                     let _ = sh.present(mut w, kind, w.wants_frame())
@@ -559,7 +623,9 @@ priv fn run_launcher() -> u8 needs {
             }
         }
 
+        host.shutdown()
         0u8
+        })
     })
 }
 

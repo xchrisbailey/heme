@@ -4,6 +4,7 @@ pub struct CommandEntrySpec {
     pub ext_id: str
     pub ext_name: str
     pub command_id: str
+    pub ext_dir: str
     pub title: str
     pub keyword: str
     pub icon: ExtIcon
@@ -24,6 +25,7 @@ pub fn AppEntry.make_command(spec: CommandEntrySpec) -> AppEntry {
         kind: .Command {
             ext_id: spec.ext_id.clone()
             command_id: spec.command_id.clone()
+            ext_dir: spec.ext_dir.clone()
             icon: spec.icon.clone()
             keyword: spec.keyword.clone()
             view: spec.view
@@ -50,6 +52,7 @@ pub fn build_catalog(apps: AppIndex, scan: ExtensionScan, store: ExtensionStore)
                 ext_id: manifest.id.clone()
                 ext_name: manifest.name.clone()
                 command_id: cmd.id.clone()
+                ext_dir: manifest.dir.clone()
                 title: cmd.title.clone()
                 keyword: cmd.keyword.clone()
                 icon: cmd.icon.clone()
