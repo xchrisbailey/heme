@@ -6,8 +6,8 @@ group: "guide"
 summary: Annotated config.toml reference, hotkey syntax, on-disk storage paths, and verified bsparkle auto-updates.
 prev_path: /docs/shortcuts-and-search/
 prev_title: Shortcuts & Search
-next_path: /docs/extensions/
-next_title: Extensions Overview
+next_path: /docs/clipboard-history/
+next_title: Clipboard History
 ---
 
 ## File Location
@@ -30,10 +30,14 @@ hotkey = "opt+space"
 launch_at_login = false
 show_menu_bar_icon = true
 auto_check_updates = true
-theme = "system" # "system", "dark", or "light"
+theme = "system"
 max_results = 8  # clamped to 4..=15
 extra_dirs = []
 excluded_apps = []
+clipboard_history = false
+clipboard_max_items = 500
+clipboard_max_days = 30
+clipboard_ignored_apps = []
 
 # Per-extension settings tables are forwarded to `initialize`
 [extensions.typescript-github]
@@ -46,10 +50,14 @@ api_url = "https://api.github.com"
 | `launch_at_login` | `false` | Synced with macOS `SMAppService` |
 | `show_menu_bar_icon` | `true` | Shows or hides the Erythro-Dash menu bar glyph |
 | `auto_check_updates` | `true` | Automatically checks `update.json` via `bsparkle` |
-| `theme` | `"system"` | `"system"`, `"dark"`, or `"light"` |
+| `theme` | `"system"` | `"system"`, `"dark"`, `"light"`, `"blood-rush"`, `"neon-ronin"`, `"spirit-grove"`, or `"pixel-dungeon"` |
 | `max_results` | `8` | Integer clamped to `4..=15` |
 | `extra_dirs` | `[]` | Additional directories scanned at depth `2` |
 | `excluded_apps` | `[]` | Apps to omit from search results |
+| `clipboard_history` | `false` | Records what you copy. See [Clipboard History](/docs/clipboard-history/) |
+| `clipboard_max_items` | `500` | Unpinned items to keep, up to `100000` |
+| `clipboard_max_days` | `30` | Days to keep unpinned items, up to `36500` |
+| `clipboard_ignored_apps` | `[]` | Bundle ids of apps whose copies are skipped |
 | `[extensions.<id>]` | `{}` | Arbitrary TOML table passed to the extension as `settings` |
 
 > [!IMPORTANT]
@@ -78,6 +86,7 @@ Canonical serialization always writes modifiers in the order `ctrl+opt+shift+cmd
 | `$XDG_CONFIG_HOME/heme/config.toml` (or `~/.config/heme/config.toml`) | Launcher & extension settings | You & Heme |
 | `$XDG_CONFIG_HOME/heme/extensions/<id>/` (or `~/.config/heme/extensions/<id>/`) | Extension manifests, code, and icons | You |
 | `~/Library/Application Support/heme/frecency.json` | Launch counts & timestamps | Heme |
+| `~/Library/Application Support/heme/clipboard/` | Clipboard history, once turned on (not encrypted) | Heme |
 | `~/Library/Application Support/heme/extensions.json` | Enabled/disabled state per extension | Heme |
 | `~/Library/Application Support/heme/extension-data/<id>/` | Persistent extension data (`data_dir`) | The extension |
 | `~/Library/Caches/heme/extensions/<id>/` | Disposable extension cache (`cache_dir`) | The extension |

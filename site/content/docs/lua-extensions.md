@@ -1,7 +1,7 @@
 ---
 title: Lua Extensions
-order: 6
-chapter: "06"
+order: 8
+chapter: "08"
 group: "extensions"
 summary: Use Heme's zero-install built-in Lua 5.1 host, the complete heme.* API table, JSON encoding rules, and safety limits.
 prev_path: /docs/extension-views/

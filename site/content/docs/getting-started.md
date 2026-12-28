@@ -17,7 +17,7 @@ next_title: Shortcuts & Search
 
 Download the latest signed and notarized disk image from [GitHub Releases](https://github.com/xchrisbailey/heme/releases/latest):
 
-1. Open `Heme-0.2.1-arm64.dmg`.
+1. Open the downloaded `Heme-<version>-arm64.dmg`.
 2. Drag **Heme.app** into `/Applications`.
 3. Launch Heme and press <kbd>⌥ Space</kbd>.
 
@@ -53,8 +53,8 @@ open ~/.cache/heme/dist/Heme.app
 You can override signing or update settings via environment variables:
 
 ```sh
-VERSION=0.2.1 \
-BUILD_VERSION=0.2.1 \
+VERSION=0.3.0 \
+BUILD_VERSION=0.3.0 \
 BUNDLE_ID=com.xchrisbailey.heme \
 SIGN_IDENTITY="Developer ID Application: ..." \
 BSPARKLE_PUBLIC_KEY="<base64-ed25519-public-key>" \
@@ -68,7 +68,8 @@ Heme runs as a macOS accessory process (`LSUIElement = true`), so it intentional
 
 - Look for the tiny **Erythro-Dash** glyph in your menu bar with **Open Heme**, **Settings…**, **Check for Updates…**, and **Quit Heme**.
 - Press <kbd>⌥ Space</kbd> from any Space — including fullscreen apps — to summon the Liquid Glass overlay on the display where your pointer lives.
-- Press <kbd>⌘,</kbd> while Heme is open to toggle inline Settings, where you can rebind the hotkey, switch `System`/`Dark`/`Light` themes, or enable **Launch at Login** (`SMAppService`).
+- Press <kbd>⌘,</kbd> while Heme is open to toggle inline Settings, where you can rebind the hotkey, pick a theme, enable **Launch at Login** (`SMAppService`), or turn on [built-in extensions](/docs/built-in-extensions/).
+- Type `clip` to set up [Clipboard History](/docs/clipboard-history/), which is off until you turn it on.
 
 > [!NOTE]
 > Pressing <kbd>Esc</kbd> or clicking outside the overlay dismisses Heme cleanly without stealing focus from the previously active app.

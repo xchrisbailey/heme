@@ -3,7 +3,7 @@ title: Shortcuts & Search
 order: 2
 chapter: "02"
 group: "guide"
-summary: Every default keyboard shortcut, how fuzzy + frecency ranking works, indexed folders, and live directory watching.
+summary: Every default keyboard shortcut, the calculator, how fuzzy + frecency ranking works, indexed folders, and live directory watching.
 prev_path: /docs/getting-started/
 prev_title: Getting Started
 next_path: /docs/configuration/
@@ -17,13 +17,33 @@ next_title: Configuration
 | `⌥ Space` | Summon / dismiss Heme (configurable) |
 | `↓` / `Ctrl+N` / `Tab` | Next result |
 | `↑` / `Ctrl+P` / `Shift+Tab` | Previous result |
-| `↵` | Launch or focus selected app (primary action in extensions) |
-| `⌘↵` | Reveal selected app in Finder (secondary action in extensions) |
-| `⌘K` | Open the action menu inside an extension view |
+| `↵` | Launch or focus selected app, open a command, copy a calculator answer, or run an item's first action |
+| `⌘↵` | Reveal selected app in Finder, run an item's second action, or submit a form |
+| `⌘K` | Show the actions of the selected item or page |
+| `⌘R` | Retry a failed extension request, or reload an extension that changed |
 | `⌘1`–`⌘9` | Launch visible result #1–#9 immediately |
-| `Esc` | Cancel hotkey recording → exit Settings → clear query → dismiss & restore focus |
+| `Esc` | Cancel hotkey recording → exit Settings → clear query → back one extension view → dismiss & restore focus |
 | `⌘,` | Toggle inline Settings view |
 | `⌘Q` | Quit Heme |
+
+## Calculator & Unit Conversion
+
+Type a sum or a conversion into search. The answer is the first row, and <kbd>↵</kbd> copies it as a plain number. Everything is worked out on your Mac.
+
+| Type | Answer |
+| --- | --- |
+| `(2+3)*4` | `20` |
+| `20% of 50` | `10` |
+| `200 + 10%` | `220` |
+| `2^10` | `1,024` |
+| `sqrt(16)` | `4` |
+| `5 km to mi` | `3.106856 mi` |
+| `72f to c` | `22.22222 °C` |
+| `1 GB in MB` | `1,000 MB` |
+
+- **Functions:** `sqrt`, `cbrt`, `abs`, `round`, `floor`, `ceil`, `sin`, `cos`, `tan`, `ln`, `log` (base 10), and `exp`, plus `pi`, `tau`, `e`, and `mod`.
+- **Units:** length, mass, volume, area, time, speed, data, and temperature. Cups, pints, quarts, and gallons are US sizes.
+- Currency is not supported, because rates need the network.
 
 ## Fuzzy & Acronym Ranking
 

@@ -1,7 +1,7 @@
 ---
 title: Protocol v1
-order: 8
-chapter: "08"
+order: 10
+chapter: "10"
 group: "extensions"
 summary: Wire-level JSON-RPC 2.0 specification covering lifecycle, cancellation, payloads, errors, and hard limits.
 prev_path: /docs/typescript-and-executables/
@@ -45,7 +45,7 @@ stdout is strictly reserved for protocol lines. Stray text without `"jsonrpc"` i
 ### Example Requests
 
 ```json
-{"jsonrpc":"2.0","method":"initialize","params":{"api":1,"heme_version":"0.2.1","extension_id":"github-prs","settings":{"api_url":"https://api.github.com"},"data_dir":"/Users/you/Library/Application Support/heme/extension-data/github-prs","cache_dir":"/Users/you/Library/Caches/heme/extensions/github-prs","appearance":"dark"},"id":1}
+{"jsonrpc":"2.0","method":"initialize","params":{"api":1,"heme_version":"0.3.0","extension_id":"github-prs","settings":{"api_url":"https://api.github.com"},"data_dir":"/Users/you/Library/Application Support/heme/extension-data/github-prs","cache_dir":"/Users/you/Library/Caches/heme/extensions/github-prs","appearance":"dark"},"id":1}
 ```
 
 ```json
