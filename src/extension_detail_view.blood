@@ -4,7 +4,6 @@ pub const EXT_DETAIL_BODY_H_PT: f32 = SETTINGS_H_PT - SEARCH_BAR_H_PT - 1.0 - 1.
 pub const EXT_DETAIL_PAD_X_PT: f32 = 18.0
 pub const EXT_DETAIL_PAD_Y_PT: f32 = 10.0
 pub const EXT_DETAIL_VIEWPORT_H_PT: f32 = EXT_DETAIL_BODY_H_PT - 2.0 * EXT_DETAIL_PAD_Y_PT
-pub const EXT_DETAIL_CONTENT_W_PT: f32 = PANEL_WIDTH_PT - 2.0 * EXT_DETAIL_PAD_X_PT
 pub const EXT_DETAIL_STEP_PT: f32 = 40.0
 pub const EXT_DETAIL_PAGE_PT: f32 = EXT_DETAIL_VIEWPORT_H_PT - 19.0
 pub const EXT_DETAIL_LINK_MENU_MAX: u64 = 20u64
@@ -155,16 +154,6 @@ priv fn ext_detail_clamp_scroll(cache: ExtDetailCache) -> f32 {
     }
 }
 
-pub fn ext_detail_scroll_of(view: ExtensionView) -> f32 {
-    if view.detail_cache == 0u64 { return 0.0 }
-    std.hot.with_box<ExtDetailCache, f32>(view.detail_cache, |cache| ext_detail_clamp_scroll(cache))
-}
-
-pub fn ext_detail_layout_builds(view: ExtensionView) -> u64 {
-    if view.detail_cache == 0u64 { return 0u64 }
-    std.hot.with_box<ExtDetailCache, u64>(view.detail_cache, |cache| cache.layout_builds)
-}
-
 pub fn ext_detail_scroll_by(view: ExtensionView, dy: f32) {
     if view.detail_cache == 0u64 || !std.f32.is_finite(dy) { return }
     std.hot.with_box_mut<ExtDetailCache, ()>(view.detail_cache, |mut cache| {
@@ -207,18 +196,6 @@ priv fn ext_detail_build_layout(
         }
         cache.scroll = ext_detail_clamp_scroll(cache)
     }
-}
-
-pub fn ext_detail_ensure_layout(
-    view: ExtensionView,
-    width: f32,
-    scale: f32,
-    mut v: ui.View<LauncherMsg>,
-) {
-    if view.detail_cache == 0u64 { return }
-    std.hot.with_box_mut<ExtDetailCache, ()>(view.detail_cache, |mut cache| {
-        ext_detail_build_layout(mut cache, view, width, scale, mut v)
-    })
 }
 
 priv fn ext_detail_draw_cache(

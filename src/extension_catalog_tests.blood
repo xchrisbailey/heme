@@ -466,3 +466,7 @@ test "headless UI warm frame with command rows rebuilds with zero heap allocatio
     warm_command_frame_zero_alloc(app, mut w, mut shell, outline)
     assert shell.presented >= 3u64
 }
+
+priv fn Ranker.candidate_at(r: Ranker, ix: u64) -> ScoreSlot {
+    r.candidates[ix]
+}

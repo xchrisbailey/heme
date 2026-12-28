@@ -384,12 +384,6 @@ priv fn resolve_launch_within(manifest: ExtensionManifest, path: str, timeout_ns
     }
 }
 
-pub fn resolve_launch(manifest: ExtensionManifest, path: str) -> LaunchSpec needs { std.sys.Fs, std.sys.Process } fails { LaunchError } {
-    let cancel: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic(0u64)
-    defer std.sync.Shared.release_atomic<u64>(move cancel)
-    resolve_launch_within(manifest, path, ENGINE_PROBE_TIMEOUT_NS, cancel)?
-}
-
 pub fn resolve_launch_with_cancel(
     manifest: ExtensionManifest,
     path: str,

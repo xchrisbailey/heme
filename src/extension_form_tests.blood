@@ -2093,3 +2093,12 @@ test "form flush rebuilds the shared document from real text when edit_document 
     }
     assert submitted
 }
+
+priv fn ExtFormState.focus_index(mut state: ExtFormState, index: u64) -> bool {
+    if index < state.fields.len() {
+        state.focused = index
+        true
+    } else {
+        false
+    }
+}

@@ -125,26 +125,6 @@ pub fn SlotTable.new() -> SlotTable {
     }
 }
 
-pub fn SlotTable.slot_count(t: SlotTable) -> u64 {
-    t.slots.len()
-}
-
-pub fn SlotTable.state(t: SlotTable, ix: u64) -> SlotState {
-    t.slots[ix].state
-}
-
-pub fn SlotTable.ext_id(t: SlotTable, ix: u64) -> str {
-    t.slots[ix].ext_id.clone()
-}
-
-pub fn SlotTable.waiting_len(t: SlotTable) -> u64 {
-    t.waiting.len()
-}
-
-pub fn SlotTable.in_flight(t: SlotTable, ix: u64) -> u64 {
-    t.slots[ix].tokens.len()
-}
-
 priv fn host_req_is_query(req: ExtRequest) -> bool {
     match req {
         .Query { .. } => true
@@ -406,31 +386,6 @@ pub fn SlotTable.slot_life_stopped(mut t: SlotTable, slot_ix: u64, now: u64) -> 
     SlotOutcome { failed_tokens: move failed, decisions }
 }
 
-pub fn SlotTable.stop_extension(mut t: SlotTable, ext_id: str, now: u64) -> SlotOutcome {
-    let _ = now
-    let failed: Vec<u64> = Vec.new<u64>()
-    let kept: Vec<WaitingRequest> = Vec.new<WaitingRequest>()
-    while !t.waiting.is_empty() {
-        let item = t.waiting.try_remove(0u64)
-        let .Some(w) = move item else { break }
-        if w.ext_id == ext_id {
-            failed.push(w.token)
-        } else {
-            kept.push(move w)
-        }
-    }
-    let _old = std.mem.replace(mut t.waiting, move kept)
-    let decisions: Vec<SlotDecision> = []
-    for i in 0..t.slots.len() {
-        let slot = t.slots[i]
-        if slot.ext_id == ext_id && (slot.state is .Idle { .. } || slot.state is .Busy { .. } || slot.state is .Retiring) {
-            t.slots[i].state = .Stopping
-            decisions.push(.Stop { slot: i })
-        }
-    }
-    SlotOutcome { failed_tokens: move failed, decisions }
-}
-
 pub fn SlotTable.retire_extension(mut t: SlotTable, ext_id: str, now: u64) -> SlotOutcome {
     let _ = now
     let failed: Vec<u64> = Vec.new<u64>()
@@ -507,10 +462,6 @@ pub fn ExtensionHost.ack_wake(h: ExtensionHost) needs { MacPlatform } {
     if h.wake_rd >= 0 {
         MacPlatform.pipe_drain(h.wake_rd)
     }
-}
-
-pub fn ExtensionHost.scheduled_count(h: ExtensionHost) -> u64 {
-    h.scheduled.len()
 }
 
 pub fn ExtensionHost.cancel_scheduled(mut h: ExtensionHost) {
@@ -667,23 +618,6 @@ pub fn ExtensionHost.submit(
     let now = h.tick
     let decisions = h.table.arrive(token, ext_id, move req, now)
     apply_decisions(mut h, move decisions)
-}
-
-pub fn ExtensionHost.stop_extension(mut h: ExtensionHost, ext_id: str) needs { MacPlatform } {
-    if h.closed {
-        return
-    }
-    h.tick += 1u64
-    let now = h.tick
-    let before = h.queued.len()
-    let outcome = h.table.stop_extension(ext_id, now)
-    for tok in move outcome.failed_tokens {
-        h.queued.push(.Failed { token: tok, reason: EXTENSION_STOPPED_REASON.clone(), log_tail: "" })
-    }
-    apply_decisions(mut h, move outcome.decisions)
-    if h.queued.len() > before {
-        host_wake(h)
-    }
 }
 
 pub fn ExtensionHost.retire_extension(mut h: ExtensionHost, ext_id: str) needs { MacPlatform } {

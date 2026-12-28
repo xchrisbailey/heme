@@ -276,3 +276,12 @@ test "config loaded broken blocks saving after the file is repaired" {
         assert saved.max_results == 12u64
     }
 }
+
+/// Parses a TOML configuration string, falling back field-by-field (or wholly on syntax errors)
+/// to `Config.default()`.
+pub fn Config.parse_toml(text: str) -> Config {
+    match parse_toml_checked(text) {
+        .Some(cfg) => move cfg
+        .None => Config.default()
+    }
+}

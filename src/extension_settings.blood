@@ -109,24 +109,6 @@ pub fn ExtSettingsState.empty(move root: str) -> ExtSettingsState {
     }
 }
 
-pub fn ExtSettingsState.from_scan(scan: ExtensionScan, store: ExtensionStore, move root: str) -> ExtSettingsState {
-    let rows = ext_settings_build_rows(scan, store)
-    let selected_id = if rows.is_empty() { "" } else { rows[0u64].id.clone() }
-    let state = ExtSettingsState {
-        rows
-        selected: 0u64
-        selected_id
-        first_visible: 0u64
-        scroll_accum: 0.0
-        count_label: ""
-        root
-        note: ""
-        tab_stop: 0u64
-    }
-    state.recount()
-    move state
-}
-
 priv fn ExtSettingsState.recount(mut state: ExtSettingsState) {
     let on = 0u64
     for i in 0..state.rows.len() {
@@ -423,10 +405,6 @@ priv fn ext_digest_with_settings(digest: str, settings: Map<str, str>, id: str) 
     }
 }
 
-pub fn snapshot_extensions(scan: ExtensionScan) -> ExtScanSnapshot needs { std.sys.Fs } {
-    snapshot_extensions_with_settings(scan, Map.new<str, str>())
-}
-
 pub fn snapshot_extensions_with_settings(
     scan: ExtensionScan,
     settings: Map<str, str>,
@@ -534,15 +512,6 @@ pub fn plan_extension_reload(
         }
     }
     ReloadPlan { stop, view_notices }
-}
-
-pub fn LauncherState.set_extension_settings(
-    mut state: LauncherState,
-    scan: ExtensionScan,
-    store: ExtensionStore,
-    move root: str,
-) {
-    state.ext_settings = ExtSettingsState.from_scan(scan, store, move root)
 }
 
 pub fn LauncherState.rescan_extension_settings(
