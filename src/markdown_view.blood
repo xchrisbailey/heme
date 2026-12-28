@@ -822,8 +822,8 @@ priv fn md_visual_list(block: MarkdownBlock) -> u64 {
 
 priv fn md_marker_text(marker: MarkdownMarker, task: MarkdownTask) -> str {
     match task {
-        .Checked => "☑ "
-        .Unchecked => "☐ "
+        .Checked => "[x] "
+        .Unchecked => "[ ] "
         .None => match marker {
             .None => ""
             .Bullet => "• "
@@ -841,9 +841,17 @@ priv struct MdIndent {
 }
 
 priv fn md_indent(width: f32, q: u64, l: u64, scale: f32, list_col: f32) -> MdIndent {
-    let quote_x = q.to_f32() * MD_QUOTE_STEP * scale
+    let quote_x = if q > 0u64 { q.to_f32() * MD_QUOTE_STEP * scale + 4.0 * scale } else { 0.0 }
     let list_x = quote_x + l.to_f32() * MD_LIST_STEP * scale
     let x0 = if l > 0u64 { list_x + list_col } else { quote_x }
+    let max_w = if width - x0 > 12.0 * scale { width - x0 } else { 12.0 * scale }
+    MdIndent { quote_x, list_x, x0, max_w }
+}
+
+priv fn md_indent_item(width: f32, q: u64, l: u64, scale: f32, col_w: f32) -> MdIndent {
+    let quote_x = if q > 0u64 { q.to_f32() * MD_QUOTE_STEP * scale + 4.0 * scale } else { 0.0 }
+    let list_x = quote_x + l.to_f32() * MD_LIST_STEP * scale
+    let x0 = list_x + col_w
     let max_w = if width - x0 > 12.0 * scale { width - x0 } else { 12.0 * scale }
     MdIndent { quote_x, list_x, x0, max_w }
 }
@@ -1345,7 +1353,7 @@ pub fn MarkdownLayout.wrap(
                 let mk_font = ui.Font.sized(MD_BODY_PT * s, ui.FACE_REGULAR)
                 let mk_w = if mk.len() > 0u64 { v.measure_text(mk, mk_font) } else { 0.0 }
                 let col_w = if mk_w + 4.0 * s > MD_LIST_MARKER * s { mk_w + 4.0 * s } else { MD_LIST_MARKER * s }
-                let ind = md_indent(w, q, l, s, col_w)
+                let ind = md_indent_item(w, q, l, s, col_w)
                 let lh = md_line_height(MD_BODY_PT * s)
                 layout_flow_block(
                     mut layout, runs.view_of(),

@@ -371,20 +371,23 @@ test "markdown layout gives tables shrink, nested list indentation and quotes" {
     assert text.contains("• top") && text.contains("• nested")
     assert text.contains("1. ordered one") && text.contains("2. ordered two")
     assert text.contains("3. three") && text.contains("4. four")
-    assert text.contains("☑ done") && text.contains("☐ todo")
+    assert text.contains("[x] done") && text.contains("[ ] todo")
     assert text.contains("outer") && text.contains("inner")
     let top_x: f32 = -1.0
     let nested_x: f32 = 0.0
     let ordered_x: f32 = 0.0
+    let top_content_x: f32 = 0.0
     for i in 0..lay.runs.len() {
         let r = lay.runs[i]
         if r.text == "• " {
             if top_x < 0.0 { top_x = r.x } else if nested_x == 0.0 { nested_x = r.x }
         }
+        if r.text == "top" { top_content_x = r.x }
         if r.text == "1. " { ordered_x = r.x }
         if r.text.contains("header") || r.text.contains("cell") { assert r.x < 220.0 }
     }
     assert top_x >= 0.0 && nested_x > top_x && ordered_x >= nested_x
+    assert top_content_x > top_x + 5.0
     for i in 0..lay.runs.len() {
         let r = lay.runs[i]
         assert r.x + r.w <= 220.5
