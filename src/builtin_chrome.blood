@@ -170,6 +170,7 @@ priv fn chrome_bookmarks(ctx: BuiltinContext) -> ExtReply needs { std.sys.Fs } {
         .Missing => return chrome_missing_view()
     }
     let items: Vec<ExtItem> = []
+    let seen: Set<str> = Set.new()
     for dir in dirs {
         // Bookmarks synced to a Google account can live in their own file.
         for file in ["Bookmarks", "AccountBookmarks"] {
@@ -180,7 +181,7 @@ priv fn chrome_bookmarks(ctx: BuiltinContext) -> ExtReply needs { std.sys.Fs } {
                 std.Malformed { .. } => continue
             }
             for item in parse_bookmarks(text, dir) {
-                if !items.any(|seen: ExtItem| -> bool { seen.id == item.id }) { items.push(item.clone()) }
+                if seen.insert(item.id.clone()) { items.push(item.clone()) }
             }
         }
     }

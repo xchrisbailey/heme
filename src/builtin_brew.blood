@@ -79,7 +79,7 @@ pub fn parse_brew_payload(text: str) -> Vec<BrewPackage> {
             out.push(BrewPackage {
                 token
                 cask: false
-                version: brew_text(values[i], "stable_version")
+                version: one_line(brew_text(values[i], "stable_version"))
                 desc: one_line(brew_text(values[i], "desc"))
                 homepage: one_line(brew_text(values[i], "homepage"))
                 name: ""
@@ -236,6 +236,23 @@ priv fn BrewState.ensure_catalog(mut state: BrewState, ctx: BuiltinContext) need
 
 // ---- Installed packages
 
+/// An unfinished upgrade can leave the old version behind. Names do not sort by version ("1.9" comes
+/// after "1.10"), so the folder changed last wins.
+priv fn newest_version(dir: str, versions: Vec<str>) -> str needs { std.sys.Fs } {
+    let best = versions[versions.len() - 1u64].clone()
+    if versions.len() == 1u64 { return best }
+    let newest: Option<i64> = .None
+    for version in versions {
+        let st = std.sys.Fs.stat("${dir}/${version}") catch { std.sys.IoError { .. } => continue }
+        let later = match newest { .Some(at) => st.modified.ns > at, .None => true }
+        if later {
+            newest = .Some(st.modified.ns)
+            best = version.clone()
+        }
+    }
+    best
+}
+
 /// Reads what is installed from Homebrew's folders: one folder per package, one inside it per version.
 pub fn read_installed(prefix: str) -> Vec<BrewInstalled> needs { std.sys.Fs } {
     let out: Vec<BrewInstalled> = []
@@ -244,7 +261,7 @@ pub fn read_installed(prefix: str) -> Vec<BrewInstalled> needs { std.sys.Fs } {
         for token in dir_names(base) {
             let versions = dir_names("${base}/${token}")
             if versions.is_empty() || !is_brew_token(token) { continue }
-            let version = versions[versions.len() - 1u64].clone()
+            let version = newest_version("${base}/${token}", versions)
             out.push(BrewInstalled { token: token.clone(), cask, version })
         }
     }
@@ -447,6 +464,11 @@ priv fn upgrades_reply(state: BrewState, prefix: str) -> ExtReply needs { std.sy
 
 // ---- Terminal
 
+/// The path to brew comes from HOMEBREW_PREFIX, so the shell must not read anything in it as a command.
+priv fn shell_quote(text: str) -> str {
+    "'${text.replace("'", "'\\''")}'"
+}
+
 /// The script Terminal runs. Installs can take minutes and some casks ask for a password, so they need a
 /// window the user can see and type in.
 pub fn brew_script(brew: str, verb: str, token: str, cask: bool) -> Option<str> {
@@ -457,7 +479,7 @@ pub fn brew_script(brew: str, verb: str, token: str, cask: bool) -> Option<str> 
     } else {
         return .None
     }
-    .Some("#!/bin/bash\nclear\necho \"brew ${target}\"\n\"${brew}\" ${target}\n")
+    .Some("#!/bin/bash\nclear\necho 'brew ${target}'\n${shell_quote(brew)} ${target}\n")
 }
 
 priv fn brew_action(ctx: BuiltinContext, prefix: str, action: str, item: str) -> ExtReply needs {

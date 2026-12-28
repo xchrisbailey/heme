@@ -91,7 +91,54 @@ priv fn BuiltinHost.handle_request(mut host: BuiltinHost, method: str, params: O
         .Chrome => chrome_reply(host.ctx, req)?
         .Brew => brew_reply(mut host.brew, host.ctx, req)?
     }
+    if reply.view is .Some(.List { items, .. }) {
+        let keep = items_that_fit(items, REPLY_ITEMS_BUDGET)
+        if keep < items.len() {
+            std.sys.Stdio.eprintln("list cut from ${items.len()} to ${keep} items to fit in one reply")
+            return encode_reply(cut_list(move reply, keep))
+        }
+    }
     encode_reply(reply)
+}
+
+/// Room for items in a reply, whose hard limit is 4 MiB. The rest covers escaping, which is not counted.
+priv const REPLY_ITEMS_BUDGET: u64 = 3_000_000u64
+
+/// How many items fit in `budget` bytes. Heme refuses a reply that is too large as a whole, and a list
+/// missing its last rows is more use than an error.
+pub fn items_that_fit(items: Vec<ExtItem>, budget: u64) -> u64 {
+    let used = 0u64
+    for i in 0..items.len() {
+        if i >= MAX_LIST_ITEMS { return i }
+        let item = items[i]
+        used += 120u64 + item.id.len() + item.title.len() + item.subtitle.len() + item.accessory.len() + item.icon.len()
+        for word in item.keywords { used += word.len() + 3u64 }
+        for action in item.actions {
+            used += 90u64 + action.id.len() + action.title.len()
+            if action.effects is .Some(effects) {
+                for effect in effects {
+                    used += match effect {
+                        .Open { target } => target.len()
+                        .Copy { text } => text.len()
+                        .Reveal { path } => path.len()
+                        _ => 0u64
+                    }
+                }
+            }
+        }
+        if used > budget { return i }
+    }
+    items.len()
+}
+
+priv fn cut_list(move reply: ExtReply, keep: u64) -> ExtReply {
+    if reply.view is .Some(.List { items, placeholder, empty, .. }) {
+        let kept: Vec<ExtItem> = Vec.with_capacity(keep)
+        for i in 0..keep { kept.push(items[i].clone()) }
+        let view: ExtViewData = .List { items: move kept, placeholder: placeholder.clone(), empty: empty.clone(), truncated: true }
+        return ExtReply { view: .Some(move view), effects: reply.effects.clone() }
+    }
+    move reply
 }
 
 priv fn builtin_request(method: str, params: Option<str>) -> ExtRequest fails { RpcErrorOut } {

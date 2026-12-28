@@ -265,6 +265,35 @@ test "brew only writes scripts for package names Homebrew could have made" {
     assert brew_script(brew, "autoremove", "jq", false).is_none()
 }
 
+test "brew scripts run the program at its path and nothing written inside the path" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-brew-quote-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        // Every way a path can break out of double quotes, and a quote that breaks out of single ones.
+        let prefix = "${root}/a'b\"c;touch pwned;$$(touch pwned)`touch pwned` d"
+        std.sys.Fs.make_dir_all(prefix)?
+        std.sys.write_text("${prefix}/brew", "#!/bin/sh\nprintf '%s ' \"$$@\" > ran\n")?
+        assert run_tool("/bin/chmod", ["755", "${prefix}/brew"], 2_000u64).ok
+        let script = brew_script("${prefix}/brew", "install", "jq", false) ?? ""
+        std.sys.write_text("${root}/run.command", script)?
+        assert run_tool("/bin/sh", ["-c", "cd \"$$1\" && TERM=dumb /bin/bash ./run.command", "sh", root.clone()], 5_000u64).ok
+        assert std.sys.Fs.read_text("${root}/ran")? == "install --formula jq "
+        assert !std.sys.Fs.exists("${root}/pwned")?
+    }
+}
+
+test "a list too large for one reply is cut instead of failing" {
+    let items: Vec<ExtItem> = []
+    let url = "https://example.com/${std.text.repeat("a", 2_000u64)}"
+    for i in 0..3u64 {
+        items.push(ExtItem { id: "${i}", title: "t", subtitle: "", accessory: "", icon: "", keywords: [url.clone()], actions: [builtin_effect_action("copy", "Copy", .Copy { text: url.clone() })] })
+    }
+    assert items_that_fit(items, 1_000_000u64) == 3u64
+    assert items_that_fit(items, 9_000u64) == 2u64
+    assert items_that_fit(items, 10u64) == 0u64
+}
+
 test "brew upgrades parse pinned packages, casks and an empty list" {
     let rows = parse_outdated("{\"formulae\":[{\"name\":\"curl\",\"installed_versions\":[\"8.1\"],\"current_version\":\"8.2\",\"pinned\":true}],\"casks\":[{\"name\":\"zed\",\"installed_versions\":[\"1\"],\"current_version\":\"2\"}]}") ?? []
     assert rows.len() == 2u64
@@ -280,10 +309,12 @@ test "brew lists installed packages from their folders" {
         let tmp = std.r#test.TempDir.with_prefix("heme-brew-")?
         defer { tmp.close_quiet() }
         let prefix = tmp.path()
-        for dir in ["Cellar/jq/1.8", "Cellar/empty", "Caskroom/zed/2.0", "Caskroom/zed/.metadata"] { std.sys.Fs.make_dir_all("${prefix}/${dir}")? }
+        for dir in ["Cellar/jq/1.8", "Cellar/empty", "Cellar/two/1.9", "Cellar/two/1.10", "Caskroom/zed/2.0", "Caskroom/zed/.metadata"] { std.sys.Fs.make_dir_all("${prefix}/${dir}")? }
+        assert run_tool("/usr/bin/touch", ["-t", "202001010000", "${prefix}/Cellar/two/1.9"], 2_000u64).ok
         let list = read_installed(prefix)
         assert list == [
             BrewInstalled { token: "jq", cask: false, version: "1.8" }
+            BrewInstalled { token: "two", cask: false, version: "1.10" }
             BrewInstalled { token: "zed", cask: true, version: "2.0" }
         ]
     }
@@ -415,11 +446,18 @@ test "github explains a missing sign-in and passes other errors on through heme 
         let tmp = std.r#test.TempDir.with_prefix("heme-github-auth-")?
         defer { tmp.close_quiet() }
         let home = tmp.path()
-        assert bt_fake_gh(home, "case \"$*\" in *notifications*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;; *) echo 'To get started with GitHub CLI, please run:  gh auth login' >&2; exit 4 ;; esac\n")?
+        assert bt_fake_gh(home, "case \"$*\" in *notifications*) echo 'gh: Not Found (HTTP 404)' >&2; exit 1 ;; *REPOSITORY*) echo '{\"data\":null,\"errors\":[{\"message\":\"API rate limit exceeded\"}]}' ;; *assigned*) echo '{\"data\":{\"assigned\":null,\"created\":{\"nodes\":null}}}' ;; *) echo 'To get started with GitHub CLI, please run:  gh auth login' >&2; exit 4 ;; esac\n")?
         let answers = bt_pipe("github", home, [
             "\"method\":\"open\",\"params\":{\"command\":\"pulls\",\"query\":\"\"}"
             "\"method\":\"open\",\"params\":{\"command\":\"notifications\",\"query\":\"\"}"
+            "\"method\":\"query\",\"params\":{\"command\":\"repos\",\"text\":\"a\"}"
+            "\"method\":\"open\",\"params\":{\"command\":\"issues\",\"query\":\"\"}"
         ])?
+        match answers[3u64] {
+            .Err(err) => assert err.message.contains("API rate limit exceeded")
+            .Ok(_) => assert false
+        }
+        assert bt_ok(answers, 4u64).is_empty()
         match answers[1u64] {
             .Ok(ExtReply { view: .Some(.Detail { markdown, .. }), .. }) => assert markdown.contains("gh auth login")
             _ => assert false

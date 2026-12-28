@@ -69,8 +69,15 @@ local function graphql(query, variables)
     args[#args + 1] = name .. "=" .. value
   end
   local reply = heme.json_decode(gh(args))
-  if type(reply) ~= "table" or type(reply.data) ~= "table" then error("GitHub sent an unreadable answer") end
-  return reply.data
+  if type(reply) == "table" and type(reply.data) == "table" then return reply.data end
+  local first = type(reply) == "table" and type(reply.errors) == "table" and reply.errors[1]
+  if first and first.message then error("GitHub: " .. first.message) end
+  error("GitHub sent an unreadable answer")
+end
+
+-- GitHub answers null for a part it could not load, so a missing list counts as empty.
+local function nodes_of(connection)
+  return type(connection) == "table" and connection.nodes or {}
 end
 
 -- Days since 1970 for a proleptic Gregorian date.
@@ -141,7 +148,7 @@ end
 local function pulls(filter)
   local data = graphql(PULLS_QUERY, { q = "is:pr is:open archived:false sort:updated-desc " .. filter })
   local items = {}
-  for _, pull in ipairs(data.search.nodes) do
+  for _, pull in ipairs(nodes_of(data.search)) do
     if pull.url then items[#items + 1] = pull_item(pull) end
   end
   return items
@@ -151,8 +158,8 @@ local function issues()
   local base = "is:issue is:open archived:false sort:updated-desc "
   local data = graphql(ISSUES_QUERY, { assigned = base .. "assignee:@me", created = base .. "author:@me" })
   local found, seen = {}, {}
-  for _, group in ipairs({ data.assigned, data.created }) do
-    for _, issue in ipairs(group.nodes) do
+  for _, group in ipairs({ nodes_of(data.assigned), nodes_of(data.created) }) do
+    for _, issue in ipairs(group) do
       if issue.url and not seen[issue.url] then
         seen[issue.url] = true
         found[#found + 1] = issue
@@ -163,7 +170,7 @@ local function issues()
   local items = {}
   for i, issue in ipairs(found) do
     local repo, labels = issue.repository.nameWithOwner, {}
-    for _, label in ipairs(issue.labels and issue.labels.nodes or {}) do labels[#labels + 1] = label.name end
+    for _, label in ipairs(nodes_of(issue.labels)) do labels[#labels + 1] = label.name end
     items[i] = {
       id = issue.url,
       title = issue.title,
@@ -213,9 +220,10 @@ end
 local function repos(text)
   local nodes
   if text == "" then
-    nodes = graphql(MY_REPOS_QUERY).viewer.repositories.nodes
+    local viewer = graphql(MY_REPOS_QUERY).viewer
+    nodes = nodes_of(viewer and viewer.repositories)
   else
-    nodes = graphql(SEARCH_REPOS_QUERY, { q = text }).search.nodes
+    nodes = nodes_of(graphql(SEARCH_REPOS_QUERY, { q = text }).search)
   end
   local items = {}
   for _, repo in ipairs(nodes) do
