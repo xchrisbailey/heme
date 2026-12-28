@@ -1,0 +1,771 @@
+namespace heme
+
+const PASSWORD_BULLET: str = "•"
+const PASSWORD_BULLET_BYTES: u64 = 3u64
+
+@derive(Copy, Eq)
+pub enum FormKey {
+    Enter
+    CmdEnter
+    Space
+    Tab
+    ShiftTab
+    Escape
+}
+
+@derive(Copy, Eq)
+pub enum FormKeyAction {
+    Submit
+    Newline
+    ToggleCheckbox
+    NextField
+    PrevField
+    Escape
+    Pass
+}
+
+/// Pure key intent shared by every form field kind. Cmd+Enter always submits;
+/// a plain Enter adds a line only inside a multiline field. Space toggles a
+/// checkbox and is passed through everywhere else.
+pub fn form_key_action(kind: ExtFieldKind, key: FormKey) -> FormKeyAction {
+    if key is .CmdEnter { return .Submit }
+    match key {
+        .Escape => return .Escape
+        .Tab => return .NextField
+        .ShiftTab => return .PrevField
+        .Space => {
+            if kind is .Checkbox { return .ToggleCheckbox }
+            return .Pass
+        }
+        .Enter => {
+            if kind is .Multiline { return .Newline }
+            return .Submit
+        }
+        .CmdEnter => .Submit
+    }
+}
+
+@derive(Copy, Eq)
+pub enum FormEscape {
+    Leave
+    Confirm
+}
+
+pub enum SubmitOutcome {
+    Send { values: Vec<ExtFormValue> }
+    Invalid { first: u64 }
+    Busy
+}
+
+pub struct ExtFormFieldState {
+    pub id: str
+    pub label: str
+    pub kind: ExtFieldKind
+    pub required: bool
+    pub placeholder: str
+    pub options: Vec<ExtOption>
+    pub value: ExtFieldValue
+    pub initial: ExtFieldValue
+    pub selected: Option<u64>
+    pub error: str
+    pub touched: bool
+    pub changed: bool
+}
+
+pub struct ExtFormState {
+    pub form_id: str
+    pub submit_title: str
+    pub fields: Vec<ExtFormFieldState>
+    pub focused: u64
+    pub submitting: bool
+    pub discard_armed: bool
+}
+
+priv fn find_option(options: Vec<ExtOption>, value: str) -> Option<u64> {
+    for i in 0..options.len() {
+        if options[i].value == value { return .Some(i) }
+    }
+    .None
+}
+
+priv fn default_field_value(kind: ExtFieldKind, supplied: Option<ExtFieldValue>, options: Vec<ExtOption>) -> (ExtFieldValue, Option<u64>) {
+    match kind {
+        .Checkbox => {
+            let checked = match supplied {
+                .Some(.Checked(on)) => on
+                _ => false
+            }
+            (.Checked(checked), .None)
+        }
+        .Select => {
+            let selected = match supplied {
+                .Some(.Text(text)) => find_option(options, text)
+                _ => Option<u64>.None
+            }
+            match selected {
+                .Some(ix) => (.Text(options[ix].value.clone()), .Some(ix))
+                .None => (.Text(""), .None)
+            }
+        }
+        _ => {
+            let text = match supplied {
+                .Some(.Text(value)) => value.clone()
+                _ => ""
+            }
+            (.Text(text), .None)
+        }
+    }
+}
+
+priv fn fresh_field_state(field: ExtField) -> ExtFormFieldState {
+    let (value, selected) = default_field_value(field.kind, field.value, field.options)
+    let initial = value.clone()
+    ExtFormFieldState {
+        id: field.id.clone()
+        label: field.label.clone()
+        kind: field.kind
+        required: field.required
+        placeholder: field.placeholder.clone()
+        options: field.options.clone()
+        value
+        initial
+        selected
+        error: field.error.clone()
+        touched: false
+        changed: false
+    }
+}
+
+priv fn first_error_index(fields: Vec<ExtFormFieldState>) -> Option<u64> {
+    for i in 0..fields.len() {
+        if !fields[i].error.is_empty() { return .Some(i) }
+    }
+    .None
+}
+
+priv fn option_value_present(options: Vec<ExtOption>, value: ExtFieldValue) -> bool {
+    match value {
+        .Text(text) => find_option(options, text) is .Some(_)
+        .Checked(_) => false
+    }
+}
+
+pub fn ExtFormState.from_form(id: str, fields: Vec<ExtField>, submit_title: str) -> ExtFormState {
+    let states: Vec<ExtFormFieldState> = Vec.with_capacity(fields.len())
+    for i in 0..fields.len() {
+        states.push(fresh_field_state(fields[i]))
+    }
+    ExtFormState {
+        form_id: id.clone()
+        submit_title: submit_title.clone()
+        fields: states
+        focused: 0u64
+        submitting: false
+        discard_armed: false
+    }
+}
+
+pub fn ExtFormState.from_view(data: ExtViewData) -> Option<ExtFormState> {
+    match data {
+        .Form { id, fields, submit_title } => .Some(ExtFormState.from_form(id, fields, submit_title))
+        _ => .None
+    }
+}
+
+pub fn ExtFormState.focus_next(mut state: ExtFormState) {
+    let n = state.fields.len()
+    if n == 0u64 {
+        state.focused = 0u64
+        return
+    }
+    if state.focused >= n {
+        state.focused = 0u64
+    } else {
+        state.focused = (state.focused + 1u64) % n
+    }
+}
+
+pub fn ExtFormState.focus_prev(mut state: ExtFormState) {
+    let n = state.fields.len()
+    if n == 0u64 {
+        state.focused = 0u64
+        return
+    }
+    if state.focused >= n {
+        state.focused = n - 1u64
+    } else if state.focused == 0u64 {
+        state.focused = n - 1u64
+    } else {
+        state.focused = state.focused - 1u64
+    }
+}
+
+pub fn ExtFormState.focus_index(mut state: ExtFormState, index: u64) -> bool {
+    if index < state.fields.len() {
+        state.focused = index
+        true
+    } else {
+        false
+    }
+}
+
+pub fn ExtFormState.field_index(state: ExtFormState, id: str) -> Option<u64> {
+    for i in 0..state.fields.len() {
+        if state.fields[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn field_value_changed(field: ExtFormFieldState) -> bool {
+    field.value != field.initial
+}
+
+pub fn ExtFormState.set_text(mut state: ExtFormState, field: u64, text: str) -> bool {
+    if state.submitting || field >= state.fields.len() { return false }
+    let kind = state.fields[field].kind
+    if kind is .Checkbox || kind is .Select { return false }
+    let next = ExtFieldValue.Text(text.clone())
+    let changed = next != state.fields[field].initial
+    state.fields[field].value = next
+    state.fields[field].changed = changed
+    state.fields[field].touched = true
+    state.fields[field].error = ""
+    state.discard_armed = false
+    true
+}
+
+pub fn ExtFormState.toggle(mut state: ExtFormState, field: u64) -> bool {
+    if state.submitting || field >= state.fields.len() { return false }
+    if !(state.fields[field].kind is .Checkbox) { return false }
+    let current = match state.fields[field].value {
+        .Checked(on) => on
+        _ => false
+    }
+    let next = ExtFieldValue.Checked(!current)
+    let changed = next != state.fields[field].initial
+    state.fields[field].value = next
+    state.fields[field].changed = changed
+    state.fields[field].selected = .None
+    state.fields[field].touched = true
+    state.fields[field].error = ""
+    state.discard_armed = false
+    true
+}
+
+pub fn ExtFormState.choose_option(mut state: ExtFormState, field: u64, index: u64) -> bool {
+    if state.submitting || field >= state.fields.len() { return false }
+    if !(state.fields[field].kind is .Select) { return false }
+    if index >= state.fields[field].options.len() { return false }
+    let next = ExtFieldValue.Text(state.fields[field].options[index].value.clone())
+    let changed = next != state.fields[field].initial
+    state.fields[field].value = next
+    state.fields[field].selected = .Some(index)
+    state.fields[field].changed = changed
+    state.fields[field].touched = true
+    state.fields[field].error = ""
+    state.discard_armed = false
+    true
+}
+
+priv fn field_satisfies_required(field: ExtFormFieldState) -> bool {
+    match field.kind {
+        .Text => match field.value {
+            .Text(text) => !std.text.trim(text).is_empty()
+            _ => false
+        }
+        .Multiline => match field.value {
+            .Text(text) => !std.text.trim(text).is_empty()
+            _ => false
+        }
+        .Password => match field.value {
+            .Text(text) => !text.is_empty()
+            _ => false
+        }
+        .Checkbox => match field.value {
+            .Checked(on) => on
+            _ => false
+        }
+        .Select => match field.selected {
+            .Some(ix) => {
+                if ix >= field.options.len() { return false }
+                match field.value {
+                    .Text(text) => field.options[ix].value == text
+                    _ => false
+                }
+            }
+            .None => false
+        }
+    }
+}
+
+priv fn field_required_error(field: ExtFormFieldState) -> str {
+    if field.label.is_empty() { "This field is required" } else { "${field.label} is required" }
+}
+
+pub fn ExtFormState.try_submit(mut state: ExtFormState) -> SubmitOutcome {
+    if state.submitting { return .Busy }
+    let n = state.fields.len()
+    let first_invalid: Option<u64> = .None
+    for i in 0..n {
+        if state.fields[i].required && !field_satisfies_required(state.fields[i]) {
+            state.fields[i].error = field_required_error(state.fields[i])
+            if first_invalid is .None { first_invalid = .Some(i) }
+        }
+    }
+    match first_invalid {
+        .Some(first) => {
+            state.focused = first
+            .Invalid { first }
+        }
+        .None => {
+            let values: Vec<ExtFormValue> = Vec.with_capacity(n)
+            for i in 0..n {
+                let field = state.fields[i]
+                let value: ExtFieldValue = match field.kind {
+                    .Checkbox => match field.value {
+                        .Checked(on) => .Checked(on)
+                        _ => .Checked(false)
+                    }
+                    .Select => match field.selected {
+                        .Some(ix) => {
+                            if ix < field.options.len() { .Text(field.options[ix].value.clone()) } else { .Text("") }
+                        }
+                        .None => .Text("")
+                    }
+                    _ => match field.value {
+                        .Text(text) => .Text(text.clone())
+                        _ => .Text("")
+                    }
+                }
+                values.push(ExtFormValue { id: field.id.clone(), value })
+            }
+            state.submitting = true
+            state.discard_armed = false
+            .Send { values }
+        }
+    }
+}
+
+pub fn ExtFormState.submit_failed(mut state: ExtFormState) {
+    state.submitting = false
+}
+
+pub fn ExtFormState.apply_reply(mut state: ExtFormState, data: ExtViewData) -> bool {
+    match data {
+        .Form { id, fields, submit_title } => {
+            state.apply_form(id, fields, submit_title)
+            true
+        }
+        _ => false
+    }
+}
+
+pub fn ExtFormState.apply_form(mut state: ExtFormState, id: str, fields: Vec<ExtField>, submit_title: str) {
+    let same = state.form_id == id
+    let old_fields = std.mem.take(mut state.fields)
+    let old_focus_id: str = if state.focused < old_fields.len() { old_fields[state.focused].id.clone() } else { "" }
+    let new_fields: Vec<ExtFormFieldState> = Vec.with_capacity(fields.len())
+    for i in 0..fields.len() {
+        let rf = fields[i]
+        if !same {
+            new_fields.push(fresh_field_state(rf))
+            continue
+        }
+        let old_ix: Option<u64> = .None
+        for j in 0..old_fields.len() {
+            if old_fields[j].id == rf.id {
+                old_ix = .Some(j)
+                break
+            }
+        }
+        let old_opt = old_ix
+        if old_opt is .None {
+            new_fields.push(fresh_field_state(rf))
+            continue
+        }
+        let old = old_fields[old_opt ?? 0u64]
+        if old.kind != rf.kind {
+            new_fields.push(fresh_field_state(rf))
+            continue
+        }
+        let fs = ExtFormFieldState {
+            id: rf.id.clone()
+            label: rf.label.clone()
+            kind: rf.kind
+            required: rf.required
+            placeholder: rf.placeholder.clone()
+            options: rf.options.clone()
+            value: old.value.clone()
+            initial: old.initial.clone()
+            selected: old.selected
+            error: rf.error.clone()
+            touched: old.touched
+            changed: old.changed
+        }
+        match rf.value {
+            .Some(supplied) => {
+                let supplied_owned: ExtFieldValue = supplied.clone()
+                let (value, selected) = default_field_value(rf.kind, Option<ExtFieldValue>.Some(supplied_owned), rf.options)
+                fs.value = value.clone()
+                fs.initial = value
+                fs.selected = selected
+                fs.touched = false
+                fs.changed = false
+            }
+            .None => {
+                if rf.kind is .Select {
+                    let found_new: Option<u64> = match old.value {
+                        .Text(text) => find_option(rf.options, text)
+                        _ => Option<u64>.None
+                    }
+                    match found_new {
+                        .Some(ix2) => {
+                            fs.value = old.value.clone()
+                            fs.selected = .Some(ix2)
+                        }
+                        .None => {
+                            fs.value = .Text("")
+                            fs.selected = Option<u64>.None
+                        }
+                    }
+                    if !option_value_present(rf.options, old.initial) {
+                        fs.initial = .Text("")
+                    }
+                }
+                fs.changed = fs.value != fs.initial
+            }
+        }
+        new_fields.push(move fs)
+    }
+    state.form_id = id.clone()
+    state.submit_title = submit_title.clone()
+    state.fields = new_fields
+    state.submitting = false
+    state.discard_armed = false
+    match first_error_index(state.fields) {
+        .Some(ix) => state.focused = ix
+        .None => {
+            let focus_id = if same && !old_focus_id.is_empty() { old_focus_id.clone() } else { "" }
+            let found: Option<u64> = .None
+            if !focus_id.is_empty() {
+                for i in 0..state.fields.len() {
+                    if state.fields[i].id == focus_id {
+                        found = .Some(i)
+                        break
+                    }
+                }
+            }
+            state.focused = found ?? 0u64
+            if state.fields.len() == 0u64 { state.focused = 0u64 }
+        }
+    }
+}
+
+pub fn ExtFormState.has_changes(state: ExtFormState) -> bool {
+    for field in state.fields {
+        if field_value_changed(field) { return true }
+    }
+    false
+}
+
+pub fn ExtFormState.escape(mut state: ExtFormState) -> FormEscape {
+    if !state.has_changes() {
+        state.discard_armed = false
+        return .Leave
+    }
+    if state.discard_armed {
+        state.discard_armed = false
+        return .Leave
+    }
+    state.discard_armed = true
+    .Confirm
+}
+
+// ---------------------------------------------------------------------------
+// Password masking
+
+pub struct MaskedText {
+    priv value: str
+}
+
+impl std.Show for MaskedText {
+    fn show(_x: MaskedText, mut s: str) {
+        std.text.push(mut s, "<REDACTED>")
+    }
+}
+
+impl std.Eq for MaskedText {
+    fn eq(a: MaskedText, b: MaskedText) -> bool {
+        a.value == b.value
+    }
+}
+
+priv fn masked_copy(m: MaskedText) -> MaskedText {
+    MaskedText { value: m.value.clone() }
+}
+
+pub fn MaskedText.new(value: str) -> MaskedText {
+    MaskedText { value: value.clone() }
+}
+
+pub fn MaskedText.empty() -> MaskedText {
+    MaskedText { value: "" }
+}
+
+pub fn MaskedText.reveal(m: MaskedText) -> str {
+    m.value.clone()
+}
+
+pub fn MaskedText.matches(m: MaskedText, candidate: str) -> bool {
+    m.value == candidate
+}
+
+pub fn MaskedText.is_empty(m: MaskedText) -> bool {
+    m.value.is_empty()
+}
+
+pub fn MaskedText.grapheme_count(m: MaskedText) -> u64 {
+    std.text.grapheme_count(m.value)
+}
+
+pub fn MaskedText.display(m: MaskedText) -> str {
+    let out = std.text.Builder.with_capacity(std.text.grapheme_count(m.value) * PASSWORD_BULLET_BYTES)
+    let at: u64 = 0u64
+    while at < m.value.len {
+        out.push_str(PASSWORD_BULLET)
+        at = std.text.next_grapheme(m.value, at)
+    }
+    out.finish()
+}
+
+priv fn grapheme_byte_offset(s: str, index: u64) -> u64 {
+    let at: u64 = 0u64
+    let i: u64 = 0u64
+    while i < index && at < s.len {
+        at = std.text.next_grapheme(s, at)
+        i += 1u64
+    }
+    at
+}
+
+priv fn grapheme_index_at(s: str, byte_at: u64) -> u64 {
+    if s.len == 0u64 || byte_at == 0u64 { return 0u64 }
+    let limit = if byte_at > s.len { s.len } else { byte_at }
+    let at: u64 = 0u64
+    let n: u64 = 0u64
+    while at < s.len && at < limit {
+        let next = std.text.next_grapheme(s, at)
+        if next > limit { break }
+        at = next
+        n += 1u64
+    }
+    n
+}
+
+priv fn grapheme_slice(s: str, start: u64, end: u64) -> str {
+    if end <= start || s.len == 0u64 { return "" }
+    let total = std.text.grapheme_count(s)
+    let lo_g = if start > total { total } else { start }
+    let hi_g = if end > total { total } else { end }
+    if hi_g <= lo_g { return "" }
+    let lo = grapheme_byte_offset(s, lo_g)
+    let hi = grapheme_byte_offset(s, hi_g)
+    if hi <= lo { return "" }
+    s[lo..hi].clone()
+}
+
+priv fn snap_after_grapheme(s: str, at: u64) -> u64 {
+    if s.len == 0u64 || at == 0u64 { return 0u64 }
+    if at >= s.len { return s.len }
+    let pos: u64 = 0u64
+    while pos < s.len {
+        if pos == at { return pos }
+        let next = std.text.next_grapheme(s, pos)
+        if at > pos && at < next { return next }
+        pos = next
+    }
+    s.len
+}
+
+priv fn masked_splice(m: MaskedText, start_g: u64, end_g: u64, insert: str) -> MaskedText {
+    let real = m.value
+    let total = std.text.grapheme_count(real)
+    let lo_g = if start_g > total { total } else { start_g }
+    let hi_g = if end_g > total { total } else { end_g }
+    let lo = grapheme_byte_offset(real, lo_g)
+    let hi = grapheme_byte_offset(real, if hi_g > lo_g { hi_g } else { lo_g })
+    let out = ""
+    std.text.reserve(mut out, real.len - (hi - lo) + insert.len)
+    out.push(real[0u64..lo])
+    out.push(insert)
+    out.push(real[hi..real.len])
+    MaskedText { value: out }
+}
+
+@derive(Copy, Eq)
+pub struct MaskedSelection {
+    pub anchor: u64 = 0
+    pub caret: u64 = 0
+}
+
+pub fn MaskedSelection.start(s: MaskedSelection) -> u64 {
+    if s.anchor < s.caret { s.anchor } else { s.caret }
+}
+
+pub fn MaskedSelection.end(s: MaskedSelection) -> u64 {
+    if s.anchor > s.caret { s.anchor } else { s.caret }
+}
+
+@derive(Copy, Eq)
+pub enum MaskedEditOp {
+    Insert
+    DeleteBackward
+    DeleteForward
+    RemoveSelection
+    None
+}
+
+pub struct MaskedEditResult {
+    pub text: MaskedText
+    pub display: str
+    pub anchor: u64
+    pub caret: u64
+}
+
+priv fn display_byte_at_grapheme(display: str, g: u64) -> u64 {
+    grapheme_byte_offset(display, g)
+}
+
+pub fn MaskedText.apply_edit(m: MaskedText, op: MaskedEditOp, selection: MaskedSelection, text: str) -> MaskedEditResult {
+    let display = m.display()
+    let total = std.text.grapheme_count(m.value)
+    let g0 = grapheme_index_at(display, selection.start())
+    let g1 = grapheme_index_at(display, selection.end())
+    let lo_g = if g0 > total { total } else { g0 }
+    let hi_g = if g1 > total { total } else if g1 < g0 { g0 } else { g1 }
+    match op {
+        .Insert => {
+            if text.is_empty() {
+                let a = display_byte_at_grapheme(display, lo_g)
+                let b = display_byte_at_grapheme(display, hi_g)
+                return MaskedEditResult { text: masked_copy(m), display, anchor: a, caret: b }
+            }
+            let old_lo = grapheme_byte_offset(m.value, lo_g)
+            let next = masked_splice(m, lo_g, hi_g, text)
+            let raw_caret = old_lo + text.len
+            let snapped = snap_after_grapheme(next.value, raw_caret)
+            let caret_g = grapheme_index_at(next.value, snapped)
+            let next_display = next.display()
+            let caret = display_byte_at_grapheme(next_display, caret_g)
+            MaskedEditResult { text: next, display: next_display, anchor: caret, caret }
+        }
+        .DeleteBackward | .DeleteForward | .RemoveSelection => {
+            let lo: u64 = 0u64
+            let hi: u64 = 0u64
+            let remove = false
+            if lo_g != hi_g {
+                lo = lo_g
+                hi = hi_g
+                remove = true
+            } else if op is .DeleteBackward {
+                if lo_g > 0u64 {
+                    lo = lo_g - 1u64
+                    hi = lo_g
+                    remove = true
+                }
+            } else if op is .DeleteForward {
+                if lo_g < total {
+                    lo = lo_g
+                    hi = lo_g + 1u64
+                    remove = true
+                }
+            }
+            if !remove {
+                let at = display_byte_at_grapheme(display, lo_g)
+                return MaskedEditResult { text: masked_copy(m), display, anchor: at, caret: at }
+            }
+            let old_lo = grapheme_byte_offset(m.value, lo)
+            let next = masked_splice(m, lo, hi, "")
+            let snapped = snap_after_grapheme(next.value, old_lo)
+            let caret_g = grapheme_index_at(next.value, snapped)
+            let next_display = next.display()
+            let caret = display_byte_at_grapheme(next_display, caret_g)
+            MaskedEditResult { text: next, display: next_display, anchor: caret, caret }
+        }
+        .None => {
+            let a = display_byte_at_grapheme(display, lo_g)
+            let b = display_byte_at_grapheme(display, hi_g)
+            MaskedEditResult { text: masked_copy(m), display, anchor: a, caret: b }
+        }
+    }
+}
+
+pub fn MaskedText.apply_change(m: MaskedText, change: ui.FieldChange) -> MaskedEditResult {
+    let selection = MaskedSelection { anchor: change.selection.anchor, caret: change.selection.caret }
+    match change.operation {
+        ui.FieldOperation.Type => m.apply_edit(.Insert, selection, change.text)
+        ui.FieldOperation.Commit => m.apply_edit(.Insert, selection, change.text)
+        ui.FieldOperation.Paste => m.apply_edit(.Insert, selection, change.text)
+        ui.FieldOperation.Backspace => m.apply_edit(.DeleteBackward, selection, "")
+        ui.FieldOperation.ForwardDelete => m.apply_edit(.DeleteForward, selection, "")
+        ui.FieldOperation.Cut => m.apply_edit(.RemoveSelection, selection, "")
+        ui.FieldOperation.Select => {
+            let display = m.display()
+            let a = display_byte_at_grapheme(display, grapheme_index_at(display, change.selection.anchor))
+            let b = display_byte_at_grapheme(display, grapheme_index_at(display, change.selection.caret))
+            MaskedEditResult { text: masked_copy(m), display, anchor: a, caret: b }
+        }
+        ui.FieldOperation.Undo => {
+            let display = m.display()
+            let end = display.len
+            MaskedEditResult { text: masked_copy(m), display, anchor: 0u64, caret: end }
+        }
+        ui.FieldOperation.Redo => {
+            let display = m.display()
+            let end = display.len
+            MaskedEditResult { text: masked_copy(m), display, anchor: 0u64, caret: end }
+        }
+    }
+}
+
+/// Pure fallback for callers that only have the displayed text after an edit.
+/// Byte offsets are UTF-8 offsets in the displayed bullet text; the preferred
+/// path is [[MaskedText.apply_change]] because it has the exact edit event.
+pub fn MaskedText.apply_display_edit(m: MaskedText, displayed_after: str, caret_after: u64, selection_before: MaskedSelection) -> MaskedText {
+    let old_display = m.display()
+    let old_n = std.text.grapheme_count(m.value)
+    let new_n = std.text.grapheme_count(displayed_after)
+    let g0 = grapheme_index_at(old_display, selection_before.start())
+    let g1 = grapheme_index_at(old_display, selection_before.end())
+    let lo_g = if g0 > old_n { old_n } else { g0 }
+    let hi_g = if g1 > old_n { old_n } else if g1 < g0 { g0 } else { g1 }
+    if lo_g != hi_g {
+        let tail = old_n - hi_g
+        if new_n < lo_g + tail { return masked_copy(m) }
+        let inserted_count = new_n - lo_g - tail
+        let inserted = grapheme_slice(displayed_after, lo_g, lo_g + inserted_count)
+        return masked_splice(m, lo_g, hi_g, inserted)
+    }
+    let gc = lo_g
+    if new_n > old_n {
+        let count = new_n - old_n
+        if gc + count > new_n { return masked_copy(m) }
+        let inserted = grapheme_slice(displayed_after, gc, gc + count)
+        return masked_splice(m, gc, gc, inserted)
+    }
+    if new_n == old_n { return masked_copy(m) }
+    let count = old_n - new_n
+    let ca = grapheme_index_at(displayed_after, caret_after)
+    if ca == gc {
+        if gc + count <= old_n { return masked_splice(m, gc, gc + count, "") }
+    } else if gc >= count && ca == gc - count {
+        return masked_splice(m, gc - count, gc, "")
+    }
+    if ca < gc && gc >= count {
+        return masked_splice(m, gc - count, gc, "")
+    }
+    if gc + count <= old_n {
+        return masked_splice(m, gc, gc + count, "")
+    }
+    masked_copy(m)
+}

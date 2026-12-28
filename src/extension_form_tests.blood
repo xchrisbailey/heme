@@ -1,0 +1,767 @@
+namespace heme
+
+priv fn test_form_field(id: str, label: str, kind: ExtFieldKind, value: Option<ExtFieldValue>, required: bool, error: str, options: Vec<ExtOption>) -> ExtField {
+    ExtField {
+        id: id.clone()
+        label: label.clone()
+        kind
+        value: value.clone()
+        placeholder: ""
+        error: error.clone()
+        required
+        options: options.clone()
+    }
+}
+
+priv fn test_form_data(id: str, fields: Vec<ExtField>) -> ExtViewData {
+    .Form { id: id.clone(), fields: fields.clone(), submit_title: "Save" }
+}
+
+priv fn sample_form() -> ExtViewData {
+    let options: Vec<ExtOption> = [
+        ExtOption { value: "bug", title: "Bug" },
+        ExtOption { value: "feature", title: "Feature" },
+    ]
+    let fields: Vec<ExtField> = [
+        test_form_field("name", "Name", .Text, Option<ExtFieldValue>.None, true, "", []),
+        test_form_field("body", "Body", .Multiline, Option<ExtFieldValue>.Some(.Text("Details")), false, "", []),
+        test_form_field("token", "Token", .Password, Option<ExtFieldValue>.None, true, "", []),
+        test_form_field("private", "Private", .Checkbox, Option<ExtFieldValue>.Some(.Checked(false)), false, "", []),
+        test_form_field("kind", "Kind", .Select, Option<ExtFieldValue>.None, true, "", options),
+    ]
+    test_form_data("issue", fields)
+}
+
+priv fn form_error_text(state: ExtFormState) -> str {
+    let out = ""
+    for field in state.fields {
+        out.push(field.error)
+        out.push("|")
+    }
+    out
+}
+
+test "form state starts on first field and focus wraps, including empty forms" {
+    let state = ExtFormState.from_view(sample_form()) ?? assert false
+    assert state.form_id == "issue"
+    assert state.submit_title == "Save"
+    assert state.fields.len() == 5u64
+    assert state.focused == 0u64
+    assert !state.submitting && !state.discard_armed
+    assert state.fields[0].kind is .Text
+    assert state.fields[1].value == ExtFieldValue.Text("Details")
+    assert state.fields[2].value == ExtFieldValue.Text("")
+    assert state.fields[3].value == ExtFieldValue.Checked(false)
+    assert state.fields[4].value == ExtFieldValue.Text("")
+    assert state.fields[4].selected is .None
+    assert !state.has_changes()
+
+    state.focus_next()
+    assert state.focused == 1u64
+    state.focus_prev()
+    state.focus_prev()
+    assert state.focused == 4u64
+    state.focus_next()
+    assert state.focused == 0u64
+    assert state.focus_index(3u64)
+    assert state.focused == 3u64
+    assert !state.focus_index(5u64)
+    assert state.focused == 3u64
+
+    let other: ExtViewData = .List { items: [], placeholder: "", empty: "", truncated: false }
+    assert ExtFormState.from_view(other) is .None
+
+    let empty = ExtFormState.from_view(test_form_data("empty", [])) ?? assert false
+    assert empty.focused == 0u64
+    assert empty.fields.is_empty()
+    empty.focus_next()
+    empty.focus_prev()
+    assert empty.focused == 0u64
+    match empty.try_submit() {
+        .Send { values } => assert values.is_empty()
+        _ => assert false
+    }
+    assert empty.submitting
+}
+
+test "form edits apply by kind, clear errors, disarm discard and refuse while submitting" {
+    let state = ExtFormState.from_view(sample_form()) ?? assert false
+    let bad = state.try_submit()
+    assert bad is .Invalid { first: 0u64 }
+    assert state.focused == 0u64
+    assert state.fields[0].error == "Name is required"
+    assert state.fields[2].error == "Token is required"
+    assert state.fields[4].error == "Kind is required"
+    assert state.fields[3].error.is_empty()
+    assert !state.submitting
+
+    // Wrong-kind and out-of-range edits do nothing and leave errors alone.
+    assert !state.set_text(3u64, "x")
+    assert !state.set_text(4u64, "bug")
+    assert !state.toggle(0u64)
+    assert !state.choose_option(0u64, 0u64)
+    assert !state.set_text(9u64, "x")
+    assert !state.toggle(9u64)
+    assert !state.choose_option(4u64, 2u64)
+    assert state.fields[0].error == "Name is required"
+
+    assert state.set_text(0u64, "Ada")
+    assert state.fields[0].value == ExtFieldValue.Text("Ada")
+    assert state.fields[0].error.is_empty()
+    assert state.fields[0].touched && state.fields[0].changed
+    assert state.set_text(1u64, "More")
+    assert state.fields[1].changed
+    assert state.set_text(2u64, "   ")
+    assert state.fields[2].value == ExtFieldValue.Text("   ")
+    assert state.fields[2].changed
+    assert state.toggle(3u64)
+    assert state.fields[3].value == ExtFieldValue.Checked(true)
+    assert state.fields[3].touched && state.fields[3].changed
+    assert state.choose_option(4u64, 1u64)
+    assert state.fields[4].value == ExtFieldValue.Text("feature")
+    assert state.fields[4].selected == .Some(1u64)
+    assert state.fields[4].touched && state.fields[4].changed
+
+    assert state.escape() is .Confirm
+    assert state.discard_armed
+    assert state.escape() is .Leave
+    assert !state.discard_armed
+    assert state.escape() is .Confirm
+    assert state.discard_armed
+    assert state.set_text(0u64, "Grace")
+    assert !state.discard_armed
+    assert state.escape() is .Confirm
+    assert state.escape() is .Leave
+    let clean = ExtFormState.from_view(sample_form()) ?? assert false
+    assert clean.set_text(1u64, "Changed")
+    assert clean.has_changes()
+    assert clean.escape() is .Confirm
+    assert clean.discard_armed
+    assert clean.set_text(1u64, "Details")
+    assert !clean.has_changes()
+    assert !clean.discard_armed
+    assert clean.escape() is .Leave
+    assert !clean.discard_armed
+
+    assert state.set_text(0u64, "Grace")
+    match state.try_submit() {
+        .Send { values } => {
+            assert values.len() == 5u64
+            assert values[0].id == "name" && values[0].value == ExtFieldValue.Text("Grace")
+            assert values[1].value == ExtFieldValue.Text("More")
+            assert values[2].value == ExtFieldValue.Text("   ")
+            assert values[3].value == ExtFieldValue.Checked(true)
+            assert values[4].value == ExtFieldValue.Text("feature")
+        }
+        _ => assert false
+    }
+    assert state.submitting
+    assert state.try_submit() is .Busy
+    assert !state.set_text(0u64, "Other")
+    assert !state.toggle(3u64)
+    assert !state.choose_option(4u64, 0u64)
+    assert state.fields[0].value == ExtFieldValue.Text("Grace")
+    assert state.fields[3].value == ExtFieldValue.Checked(true)
+    assert state.fields[4].value == ExtFieldValue.Text("feature")
+
+    state.submit_failed()
+    assert !state.submitting
+    assert state.fields[0].value == ExtFieldValue.Text("Grace")
+    assert state.fields[2].value == ExtFieldValue.Text("   ")
+    assert state.set_text(0u64, "Grace Hopper")
+    assert state.try_submit() is .Send { .. }
+}
+
+test "required validation trims text, keeps password exact, checks checkbox and select choice, and never leaks passwords" {
+    let options: Vec<ExtOption> = [ExtOption { value: "x", title: "X" }]
+    let fields: Vec<ExtField> = [
+        test_form_field("title", "Title", .Text, Option<ExtFieldValue>.None, true, "", []),
+        test_form_field("body", "Body", .Multiline, Option<ExtFieldValue>.None, true, "", []),
+        test_form_field("secret", "Secret", .Password, Option<ExtFieldValue>.None, true, "", []),
+        test_form_field("agree", "Agree", .Checkbox, Option<ExtFieldValue>.Some(.Checked(false)), true, "", []),
+        test_form_field("pick", "Pick", .Select, Option<ExtFieldValue>.None, true, "", options),
+        test_form_field("optional_pick", "Optional pick", .Select, Option<ExtFieldValue>.None, false, "", [ExtOption { value: "a", title: "A" }]),
+    ]
+    let state = ExtFormState.from_view(test_form_data("validate", fields)) ?? assert false
+    state.set_text(0u64, "  \t ")
+    state.set_text(1u64, "\n  ")
+    state.set_text(2u64, "hunter2")
+    state.choose_option(5u64, 0u64)
+    let invalid = state.try_submit()
+    assert invalid is .Invalid { first: 0u64 }
+    assert state.fields[0].error == "Title is required"
+    assert state.fields[1].error == "Body is required"
+    assert state.fields[2].error.is_empty()
+    assert state.fields[3].error == "Agree is required"
+    assert state.fields[4].error == "Pick is required"
+    assert state.focused == 0u64
+    let errors = form_error_text(state)
+    assert !errors.contains("hunter2")
+
+    // Whitespace password is non-empty (no trim), checkbox must be checked, required select must pick.
+    state.set_text(0u64, "Title")
+    state.set_text(1u64, "Body")
+    state.set_text(2u64, "   ")
+    state.toggle(3u64)
+    state.choose_option(4u64, 0u64)
+    match state.try_submit() {
+        .Send { values } => {
+            assert values.len() == 6u64
+            assert values[0].value == ExtFieldValue.Text("Title")
+            assert values[1].value == ExtFieldValue.Text("Body")
+            assert values[2].value == ExtFieldValue.Text("   ")
+            assert values[3].value == ExtFieldValue.Checked(true)
+            assert values[4].value == ExtFieldValue.Text("x")
+            assert values[5].value == ExtFieldValue.Text("a")
+        }
+        _ => assert false
+    }
+    assert !form_error_text(state).contains("hunter2")
+    state.submit_failed()
+
+    // A non-required select with no choice sends the empty string.
+    let optional_only: Vec<ExtField> = [
+        test_form_field("maybe", "Maybe", .Select, Option<ExtFieldValue>.None, false, "", [ExtOption { value: "a", title: "A" }]),
+    ]
+    let fresh = ExtFormState.from_view(test_form_data("optional", optional_only)) ?? assert false
+    match fresh.try_submit() {
+        .Send { values } => {
+            assert values.len() == 1u64
+            assert values[0].id == "maybe"
+            assert values[0].value == ExtFieldValue.Text("")
+        }
+        _ => assert false
+    }
+
+    // Required select rejects an out-of-range selected index defensively.
+    let bad_select: Vec<ExtField> = [
+        test_form_field("pick", "Pick", .Select, Option<ExtFieldValue>.None, true, "", [ExtOption { value: "x", title: "X" }]),
+    ]
+    let guard = ExtFormState.from_view(test_form_data("guard", bad_select)) ?? assert false
+    guard.fields[0].selected = .Some(4u64)
+    assert guard.try_submit() is .Invalid { first: 0u64 }
+    assert guard.fields[0].error == "Pick is required"
+}
+
+priv fn form_two_errors() -> ExtFormState {
+    let options: Vec<ExtOption> = [ExtOption { value: "x", title: "X" }]
+    let fields: Vec<ExtField> = [
+        test_form_field("a", "A", .Text, Option<ExtFieldValue>.None, true, "", []),
+        test_form_field("b", "B", .Text, Option<ExtFieldValue>.None, true, "", []),
+        test_form_field("c", "C", .Text, Option<ExtFieldValue>.Some(.Text("ok")), false, "taken", []),
+        test_form_field("s", "S", .Select, Option<ExtFieldValue>.None, true, "", options),
+    ]
+    ExtFormState.from_view(test_form_data("two", fields)) ?? assert false
+}
+
+test "required submit reports every missing required field and focuses only the first" {
+    let state = form_two_errors()
+    assert state.try_submit() is .Invalid { first: 0u64 }
+    assert state.fields[0].error == "A is required"
+    assert state.fields[1].error == "B is required"
+    assert state.fields[2].error == "taken"
+    assert state.fields[3].error == "S is required"
+    assert state.focused == 0u64
+
+    state.set_text(0u64, "first")
+    assert state.try_submit() is .Invalid { first: 1u64 }
+    assert state.focused == 1u64
+    assert state.fields[0].error.is_empty()
+
+    state.set_text(1u64, "second")
+    assert state.choose_option(3u64, 0u64)
+    assert state.try_submit() is .Send { .. }
+    assert state.fields[2].error == "taken"
+}
+
+test "apply_reply keeps typed values by id, overrides explicit values, handles reorder/add/remove/kind change, shows errors and ends submitting" {
+    let options: Vec<ExtOption> = [
+        ExtOption { value: "x", title: "X" },
+        ExtOption { value: "y", title: "Y" },
+    ]
+    let original_fields: Vec<ExtField> = [
+        test_form_field("a", "A", .Text, Option<ExtFieldValue>.Some(.Text("initial")), false, "", []),
+        test_form_field("b", "B", .Checkbox, Option<ExtFieldValue>.Some(.Checked(false)), false, "", []),
+        test_form_field("c", "C", .Select, Option<ExtFieldValue>.None, false, "", options),
+        test_form_field("d", "D", .Text, Option<ExtFieldValue>.Some(.Text("init d")), false, "", []),
+    ]
+    let state = ExtFormState.from_view(test_form_data("same", original_fields)) ?? assert false
+    assert state.set_text(0u64, "typed a")
+    assert state.toggle(1u64)
+    assert state.choose_option(2u64, 1u64)
+    assert state.set_text(3u64, "typed d")
+    assert state.try_submit() is .Send { .. }
+    assert state.submitting
+    assert state.escape() is .Confirm
+    assert state.discard_armed
+
+    let new_options: Vec<ExtOption> = [
+        ExtOption { value: "y", title: "Why" },
+        ExtOption { value: "x", title: "Ex" },
+    ]
+    let reply_fields: Vec<ExtField> = [
+        test_form_field("c", "C", .Select, Option<ExtFieldValue>.None, false, "", new_options),
+        test_form_field("new", "New", .Text, Option<ExtFieldValue>.Some(.Text("added")), true, "New is broken", []),
+        test_form_field("b", "B", .Checkbox, Option<ExtFieldValue>.Some(.Checked(false)), false, "", []),
+        test_form_field("d", "D", .Multiline, Option<ExtFieldValue>.None, false, "", []),
+    ]
+    assert state.apply_reply(test_form_data("same", reply_fields))
+    assert !state.submitting
+    assert !state.discard_armed
+    assert state.fields.len() == 4u64
+    assert state.fields[0].id == "c"
+    assert state.fields[0].value == ExtFieldValue.Text("y")
+    assert state.fields[0].selected == .Some(0u64)
+    assert state.fields[0].touched && state.fields[0].changed
+    assert state.fields[1].id == "new"
+    assert state.fields[1].value == ExtFieldValue.Text("added")
+    assert state.fields[1].error == "New is broken"
+    assert !state.fields[1].touched && !state.fields[1].changed
+    assert state.fields[2].value == ExtFieldValue.Checked(false)
+    assert !state.fields[2].touched && !state.fields[2].changed
+    assert state.fields[3].kind is .Multiline
+    assert state.fields[3].value == ExtFieldValue.Text("")
+    assert !state.fields[3].touched && !state.fields[3].changed
+    assert state.focused == 1u64
+
+    // Removing field a and editing new clears its error; reply fields with no value keep typed text.
+    state.set_text(1u64, "fixed")
+    assert state.fields[1].error.is_empty()
+    assert state.try_submit() is .Send { .. }
+    let clear_fields: Vec<ExtField> = [
+        test_form_field("c", "C", .Select, Option<ExtFieldValue>.None, false, "", [
+            ExtOption { value: "y", title: "Why" },
+            ExtOption { value: "x", title: "Ex" },
+        ]),
+        test_form_field("new", "New", .Text, Option<ExtFieldValue>.None, true, "", []),
+        test_form_field("b", "B", .Checkbox, Option<ExtFieldValue>.None, false, "", []),
+        test_form_field("d", "D", .Multiline, Option<ExtFieldValue>.None, false, "", []),
+    ]
+    assert state.focus_index(0u64)
+    assert state.apply_reply(test_form_data("same", clear_fields))
+    assert !state.submitting
+    assert state.fields[0].value == ExtFieldValue.Text("y")
+    assert state.fields[1].value == ExtFieldValue.Text("fixed")
+    assert state.fields[2].value == ExtFieldValue.Checked(false)
+    assert state.fields[2].error.is_empty()
+    assert state.focused == 0u64
+}
+
+test "apply_reply with a new id starts a new form and focuses the first error or first field" {
+    let old_fields: Vec<ExtField> = [
+        test_form_field("old", "Old", .Text, Option<ExtFieldValue>.None, false, "", []),
+    ]
+    let state = ExtFormState.from_view(test_form_data("first", old_fields)) ?? assert false
+    state.set_text(0u64, "typed")
+    assert state.try_submit() is .Send { .. }
+    let new_fields: Vec<ExtField> = [
+        test_form_field("a", "A", .Text, Option<ExtFieldValue>.Some(.Text("fresh")), false, "", []),
+        test_form_field("b", "B", .Text, Option<ExtFieldValue>.None, false, "Bad B", []),
+    ]
+    assert state.apply_reply(test_form_data("second", new_fields))
+    assert state.form_id == "second"
+    assert !state.submitting
+    assert state.fields.len() == 2u64
+    assert state.fields[0].id == "a" && state.fields[0].value == ExtFieldValue.Text("fresh")
+    assert state.fields[0].error.is_empty()
+    assert state.fields[1].error == "Bad B"
+    assert state.focused == 1u64
+    assert !state.has_changes()
+
+    let clean_fields: Vec<ExtField> = [
+        test_form_field("z", "Z", .Text, Option<ExtFieldValue>.Some(.Text("z")), false, "", []),
+    ]
+    assert state.apply_reply(test_form_data("third", clean_fields))
+    assert state.form_id == "third"
+    assert state.focused == 0u64
+    assert state.apply_reply(.Detail { markdown: "", metadata: [], actions: [] }) == false
+    assert state.form_id == "third"
+}
+
+test "apply_reply select removes unavailable chosen and initial options cleanly" {
+    let old_opts: Vec<ExtOption> = [
+        ExtOption { value: "a", title: "A" },
+        ExtOption { value: "b", title: "B" },
+    ]
+    let fields: Vec<ExtField> = [
+        test_form_field("sel", "Sel", .Select, Option<ExtFieldValue>.Some(.Text("a")), false, "", old_opts),
+    ]
+    let state = ExtFormState.from_view(test_form_data("sel", fields)) ?? assert false
+    assert state.choose_option(0u64, 1u64)
+    assert state.fields[0].value == ExtFieldValue.Text("b")
+    let only_a: Vec<ExtOption> = [ExtOption { value: "a", title: "A" }]
+    let reply1: Vec<ExtField> = [test_form_field("sel", "Sel", .Select, Option<ExtFieldValue>.None, false, "", only_a)]
+    assert state.apply_reply(test_form_data("sel", reply1))
+    assert state.fields[0].value == ExtFieldValue.Text("")
+    assert state.fields[0].selected is .None
+    assert state.fields[0].initial == ExtFieldValue.Text("a")
+    assert state.fields[0].changed
+    let no_opts: Vec<ExtOption> = [ExtOption { value: "c", title: "C" }]
+    let reply2: Vec<ExtField> = [test_form_field("sel", "Sel", .Select, Option<ExtFieldValue>.None, false, "", no_opts)]
+    assert state.apply_reply(test_form_data("sel", reply2))
+    assert state.fields[0].value == ExtFieldValue.Text("")
+    assert state.fields[0].initial == ExtFieldValue.Text("")
+    assert !state.fields[0].changed
+    // Explicit reply value selects the matching option index.
+    let reply3: Vec<ExtField> = [
+        test_form_field("sel", "Sel", .Select, Option<ExtFieldValue>.Some(.Text("c")), false, "", [ExtOption { value: "c", title: "C" }]),
+    ]
+    assert state.apply_reply(test_form_data("sel", reply3))
+    assert state.fields[0].value == ExtFieldValue.Text("c")
+    assert state.fields[0].selected == .Some(0u64)
+    assert !state.fields[0].changed
+}
+
+test "form key rule: Cmd+Enter submits everywhere, Enter is newline only in multiline, Space toggles only checkbox" {
+    let kinds = [ExtFieldKind.Text, .Multiline, .Password, .Checkbox, .Select]
+    for kind in kinds {
+        assert form_key_action(kind, .CmdEnter) is .Submit
+        assert form_key_action(kind, .Tab) is .NextField
+        assert form_key_action(kind, .ShiftTab) is .PrevField
+        assert form_key_action(kind, .Escape) is .Escape
+        if kind is .Multiline {
+            assert form_key_action(kind, .Enter) is .Newline
+        } else {
+            assert form_key_action(kind, .Enter) is .Submit
+        }
+        if kind is .Checkbox {
+            assert form_key_action(kind, .Space) is .ToggleCheckbox
+        } else {
+            assert form_key_action(kind, .Space) is .Pass
+        }
+    }
+}
+
+priv fn field_change_op(op: ui.FieldOperation, anchor: u64, caret: u64, text: str) -> ui.FieldChange {
+    ui.FieldChange {
+        operation: op
+        selection: ui.FieldSelection { anchor, caret }
+        text: text.clone()
+    }
+}
+
+priv fn masked_event(m: MaskedText, op: MaskedEditOp, anchor: u64, caret: u64, text: str) -> MaskedText {
+    let result = m.apply_edit(op, MaskedSelection { anchor, caret }, text)
+    result.text
+}
+
+test "masked text maps edits by grapheme for typing, deletion, word delete, selection replacement, paste and IME" {
+    let start = masked_event(MaskedText.new("bc"), .Insert, 0u64, 0u64, "a")
+    assert start.reveal() == "abc"
+    assert start.display() == "•••"
+    let mid_result = MaskedText.new("ac").apply_edit(.Insert, MaskedSelection { anchor: 3u64, caret: 3u64 }, "b")
+    assert mid_result.text.reveal() == "abc"
+    assert mid_result.display == "•••"
+    assert mid_result.caret == 6u64
+    let end_result = MaskedText.new("ab").apply_edit(.Insert, MaskedSelection { anchor: 6u64, caret: 6u64 }, "c")
+    assert end_result.text.reveal() == "abc"
+    assert end_result.caret == 9u64
+
+    let back = MaskedText.new("abc").apply_edit(.DeleteBackward, MaskedSelection { anchor: 9u64, caret: 9u64 }, "")
+    assert back.text.reveal() == "ab"
+    assert back.caret == 6u64
+    assert back.display == "••"
+    let fwd = MaskedText.new("abc").apply_edit(.DeleteForward, MaskedSelection { anchor: 3u64, caret: 3u64 }, "")
+    assert fwd.text.reveal() == "ac"
+    assert fwd.caret == 3u64
+    assert fwd.display == "••"
+
+    let word = MaskedText.new("hello world").apply_edit(.DeleteBackward, MaskedSelection { anchor: 18u64, caret: 33u64 }, "")
+    assert word.text.reveal() == "hello "
+    assert word.caret == 18u64
+    let word_fwd = MaskedText.new("hello world").apply_edit(.DeleteForward, MaskedSelection { anchor: 18u64, caret: 33u64 }, "")
+    assert word_fwd.text.reveal() == "hello "
+
+    let replaced = MaskedText.new("hello").apply_edit(.Insert, MaskedSelection { anchor: 3u64, caret: 12u64 }, "X")
+    assert replaced.text.reveal() == "hXo"
+    assert replaced.display == "•••"
+    assert replaced.caret == 6u64
+    let all = MaskedText.new("secret").apply_edit(.Insert, MaskedSelection { anchor: 0u64, caret: 18u64 }, "n")
+    assert all.text.reveal() == "n"
+    assert all.display == "•"
+    assert all.caret == 3u64
+
+    let pasted = MaskedText.new("ab").apply_edit(.Insert, MaskedSelection { anchor: 3u64, caret: 3u64 }, "pasted")
+    assert pasted.text.reveal() == "apastedb"
+    assert pasted.display == "••••••••"
+    assert pasted.caret == 21u64
+    let pasted_bullet = MaskedText.new("ab").apply_edit(.Insert, MaskedSelection { anchor: 3u64, caret: 3u64 }, "••")
+    assert pasted_bullet.text.reveal() == "a••b"
+    assert pasted_bullet.display == "••••"
+    assert pasted_bullet.caret == 9u64
+
+    let emoji = MaskedText.new("a").apply_edit(.Insert, MaskedSelection { anchor: 3u64, caret: 3u64 }, "😀")
+    assert emoji.text.reveal() == "a😀"
+    assert emoji.display == "••"
+    assert emoji.caret == 6u64
+    let family = MaskedText.new("").apply_edit(.Insert, MaskedSelection { anchor: 0u64, caret: 0u64 }, "👨‍👩‍👧")
+    assert family.text.reveal() == "👨‍👩‍👧"
+    assert family.display == "•"
+    assert family.caret == 3u64
+    let accent = MaskedText.new("e").apply_edit(.Insert, MaskedSelection { anchor: 3u64, caret: 3u64 }, "\u{0301}")
+    assert accent.text.reveal() == "e\u{0301}"
+    assert accent.display == "•"
+    assert accent.caret == 3u64
+
+    let ime = MaskedText.new("x").apply_edit(.Insert, MaskedSelection { anchor: 3u64, caret: 3u64 }, "日本")
+    assert ime.text.reveal() == "x日本"
+    assert ime.display == "•••"
+    let committed = MaskedText.new("ab").apply_change(field_change_op(.Commit, 3u64, 3u64, "é"))
+    assert committed.text.reveal() == "aéb"
+    assert committed.display == "•••"
+    let undo = MaskedText.new("abc").apply_change(field_change_op(.Undo, 9u64, 9u64, ""))
+    assert undo.text.reveal() == "abc"
+    let redo = MaskedText.new("abc").apply_change(field_change_op(.Redo, 9u64, 9u64, ""))
+    assert redo.text.reveal() == "abc"
+    // FieldChange Type/Cut/Paste adapters.
+    let typed = MaskedText.new("").apply_change(field_change_op(.Type, 0u64, 0u64, "hi"))
+    assert typed.text.reveal() == "hi"
+    let cut = MaskedText.new("hello").apply_change(field_change_op(.Cut, 3u64, 12u64, ""))
+    assert cut.text.reveal() == "ho"
+}
+
+test "masked text display-diff fallback handles typing, deletions, word delete, replacement, paste bullets, emoji and accents" {
+    assert MaskedText.new("bc").apply_display_edit("a••", 1u64, MaskedSelection { anchor: 0u64, caret: 0u64 }).reveal() == "abc"
+    assert MaskedText.new("ac").apply_display_edit("•b•", 4u64, MaskedSelection { anchor: 3u64, caret: 3u64 }).reveal() == "abc"
+    assert MaskedText.new("ab").apply_display_edit("••c", 7u64, MaskedSelection { anchor: 6u64, caret: 6u64 }).reveal() == "abc"
+    assert MaskedText.new("abc").apply_display_edit("••", 6u64, MaskedSelection { anchor: 9u64, caret: 9u64 }).reveal() == "ab"
+    assert MaskedText.new("abc").apply_display_edit("••", 3u64, MaskedSelection { anchor: 3u64, caret: 3u64 }).reveal() == "ac"
+    assert MaskedText.new("hello world").apply_display_edit("••••••", 18u64, MaskedSelection { anchor: 33u64, caret: 33u64 }).reveal() == "hello "
+    assert MaskedText.new("hello world").apply_display_edit("••••••", 18u64, MaskedSelection { anchor: 18u64, caret: 18u64 }).reveal() == "hello "
+    assert MaskedText.new("hello").apply_display_edit("•X•", 4u64, MaskedSelection { anchor: 3u64, caret: 12u64 }).reveal() == "hXo"
+    assert MaskedText.new("secret").apply_display_edit("n", 1u64, MaskedSelection { anchor: 0u64, caret: 18u64 }).reveal() == "n"
+    assert MaskedText.new("ab").apply_display_edit("•pasted•", 9u64, MaskedSelection { anchor: 3u64, caret: 3u64 }).reveal() == "apastedb"
+    assert MaskedText.new("ab").apply_display_edit("••••", 9u64, MaskedSelection { anchor: 3u64, caret: 3u64 }).reveal() == "a••b"
+    assert MaskedText.new("a").apply_display_edit("•😀", 7u64, MaskedSelection { anchor: 3u64, caret: 3u64 }).reveal() == "a😀"
+    assert MaskedText.new("e").apply_display_edit("•é", 5u64, MaskedSelection { anchor: 3u64, caret: 3u64 }).reveal() == "eé"
+}
+
+test "masked text never shows or interpolates the real value" {
+    let secret = MaskedText.new("hunter2")
+    assert secret.matches("hunter2")
+    assert !secret.is_empty()
+    assert secret.grapheme_count() == 7u64
+    assert secret.display() == "•••••••"
+    let shown = "${secret}"
+    assert shown == "<REDACTED>"
+    assert !shown.contains("hunter2")
+    assert !std.text.contains("value ${secret} rejected", "hunter2")
+    let same = MaskedText.new("hunter2")
+    let other = MaskedText.new("other")
+    assert secret == same
+    assert secret != other
+}
+
+test "submit request JSON encodes every field kind including empty select choice" {
+    provide { std.sys.Host } {
+        let values: Vec<ExtFormValue> = [
+            ExtFormValue { id: "title", value: .Text("Fix login") },
+            ExtFormValue { id: "body", value: .Text("Line one\nLine two") },
+            ExtFormValue { id: "secret", value: .Text("hunter2") },
+            ExtFormValue { id: "private", value: .Checked(true) },
+            ExtFormValue { id: "kind", value: .Text("bug") },
+            ExtFormValue { id: "empty_kind", value: .Text("") },
+        ]
+        let encoded = encode_request(5i64, .Submit { command: "new-issue", form: "issue", values }) ?? assert false
+        assert encoded == "{\"jsonrpc\":\"2.0\",\"method\":\"submit\",\"params\":{\"command\":\"new-issue\",\"form\":\"issue\",\"values\":{\"title\":\"Fix login\",\"body\":\"Line one\\nLine two\",\"secret\":\"hunter2\",\"private\":true,\"kind\":\"bug\",\"empty_kind\":\"\"}},\"id\":5}\n"
+        let fields: Vec<ExtField> = [
+            test_form_field("title", "Title", .Text, Option<ExtFieldValue>.Some(.Text("Fix login")), true, "", []),
+            test_form_field("secret", "Secret", .Password, Option<ExtFieldValue>.Some(.Text("hunter2")), true, "", []),
+            test_form_field("private", "Private", .Checkbox, Option<ExtFieldValue>.Some(.Checked(true)), false, "", []),
+            test_form_field("kind", "Kind", .Select, Option<ExtFieldValue>.Some(.Text("bug")), true, "", [ExtOption { value: "bug", title: "Bug" }]),
+        ]
+        let state = ExtFormState.from_view(test_form_data("issue", fields)) ?? assert false
+        state.set_text(1u64, "hunter2")
+        match state.try_submit() {
+            .Send { values } => {
+                let req = encode_request(9i64, .Submit { command: "new-issue", form: "issue", values }) ?? assert false
+                assert req.contains("\"title\":\"Fix login\"")
+                assert req.contains("\"secret\":\"hunter2\"")
+                assert req.contains("\"private\":true")
+                assert req.contains("\"kind\":\"bug\"")
+                assert !form_error_text(state).contains("hunter2")
+            }
+            _ => assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Headless UI research: kit field, select and checkbox round-trip messages.
+
+enum FormKitMsg {
+    Change { change: ui.FieldChange }
+    ToggleSelect
+    Pick { index: u64 }
+    ToggleCheck
+}
+
+struct FormKitApp {
+    theme: ui.tokens.Theme = .Dark
+    name: ui.TextField = ui.TextField {}
+    selected: Option<u64> = Option<u64>.None
+    open: bool = false
+    checked: bool = false
+    disabled: bool = false
+    edits: u64 = 0
+    toggles: u64 = 0
+    picks: u64 = 0
+    checks: u64 = 0
+    tag: u64 = 0
+}
+
+priv fn form_kit_draw(s: FormKitApp, mut v: ui.View<FormKitMsg>) {
+    let state: ui.kit.CheckState = if s.checked { .Checked } else { .Unchecked }
+    v.col("form_kit", ui.Box { gap: 8.0 }, |mut v| {
+        ui.kit.field(mut v, "name", "Name", s.name, s.theme, |move change| .Change { change: move change })
+        ui.kit.select(mut v, "sel", "Pick one", ["One", "Two"], s.selected, s.open, s.theme, .ToggleSelect, |index| .Pick { index })
+        ui.kit.checkbox(mut v, "check", "Enable", state, .ToggleCheck, s.theme)
+    })
+    if s.disabled { v.describe(ui.DISABLED, "") }
+}
+
+priv fn form_kit_on(mut s: FormKitApp, move msg: FormKitMsg, move cmds: ui.Cmds<FormKitMsg>) -> ui.Cmds<FormKitMsg> {
+    match msg {
+        .Change { change } => {
+            let _ = s.name.apply_change(change)
+            s.edits += 1u64
+            s.tag = 11u64
+        }
+        .ToggleSelect => {
+            s.open = !s.open
+            s.toggles += 1u64
+        }
+        .Pick { index } => {
+            s.selected = Option<u64>.Some(index)
+            s.open = false
+            s.picks += 1u64
+        }
+        .ToggleCheck => {
+            s.checked = !s.checked
+            s.checks += 1u64
+        }
+    }
+    cmds
+}
+
+test "headless kit field, select and checkbox draw and round-trip input messages" {
+    let app = FormKitApp {}
+    let w = ui.Scene.open<FormKitMsg>(64u64, 320.0, 220.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, form_kit_draw)
+
+    let root = ui.key("form_kit")
+    let field_id = root.child("name")
+    let select_id = root.child("sel")
+    let trigger = select_id.child("trigger").child("action")
+    let opt1 = select_id.child("menu").index(1u64).child("item")
+    let check_id = root.child("check").child("action")
+    assert w.slab.shown.find(field_id) is .Some
+    assert w.slab.shown.find(trigger) is .Some
+    assert w.slab.shown.find(check_id) is .Some
+
+    // Type through the real key path into the kit field; FieldChange reaches on.
+    w.input_with(mut app, .Focus { id: field_id }, form_kit_draw, form_kit_on)
+    let _ = w.step_with(app, mut sh, text, form_kit_draw)
+    assert w.focused() == field_id
+    w.input_with(mut app, .Key { key: .Char { ch: 104u32 } }, form_kit_draw, form_kit_on)
+    w.input_with(mut app, .Key { key: .Char { ch: 105u32 } }, form_kit_draw, form_kit_on)
+    let _ = w.step_with(app, mut sh, text, form_kit_draw)
+    assert app.name.value == "hi"
+    assert app.edits == 2u64
+    assert app.tag == 11u64
+    let .Some(node) = w.a11y.node(field_id) else { assert false; return }
+    assert node.role is .TextField && node.value_len == 2u32
+
+    // Tab cycles field -> select trigger -> checkbox action -> wraps.
+    w.input_with(mut app, .Key { key: .Tab }, form_kit_draw, form_kit_on)
+    let _ = w.step_with(app, mut sh, text, form_kit_draw)
+    assert w.focused() == trigger
+    w.input_with(mut app, .Key { key: .Tab }, form_kit_draw, form_kit_on)
+    let _ = w.step_with(app, mut sh, text, form_kit_draw)
+    assert w.focused() == check_id
+    w.input_with(mut app, .Key { key: .Tab }, form_kit_draw, form_kit_on)
+    let _ = w.step_with(app, mut sh, text, form_kit_draw)
+    assert w.focused() == field_id
+
+    // Select opens from trigger and picks an option through its own message.
+    w.input_with(mut app, .Activate { id: trigger }, form_kit_draw, form_kit_on)
+    let _ = w.step_with(app, mut sh, text, form_kit_draw)
+    assert app.open && app.toggles == 1u64
+    assert w.slab.shown.find(opt1) is .Some
+    w.input_with(mut app, .Activate { id: opt1 }, form_kit_draw, form_kit_on)
+    let _ = w.step_with(app, mut sh, text, form_kit_draw)
+    assert !app.open && app.picks == 1u64 && app.selected == Option<u64>.Some(1u64)
+    assert w.a11y.speak(trigger).contains("Two")
+
+    // Checkbox activates by pointer/click route and by Space when focused.
+    w.input_with(mut app, .Activate { id: check_id }, form_kit_draw, form_kit_on)
+    let _ = w.step_with(app, mut sh, text, form_kit_draw)
+    assert app.checked && app.checks == 1u64
+    w.input_with(mut app, .Focus { id: check_id }, form_kit_draw, form_kit_on)
+    w.input_with(mut app, .Key { key: .Space }, form_kit_draw, form_kit_on)
+    let _ = w.step_with(app, mut sh, text, form_kit_draw)
+    assert !app.checked && app.checks == 2u64
+
+    // Marking the form container disabled blocks its interactive descendants.
+    app.disabled = true
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, form_kit_draw)
+    w.input_with(mut app, .Activate { id: check_id }, form_kit_draw, form_kit_on)
+    let _ = w.step_with(app, mut sh, text, form_kit_draw)
+    assert app.checks == 2u64
+    app.disabled = false
+    w.invalidate()
+    let _ = w.step_with(app, mut sh, text, form_kit_draw)
+    w.input_with(mut app, .Activate { id: check_id }, form_kit_draw, form_kit_on)
+    let _ = w.step_with(app, mut sh, text, form_kit_draw)
+    assert app.checks == 3u64
+}
+// ---------------------------------------------------------------------------
+// Headless UI research: multiline SharedDocument editor on macOS.
+
+struct FormEditorApp {
+    book: ui.SharedDocument
+    pane: ui.authority.Owner
+}
+
+priv fn form_editor_draw(s: FormEditorApp, mut v: ui.View<u64>) {
+    v.col("form_editor", ui.Box {}, |mut v| {
+        v.editor("body", "Body", s.book, s.pane)
+    })
+}
+
+priv fn form_editor_on(mut _s: FormEditorApp, move _msg: u64, move cmds: ui.Cmds<u64>) -> ui.Cmds<u64> {
+    cmds
+}
+
+test "headless multiline SharedDocument editor renders and edits on macOS" {
+    let .Some(book) = ui.SharedDocument.new(ui.key("form_ed_doc"), "one\ntwo", ui.doc.HistoryLimit {}, 2u64) else {
+        assert false
+        return
+    }
+    let .Some(pane) = book.mount(ui.key("form_ed_pane"), 1u64) else { assert false; return }
+    let app = FormEditorApp { book: move book, pane }
+    let w = ui.Scene.open<u64>(64u64, 320.0, 200.0)
+    w.prefer(.Instant)
+    let sh = ui.Window.headless(.Dark)
+    let text = ui.OutlineText {}
+    let _ = w.step_with(app, mut sh, text, form_editor_draw)
+    let id = ui.key("form_editor").child("body")
+    let .Some(ix) = w.slab.v.decl.find(id) else { assert false; return }
+    let h = w.slab.laid.target[ix.to_u64()].h
+    assert h > 34.0
+
+    w.input_with(mut app, .Focus { id }, form_editor_draw, form_editor_on)
+    let .Some(delta) = w.edit_document(mut app.book, id, 0u64, .Replace { selection: ui.doc.Selection { anchor: 3u64, caret: 3u64 }, text: "!" }) else {
+        assert false
+        return
+    }
+    assert delta.rev == 1u64 && delta.at == 3u64 && delta.inserted_len == 1u64
+    let .Some(session) = app.book.session(pane) else { assert false; return }
+    assert session.rev == 1u64
+    let _ = w.step_with(app, mut sh, text, form_editor_draw)
+    assert w.slab.v.decl.find(id) is .Some
+}
