@@ -77,6 +77,28 @@ priv fn focus_search_field(
     w.invalidate()
 }
 
+priv fn focus_scene_field(
+    mut app: LauncherApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<LauncherMsg>,
+    id: ui.Id,
+) needs { ui.WindowHost } {
+    if w.control(id).is_none() {
+        let _ = w.step_host_with(app, mut sh, draw_launcher)
+    }
+    w.input_with(mut app, ui.Input.Focus { id }, draw_launcher, on_launcher_msg)
+    w.invalidate()
+}
+
+priv fn apply_secure_input(secure_on: bool, state: LauncherState) -> bool needs { MacPlatform } {
+    let want = wants_secure_input(state)
+    if want != secure_on {
+        MacPlatform.secure_input(want)
+        return want
+    }
+    secure_on
+}
+
 priv fn report_action_error(
     mut app: LauncherApp,
     mut sh: ui.Window,
@@ -129,6 +151,9 @@ pub fn execute_extension_action(
             let _ = sh.present(mut w, kind, w.wants_frame())
             sh.set_visible(true)
             app.state.panel_on_screen = true
+            if ext_form_top_focus_id(app.state) is .Some(id) {
+                focus_scene_field(mut app, mut sh, mut w, id)
+            }
             .None
         }
         .HidePanel { restore_pid } => {
@@ -192,6 +217,17 @@ pub fn execute_extension_action(
                 report_action_error(mut app, mut sh, mut w, mut host, "No log file for '${ext_id}' yet", ext_id)
             } else if !MacPlatform.open_target(paths.log) {
                 report_action_error(mut app, mut sh, mut w, mut host, "Could not open the log file for '${ext_id}'", ext_id)
+            }
+            .None
+        }
+        .FocusFormField { id } => {
+            focus_scene_field(mut app, mut sh, mut w, id)
+            .None
+        }
+        .PasteFormText { field } => {
+            let text = sh.clipboard_read() ?? ""
+            if !text.is_empty() {
+                deliver_ext_msg(mut w, mut app, .ExtForm { msg: .DocPaste { field, text } })
             }
             .None
         }
@@ -487,6 +523,7 @@ priv fn run_launcher() -> u8 needs {
         let outline = ui.OutlineText {}
 
         let running = true
+        let secure_on = false
         while running {
             let wait_now = std.sys.Clock.now()
             let wait_ms: u64 = if !app.state.visible {
@@ -664,8 +701,18 @@ priv fn run_launcher() -> u8 needs {
                         break
                     }
                 } else if ev.kind == ui.engine.EV_FOCUS {
-                    if app.state.visible && ((app.state.mode is .Search) || (app.state.mode is .Extension)) && w.focused() != search_field_id() {
-                        focus_search_field(mut app, mut sh, mut w)
+                    app.state.app_active = true
+                    if app.state.visible {
+                        match top_focus_target(app.state) {
+                            .Some(id) => if w.focused() != id {
+                                if id == search_field_id() {
+                                    focus_search_field(mut app, mut sh, mut w)
+                                } else {
+                                    focus_scene_field(mut app, mut sh, mut w, id)
+                                }
+                            },
+                            .None => ()
+                        }
                     }
                 } else if ev.kind == ui.engine.EV_KEY && (app.state.mode is .Settings { recording_hotkey: true, .. }) {
                     if ev.input(0.0, 0.0) is .Some(.Key { key, mods }) {
@@ -704,6 +751,8 @@ priv fn run_launcher() -> u8 needs {
                 host.flush_due(std.sys.Clock.now(), app.state.ext_views)
             }
 
+            ext_form_flush_ops(mut w, mut app)
+            secure_on = apply_secure_input(secure_on, app.state)
             if running && app.state.visible {
                 if prepare_extension_images(mut app, mut sh) {
                     w.invalidate()
@@ -713,6 +762,9 @@ priv fn run_launcher() -> u8 needs {
                     let _ = sh.present(mut w, kind, w.wants_frame())
                 }
             }
+        }
+        if secure_on {
+            MacPlatform.secure_input(false)
         }
 
         host.shutdown()

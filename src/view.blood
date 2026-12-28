@@ -565,6 +565,10 @@ pub fn on_launcher_msg(
         if act is .FocusSearch {
             cmds.focus(search_field_id())
         }
+        if act is .FocusFormField { id } {
+            cmds.focus(id)
+            ext_form_clear_focus_dirty(mut app.state)
+        }
         app.pending_actions.push(move act)
     }
     app.state.arm_ext_timers(mark, mut cmds)

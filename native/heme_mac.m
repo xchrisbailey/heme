@@ -1,6 +1,7 @@
 #include "heme_mac.h"
 
 #import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
 #import <CoreServices/CoreServices.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
@@ -965,5 +966,19 @@ uint64_t heme_mac_decode_image(const uint8_t *path, size_t path_len,
         CGContextRelease(ctx);
         CGImageRelease(cg);
         return ((uint64_t)HEME_ICON_PX << 32) | (uint64_t)HEME_ICON_PX;
+    }
+}
+
+static bool heme_secure_input_enabled = false;
+
+void heme_mac_secure_input(int32_t on) {
+    if (on) {
+        if (!heme_secure_input_enabled) {
+            (void)EnableSecureEventInput();
+            heme_secure_input_enabled = true;
+        }
+    } else if (heme_secure_input_enabled) {
+        (void)DisableSecureEventInput();
+        heme_secure_input_enabled = false;
     }
 }

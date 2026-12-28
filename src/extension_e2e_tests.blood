@@ -87,6 +87,7 @@ priv layer E2ePlatform: MacPlatform, HostClipboard, E2eControl needs { HemeMacSy
     fn app_version() -> str { "0.2.1" }
     fn info_string(_key: str) -> str { "" }
     fn decode_image(_path: str) -> Option<DecodedImage> { .None }
+    fn secure_input(_on: bool) {}
     fn pipe_create() -> Option<(i32, i32)> {
         let rd: Vec<i32> = [-1]
         let wr: Vec<i32> = [-1]

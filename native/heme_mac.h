@@ -61,6 +61,7 @@ size_t   heme_mac_info_string(const uint8_t *key, size_t key_len,
 // Returns (width << 32) | height on success, 0 on failure, missing file, or files above 4 MiB.
 uint64_t heme_mac_decode_image(const uint8_t *path, size_t path_len,
                                uint8_t *out_rgba, size_t out_cap);
+void     heme_mac_secure_input(int32_t on);
 
 // Self-pipe wakeup helpers: both ends are non-blocking and close-on-exec.
 int32_t  heme_mac_pipe_create(int32_t *out_rd, int32_t *out_wr);

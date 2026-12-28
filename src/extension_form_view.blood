@@ -1,0 +1,968 @@
+namespace heme
+
+pub const EXT_FORM_PAD_TOP: f32 = 12.0
+pub const EXT_FORM_FIELD_H: f32 = 80.0
+pub const EXT_FORM_CHECKBOX_H: f32 = 56.0
+pub const EXT_FORM_MULTILINE_FIELD_H: f32 = 122.0
+pub const EXT_FORM_SELECT_ROW_H: f32 = 30.0
+pub const EXT_FORM_SELECT_EXTRA: f32 = 38.0
+pub const EXT_FORM_SCROLL_STEP: f32 = 48.0
+pub const EXT_FORM_DISCARD_HINT: str = "Press Escape again to discard your changes"
+pub const EXT_FORM_SUBMIT_HINT: str = "⌘↩ submit"
+
+pub enum ExtFormMsg {
+    TextEdit { pub field: u64, pub change: ui.FieldChange }
+    Toggle { pub field: u64 }
+    SelectToggle { pub field: u64 }
+    SelectPick { pub field: u64, pub index: u64 }
+    SelectMove { pub up: bool }
+    SelectConfirm
+    FocusField { pub field: u64 }
+    NextField
+    PrevField
+    Submit
+    Escape
+    Scroll { pub dy: f32 }
+    DocInsert { pub field: u64, pub text: str }
+    DocKey { pub field: u64, pub key: ui.KeyIn, pub mods: ui.Mods }
+    DocPaste { pub field: u64, pub text: str }
+    DocCompose { pub field: u64, pub text: str }
+}
+
+@derive(std.Eq, Copy)
+pub struct ExtFormSelectMenu {
+    pub field: u64
+    pub highlight: u64
+}
+
+pub struct ExtFormTextState {
+    pub id: str
+    pub kind: ExtFieldKind
+    pub field: ui.TextField
+}
+
+pub struct ExtFormDocState {
+    pub id: str
+    pub book: ui.SharedDocument
+    pub pane: ui.authority.Owner
+    pub doc: ui.doc.Document
+    pub selection: ui.doc.Selection
+    pub composing: bool
+    pub composing_text: str
+}
+
+pub struct ExtFormCachedField {
+    pub id: str
+    pub label_text: str
+    pub select_titles: Vec<str>
+}
+
+pub enum ExtFormDocOp {
+    Edit { pub id: str, pub field_id: ui.Id, pub base_rev: u64, pub edit: ui.doc.Edit, pub selection: ui.doc.Selection }
+    Compose { pub id: str, pub field_id: ui.Id, pub text: str }
+}
+
+pub struct ExtFormUi {
+    pub state: ExtFormState
+    pub texts: Vec<ExtFormTextState>
+    pub docs: Vec<ExtFormDocState>
+    pub cached: Vec<ExtFormCachedField>
+    pub open_select: Option<ExtFormSelectMenu>
+    pub first_visible: u64
+    pub scroll_accum: f32
+    pub focus_dirty: bool
+    pub ops: Vec<ExtFormDocOp>
+}
+
+
+priv fn open_select_field(form: ExtFormUi) -> Option<u64> {
+    match form.open_select {
+        .Some(menu) => .Some(menu.field)
+        .None => .None
+    }
+}
+
+priv fn select_highlight(field: ExtFormFieldState) -> u64 {
+    match field.selected {
+        .Some(ix) => if ix < field.options.len() { ix } else { 0u64 }
+        .None => 0u64
+    }
+}
+
+priv fn take_form(mut view: ExtensionView) -> Option<ExtFormUi> {
+    std.mem.take(mut view.form)
+}
+
+priv fn put_form(mut view: ExtensionView, move form: ExtFormUi) {
+    view.form = .Some(move form)
+}
+
+priv fn focus_field_changed(mut form: ExtFormUi, field: u64) {
+    form.state.focused = field
+    form.open_select = Option<ExtFormSelectMenu>.None
+    form.focus_dirty = true
+}
+
+priv fn field_height_at(form: ExtFormUi, i: u64) -> f32 {
+    let open = open_select_field(form) == .Some(i)
+    ext_form_field_height(form.state.fields[i], open)
+}
+
+pub fn ext_form_panel_height(max_results: u64) -> f32 {
+    let rows = max_results.to_f32()
+    let list_h = SEARCH_BAR_H_PT + 1.0 + 8.0 + rows * ROW_H_PT + 8.0 + 1.0 + FOOTER_H_PT
+    std.num.max(list_h, SETTINGS_H_PT)
+}
+
+/// Room for fields, below the inset that keeps the first label off the divider.
+pub fn ext_form_body_height(max_results: u64) -> f32 {
+    ext_form_panel_height(max_results) - SEARCH_BAR_H_PT - 1.0 - FOOTER_H_PT - 1.0 - EXT_FORM_PAD_TOP
+}
+
+/// Text boxes of every kind share one look; an empty one is muted so its placeholder does not read as a value.
+priv fn ext_form_box_style(theme: ui.tokens.Theme, pal: HemePalette, empty: bool, mut v: ui.View<LauncherMsg>) -> ui.StyleId {
+    let t = if theme is .Light { ui.Theme.light() } else { ui.Theme.dark() }
+    let id = v.scope_id().child("control")
+    v.style(ui.Style {
+        bg: .Some(t.bg)
+        color: .Some(if empty { pal.text_muted } else { t.text })
+        font: ui.Font.body()
+        radius: 6.0
+        border_w: 1.0
+        border: .Some(t.border)
+        pad: ui.Insets.xy(10.0, 6.0)
+        focus_for: id
+    })
+}
+
+pub fn ext_form_field_height(field: ExtFormFieldState, select_open: bool) -> f32 {
+    let base = match field.kind {
+        .Multiline => EXT_FORM_MULTILINE_FIELD_H
+        .Checkbox => EXT_FORM_CHECKBOX_H
+        _ => EXT_FORM_FIELD_H
+    }
+    if select_open && field.kind is .Select {
+        base + EXT_FORM_SELECT_EXTRA + field.options.len().to_f32() * EXT_FORM_SELECT_ROW_H
+    } else {
+        base
+    }
+}
+
+pub fn ext_form_focus_id(field: u64, kind: ExtFieldKind) -> ui.Id {
+    let block = ui.key("root").child("ext_form").child("form_body").child("fields").index(field)
+    match kind {
+        .Checkbox => block.child("control").child("action")
+        .Select => block.child("control").child("trigger").child("action")
+        _ => block.child("control")
+    }
+}
+
+priv fn ext_form_focused_id(view: ExtensionView) -> Option<ui.Id> {
+    if !(view.body is .Some(.Form { .. })) { return .None }
+    let .Some(form) = view.form else { return .None }
+    let n = form.state.fields.len()
+    if n == 0u64 { return .None }
+    let f = if form.state.focused >= n { n - 1u64 } else { form.state.focused }
+    .Some(ext_form_focus_id(f, form.state.fields[f].kind))
+}
+
+pub fn ext_form_top_focus_id(state: LauncherState) -> Option<ui.Id> {
+    if !(state.mode is .Extension) { return .None }
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return .None }
+    ext_form_focused_id(state.ext_views.views[n - 1u64])
+}
+
+priv fn ext_form_focus_action(view: ExtensionView) -> Option<LauncherAction> {
+    match ext_form_focused_id(view) {
+        .Some(id) => .Some(.FocusFormField { id })
+        .None => .None
+    }
+}
+
+priv fn make_text_widget(id: str, kind: ExtFieldKind, value: str, read_only: bool) -> ExtFormTextState {
+    let f = ui.TextField {}
+    let display = if kind is .Password { masked_bullets(value) } else { value.clone() }
+    f.set(display)
+    f.read_only = read_only
+    ExtFormTextState { id: id.clone(), kind, field: f }
+}
+
+priv fn ext_form_text_index(form: ExtFormUi, id: str) -> Option<u64> {
+    for i in 0..form.texts.len() {
+        if form.texts[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn ExtFormUi.sync_read_only(mut form: ExtFormUi) {
+    let ro = form.state.submitting
+    for i in 0..form.texts.len() {
+        form.texts[i].field.read_only = ro
+    }
+}
+
+pub fn ExtFormUi.sync_widgets(mut form: ExtFormUi) {
+    let old_texts = std.mem.take(mut form.texts)
+    let old_text_opts: Vec<Option<ExtFormTextState>> = Vec.with_capacity(old_texts.len())
+    for t in move old_texts { old_text_opts.push(Option<ExtFormTextState>.Some(move t)) }
+    let old_docs = std.mem.take(mut form.docs)
+    let old_doc_opts: Vec<Option<ExtFormDocState>> = Vec.with_capacity(old_docs.len())
+    for d in move old_docs { old_doc_opts.push(Option<ExtFormDocState>.Some(move d)) }
+    let new_texts: Vec<ExtFormTextState> = Vec.with_capacity(form.state.fields.len())
+    let new_docs: Vec<ExtFormDocState> = Vec.with_capacity(form.state.fields.len())
+    let new_cached: Vec<ExtFormCachedField> = Vec.with_capacity(form.state.fields.len())
+    let ro = form.state.submitting
+    for i in 0..form.state.fields.len() {
+        let f = form.state.fields[i]
+        let value = match f.value {
+            .Text(text) => text.clone()
+            .Checked(_) => ""
+        }
+        let label_text = if f.required { "${f.label} *" } else { f.label.clone() }
+        let titles: Vec<str> = Vec.with_capacity(if f.kind is .Select { f.options.len() } else { 0u64 })
+        if f.kind is .Select {
+            for o in 0..f.options.len() {
+                titles.push(f.options[o].title.clone())
+            }
+        }
+        new_cached.push(ExtFormCachedField { id: f.id.clone(), label_text, select_titles: titles })
+        match f.kind {
+            .Text | .Password => {
+                let old_ix: Option<u64> = .None
+                for j in 0..old_text_opts.len() {
+                    match old_text_opts[j] {
+                        .Some(t) => if t.id == f.id { old_ix = .Some(j); break }
+                        .None => ()
+                    }
+                }
+                let old_opt: Option<ExtFormTextState> = match old_ix {
+                    .Some(ix) => std.mem.take(mut old_text_opts[ix])
+                    .None => .None
+                }
+                let pushed = false
+                match old_opt {
+                    .Some(tw) => {
+                        if tw.kind == f.kind {
+                            let display = if f.kind is .Password { masked_bullets(value) } else { value.clone() }
+                            if tw.field.value != display {
+                                tw.field.set(display)
+                            }
+                            tw.field.read_only = ro
+                            new_texts.push(move tw)
+                            pushed = true
+                        }
+                    }
+                    .None => ()
+                }
+                if !pushed {
+                    new_texts.push(make_text_widget(f.id, f.kind, value, ro))
+                }
+            }
+            .Multiline => {
+                let old_ix: Option<u64> = .None
+                for j in 0..old_doc_opts.len() {
+                    match old_doc_opts[j] {
+                        .Some(d) => if d.id == f.id { old_ix = .Some(j); break }
+                        .None => ()
+                    }
+                }
+                let old_opt: Option<ExtFormDocState> = match old_ix {
+                    .Some(ix) => std.mem.take(mut old_doc_opts[ix])
+                    .None => .None
+                }
+                let pushed = false
+                match old_opt {
+                    .Some(old_doc) => {
+                        if old_doc.doc.to_str() == value {
+                            new_docs.push(move old_doc)
+                            pushed = true
+                        }
+                    }
+                    .None => ()
+                }
+                if !pushed {
+                    // Fixed cap and fresh unique keys make this unreachable for protocol-valid
+                    // UTF-8 within 4 MiB; if a future invariant breaks, show the field error.
+                    match make_doc_state(f.id, value) {
+                        .Some(d) => new_docs.push(d),
+                        .None => if form.state.fields[i].error.is_empty() {
+                            form.state.fields[i].error = "This field cannot be opened for editing"
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    form.texts = new_texts
+    form.docs = new_docs
+    form.cached = new_cached
+    form.open_select = .None
+    form.first_visible = 0u64
+    form.scroll_accum = 0.0
+    form.focus_dirty = true
+}
+
+pub fn ext_form_new(id: str, fields: Vec<ExtField>, submit_title: str) -> ExtFormUi {
+    let state = ExtFormState.from_form(id, fields, submit_title)
+    let form = ExtFormUi {
+        state
+        texts: []
+        docs: []
+        cached: []
+        open_select: Option<ExtFormSelectMenu>.None
+        first_visible: 0u64
+        scroll_accum: 0.0
+        focus_dirty: true
+        ops: Vec.new<ExtFormDocOp>()
+    }
+    form.sync_widgets()
+    form
+}
+
+pub fn ext_form_set_body(mut view: ExtensionView, id: str, fields: Vec<ExtField>, submit_title: str, same: bool) {
+    if same && view.form is .Some(_) {
+        let .Some(form) = take_form(mut view) else { return }
+        form.state.apply_form(id, fields, submit_title)
+        form.sync_widgets()
+        put_form(mut view, move form)
+    } else {
+        view.form = .Some(ext_form_new(id, fields, submit_title))
+    }
+}
+
+priv fn ext_form_reveal_focus(mut form: ExtFormUi, max_results: u64) {
+    let n = form.state.fields.len()
+    if n == 0u64 {
+        form.first_visible = 0u64
+        return
+    }
+    if form.state.focused >= n { form.state.focused = n - 1u64 }
+    let f = form.state.focused
+    if f < form.first_visible {
+        form.first_visible = f
+        return
+    }
+    let body_h = ext_form_body_height(max_results)
+    let total = 0.0
+    for i in form.first_visible..=f {
+        total = total + field_height_at(form, i)
+    }
+    if total > body_h {
+        form.first_visible = f
+    }
+}
+
+priv fn ext_form_visible_end(form: ExtFormUi, body_h: f32) -> u64 {
+    let n = form.state.fields.len()
+    if form.first_visible >= n { return n }
+    let used = 0.0
+    let i = form.first_visible
+    while i < n {
+        let h = field_height_at(form, i)
+        if i > form.first_visible && used + h > body_h { break }
+        used = used + h
+        i = i + 1u64
+        if used >= body_h { break }
+    }
+    i
+}
+
+priv fn ext_form_max_first(form: ExtFormUi, body_h: f32) -> u64 {
+    let n = form.state.fields.len()
+    if n == 0u64 { return 0u64 }
+    let sum = 0.0
+    let k = n
+    while k > 0u64 {
+        let prev = k - 1u64
+        let h = field_height_at(form, prev)
+        if sum + h > body_h { break }
+        sum = sum + h
+        k = prev
+    }
+    if k == n { n - 1u64 } else { k }
+}
+
+pub fn ext_form_clear_focus_dirty(mut state: LauncherState) {
+    if !(state.mode is .Extension) { return }
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return }
+    let ix = n - 1u64
+    if state.ext_views.views[ix].form is .Some(_) {
+        let .Some(form) = take_form(mut state.ext_views.views[ix]) else { return }
+        form.focus_dirty = false
+        put_form(mut state.ext_views.views[ix], move form)
+    }
+}
+
+pub fn ext_form_escape(mut state: LauncherState) -> Vec<LauncherAction> {
+    if !(state.mode is .Extension) { return [] }
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return [] }
+    let ix = n - 1u64
+    let .Some(form) = take_form(mut state.ext_views.views[ix]) else { return [] }
+    if form.open_select is .Some(_) {
+        form.open_select = Option<ExtFormSelectMenu>.None
+        put_form(mut state.ext_views.views[ix], move form)
+        return []
+    }
+    if form.state.escape() is .Confirm {
+        put_form(mut state.ext_views.views[ix], move form)
+        return []
+    }
+    // Leave: drop the form and go back or return to search.
+    let out = state.reduce_ext_back()
+    if state.mode is .Extension {
+        ext_form_prepare_focus(mut state, mut out)
+    }
+    out
+}
+
+pub fn ext_form_retry(mut state: LauncherState) -> Vec<LauncherAction> {
+    if !(state.mode is .Extension) { return [] }
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return [] }
+    let ix = n - 1u64
+    let .Some(form) = take_form(mut state.ext_views.views[ix]) else { return [] }
+    if form.state.submitting {
+        put_form(mut state.ext_views.views[ix], move form)
+        return []
+    }
+    let out: Vec<LauncherAction> = []
+    send_submit(mut state, mut form, ix, mut out)
+    if form.focus_dirty {
+        ext_form_reveal_focus(mut form, state.config.max_results)
+    }
+    put_form(mut state.ext_views.views[ix], move form)
+    if out.is_empty() {
+        match ext_form_focus_action(state.ext_views.views[ix]) {
+            .Some(act) => out.push(act)
+            .None => ()
+        }
+    }
+    out
+}
+
+priv fn confirm_open_select(mut form: ExtFormUi, field_count: u64) -> bool {
+    let .Some(menu) = form.open_select else { return false }
+    if !form.state.submitting && menu.field < field_count
+        && menu.highlight < form.state.fields[menu.field].options.len() {
+        if form.state.choose_option(menu.field, menu.highlight) {
+            form.state.focused = menu.field
+        }
+    }
+    form.open_select = Option<ExtFormSelectMenu>.None
+    true
+}
+
+priv fn send_submit(mut state: LauncherState, mut form: ExtFormUi, ix: u64, mut out: Vec<LauncherAction>) {
+    match form.state.try_submit() {
+        .Send { values } => {
+            let command_id = state.ext_views.views[ix].command_id.clone()
+            let ext_id = state.ext_views.views[ix].ext_id.clone()
+            let spec = ExtRequestSpec.Submit { form: form.state.form_id.clone(), values }
+            let wire = spec.build(command_id)
+            let token = state.ext_views.alloc_token()
+            form.sync_read_only()
+            state.ext_views.views[ix].begin_request(token, spec)
+            form.open_select = Option<ExtFormSelectMenu>.None
+            out.push(.SendExtRequest { token, ext_id, req: wire })
+        }
+        .Invalid { first } => {
+            form.state.focused = first
+            form.focus_dirty = true
+        }
+        .Busy => ()
+    }
+}
+
+pub fn LauncherState.reduce_ext_form(mut state: LauncherState, move msg: ExtFormMsg) -> Vec<LauncherAction> {
+    if !(state.mode is .Extension) { return [] }
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return [] }
+    let ix = n - 1u64
+    if msg is .Escape { return ext_form_escape(mut state) }
+    if !(state.ext_views.views[ix].form is .Some(_)) { return [] }
+    let .Some(form) = take_form(mut state.ext_views.views[ix]) else { return [] }
+    let out: Vec<LauncherAction> = []
+    let max_rows = state.config.max_results
+    let field_count = form.state.fields.len()
+    match move msg {
+        .TextEdit { field, change } => {
+            if !form.state.submitting && field < field_count {
+                let kind = form.state.fields[field].kind
+                let id = form.state.fields[field].id.clone()
+                if kind is .Text || kind is .Password {
+                    let .Some(tix) = ext_form_text_index(form, id) else {
+                        put_form(mut state.ext_views.views[ix], move form)
+                        return []
+                    }
+                    let value = if kind is .Password {
+                        let real = match form.state.fields[field].value {
+                            .Text(t) => t.clone()
+                            .Checked(_) => ""
+                        }
+                        apply_masked_change(mut form.texts[tix].field, real, change)
+                    } else {
+                        let _ = form.texts[tix].field.apply_change(change)
+                        form.texts[tix].field.value.clone()
+                    }
+                    if form.state.set_text(field, value) {
+                        focus_field_changed(mut form, field)
+                    }
+                }
+            }
+        }
+        .Toggle { field } => {
+            if !form.state.submitting && field < field_count && form.state.toggle(field) {
+                focus_field_changed(mut form, field)
+            }
+        }
+        .SelectToggle { field } => {
+            if !form.state.submitting && field < field_count && form.state.fields[field].kind is .Select {
+                if open_select_field(form) == .Some(field) {
+                    form.open_select = Option<ExtFormSelectMenu>.None
+                } else {
+                    let hl = select_highlight(form.state.fields[field])
+                    form.open_select = .Some(ExtFormSelectMenu { field, highlight: hl })
+                    form.state.focused = field
+                }
+                form.focus_dirty = true
+            }
+        }
+        .SelectMove { up } => {
+            if form.open_select is .Some(menu) {
+                let field = menu.field
+                if field < field_count {
+                    let total = form.state.fields[field].options.len()
+                    if total > 0u64 {
+                        let cur = menu.highlight
+                        let next = if up {
+                            if cur == 0u64 { total - 1u64 } else { cur - 1u64 }
+                        } else {
+                            (cur + 1u64) % total
+                        }
+                        form.open_select = .Some(ExtFormSelectMenu { field, highlight: next })
+                    }
+                }
+            }
+        }
+        .SelectConfirm => {
+            if confirm_open_select(mut form, field_count) {
+                form.focus_dirty = true
+            }
+        }
+        .SelectPick { field, index } => {
+            if !form.state.submitting && field < field_count && form.state.fields[field].kind is .Select {
+                if index < form.state.fields[field].options.len() && form.state.choose_option(field, index) {
+                    form.state.focused = field
+                }
+                form.open_select = Option<ExtFormSelectMenu>.None
+                form.focus_dirty = true
+            }
+        }
+        .FocusField { field } => {
+            if !form.state.submitting && field < field_count {
+                focus_field_changed(mut form, field)
+            }
+        }
+        .NextField => {
+            if !form.state.submitting {
+                form.state.focus_next()
+                form.open_select = Option<ExtFormSelectMenu>.None
+                form.focus_dirty = true
+            }
+        }
+        .PrevField => {
+            if !form.state.submitting {
+                form.state.focus_prev()
+                form.open_select = Option<ExtFormSelectMenu>.None
+                form.focus_dirty = true
+            }
+        }
+        .Submit => {
+            if confirm_open_select(mut form, field_count) {
+                form.focus_dirty = true
+            } else {
+                send_submit(mut state, mut form, ix, mut out)
+            }
+        }
+        .Scroll { dy } => {
+            let body_h = ext_form_body_height(max_rows)
+            let max_first = ext_form_max_first(form, body_h)
+            form.open_select = Option<ExtFormSelectMenu>.None
+            let acc = form.scroll_accum + dy
+            let first = form.first_visible
+            if acc >= EXT_FORM_SCROLL_STEP {
+                if first < max_first { first = first + 1u64 }
+                form.scroll_accum = 0.0
+            } else if acc <= 0.0 - EXT_FORM_SCROLL_STEP {
+                if first > 0u64 { first = first - 1u64 }
+                form.scroll_accum = 0.0
+            } else {
+                form.scroll_accum = acc
+            }
+            if first > max_first { first = max_first }
+            if first >= field_count && field_count > 0u64 { first = field_count - 1u64 }
+            form.first_visible = first
+            let end = ext_form_visible_end(form, body_h)
+            if field_count > 0u64 {
+                let f = form.state.focused
+                if f < first { f = first }
+                if end > first && f >= end { f = end - 1u64 }
+                if f >= field_count { f = field_count - 1u64 }
+                if f != form.state.focused {
+                    form.state.focused = f
+                    form.focus_dirty = true
+                }
+            }
+        }
+        .DocInsert { field, text } => {
+            if !form.state.submitting && field < field_count && form.state.fields[field].kind is .Multiline {
+                ext_form_doc_insert(mut form, field, text)
+            }
+        }
+        .DocKey { field, key, mods } => {
+            if !form.state.submitting && field < field_count && form.state.fields[field].kind is .Multiline {
+                ext_form_doc_key(mut form, field, key, mods, mut out)
+            }
+        }
+        .DocPaste { field, text } => {
+            if !form.state.submitting && field < field_count && form.state.fields[field].kind is .Multiline {
+                ext_form_doc_insert(mut form, field, text)
+            }
+        }
+        .DocCompose { field, text } => {
+            if !form.state.submitting && field < field_count && form.state.fields[field].kind is .Multiline {
+                let id = form.state.fields[field].id.clone()
+                if ext_form_doc_index(form, id) is .Some(dix) {
+                    form.docs[dix].composing = !text.is_empty()
+                    form.docs[dix].composing_text = text.clone()
+                    let field_id = ext_form_focus_id(field, .Multiline)
+                    form.ops.push(.Compose { id, field_id, text })
+                }
+            }
+        }
+        .Escape => ()
+    }
+    if form.focus_dirty {
+        ext_form_reveal_focus(mut form, max_rows)
+    }
+    let focus_needed = form.focus_dirty
+    put_form(mut state.ext_views.views[ix], move form)
+    if focus_needed {
+        match ext_form_focus_action(state.ext_views.views[ix]) {
+            .Some(act) => out.push(act)
+            .None => ()
+        }
+    }
+    out
+}
+
+pub fn draw_extension_form(app: LauncherApp, view: ExtensionView, pal: HemePalette, mut v: ui.View<LauncherMsg>) {
+    let theme = app.state.effective_theme
+    let styles = heme_list_styles(mut v, pal)
+    let .Some(form) = view.form else { return }
+    let state = form.state
+    let panel_h = ext_form_panel_height(app.state.config.max_results)
+    let body_h = ext_form_body_height(app.state.config.max_results)
+    let submitting = state.submitting
+    let focused = state.focused
+    let start = form.first_visible
+    let end = ext_form_visible_end(form, body_h)
+    let label_st = v.style(ui.Style {
+        color: .Some(pal.text_secondary)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        text_trim: .Cap
+    })
+    let err_st = v.style(ui.Style {
+        color: .Some(ext_tone_color(.Error, pal))
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        text_trim: .Cap
+    })
+    let hint_st = v.style(ui.Style {
+        color: .Some(if state.discard_armed { ext_tone_color(.Error, pal) } else { pal.text_muted })
+        font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        text_trim: .Cap
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(pal.text_primary)
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD)
+        text_trim: .Cap
+    })
+
+    let no_mods = ui.Mods {}
+    let cmd_mods = ui.Mods { cmd: true }
+    let shift_mods = ui.Mods { shift: true }
+    v.key(.Tab, no_mods, .ExtForm { msg: .NextField })
+    v.key(.Tab, shift_mods, .ExtForm { msg: .PrevField })
+    v.key(.Escape, no_mods, .ExtForm { msg: .Escape })
+    v.key(.Enter, no_mods, .ExtForm { msg: .Submit })
+    v.key(.Enter, cmd_mods, .ExtForm { msg: .Submit })
+    v.key(.Up, no_mods, .ExtForm { msg: .SelectMove { up: true } })
+    v.key(.Down, no_mods, .ExtForm { msg: .SelectMove { up: false } })
+    v.key(.Char { ch: 114u32 }, cmd_mods, .Retry)
+
+    v.col("ext_form", ui.Box { w: .Fill, h: .Fixed { pt: panel_h } }, |mut v| {
+        v.row("form_header", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: SEARCH_BAR_H_PT }
+            align: .Center
+            pad: ui.Insets.xy(16.0, 0.0)
+        }) { mut v =>
+            v.text_box("ext_title", view.title, .Fill, .Hug, title_st)
+        }
+        v.rect("div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: styles.divider })
+        let body_st = v.style(ui.Style { clip_children: true })
+        v.stack("form_body", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: body_h + EXT_FORM_PAD_TOP }
+            pad: ui.Insets { left: 0.0, top: EXT_FORM_PAD_TOP, right: 0.0, bottom: 0.0, specified: true }
+            style: body_st
+        }, |mut v| {
+            v.col("fields", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                if start < end {
+                    for i in start..end {
+                        let f = state.fields[i]
+                        let cached = form.cached[i]
+                        let open_here = open_select_field(form) == .Some(i)
+                        let row_h = field_height_at(form, i)
+                        v.col_ix(i, ui.Box {
+                            w: .Fill
+                            h: .Fixed { pt: row_h }
+                            gap: 2.0
+                            pad: ui.Insets.xy(16.0, 0.0)
+                        }) { mut v =>
+                            if !(f.kind is .Checkbox) {
+                                v.row("label_row", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, align: .Center }, |mut v| {
+                                    v.text_box("label", cached.label_text, .Fill, .Hug, label_st)
+                                })
+                            }
+                            // The engine draws a field's label as its placeholder, so pass the real label once there is text.
+                            let is_empty_text = match f.value {
+                                .Text(text) => text.is_empty()
+                                .Checked(_) => false
+                            }
+                            let show_placeholder = is_empty_text && !f.placeholder.is_empty()
+                            let field_hint = if show_placeholder { f.placeholder.clone() } else { f.label.clone() }
+                            match f.kind {
+                                .Text => {
+                                    match ext_form_text_index(form, f.id.clone()) {
+                                        .Some(tix) => {
+                                            let tf = form.texts[tix].field
+                                            let box_st = ext_form_box_style(theme, pal, is_empty_text, mut v)
+                                            v.text_field("control", field_hint, tf, .{ style: box_st }, |move change| .ExtForm { msg: .TextEdit { field: i, change: move change } })
+                                            if show_placeholder { v.describe(0u8, f.label) }
+                                            v.on_input(|move ev| match move ev.kind {
+                                                .Text { text } => ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .TextEdit { field: i, change: ui.FieldChange { operation: .Type, selection: tf.selection, text } } }),
+                                                .Wheel { dy, .. } => ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .Scroll { dy } }),
+                                                .Down { .. } => if i != focused { ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .FocusField { field: i } }) } else { ui.Reply<LauncherMsg>.Pass },
+                                                _ => ui.Reply<LauncherMsg>.Pass
+                                            })
+                                        }
+                                        .None => ()
+                                    }
+                                }
+                                .Password => {
+                                    match ext_form_text_index(form, f.id.clone()) {
+                                        .Some(tix) => {
+                                            let tf = form.texts[tix].field
+                                            let box_st = ext_form_box_style(theme, pal, is_empty_text, mut v)
+                                            v.text_field("control", field_hint, tf, .{ style: box_st }, |move change| .ExtForm { msg: .TextEdit { field: i, change: move change } })
+                                            if show_placeholder { v.describe(0u8, f.label) }
+                                            v.on_input(|move ev| match move ev.kind {
+                                                .Text { text } => ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .TextEdit { field: i, change: ui.FieldChange { operation: .Type, selection: tf.selection, text } } }),
+                                                .Composing { .. } => ui.Reply<LauncherMsg>.Take,
+                                                .Wheel { dy, .. } => ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .Scroll { dy } }),
+                                                .Down { .. } => if i != focused { ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .FocusField { field: i } }) } else { ui.Reply<LauncherMsg>.Pass },
+                                                _ => ui.Reply<LauncherMsg>.Pass
+                                            })
+                                        }
+                                        .None => ()
+                                    }
+                                }
+                                .Multiline => {
+                                    match ext_form_doc_index(form, f.id.clone()) {
+                                        .Some(dix) => {
+                                            let doc = form.docs[dix]
+                                            let doc_comp = doc.composing
+                                            let box_st = ext_form_box_style(theme, pal, is_empty_text, mut v)
+                                            v.editor_in_styled("control", f.label, .Fill, .Fixed { pt: 76.0 }, box_st, doc.book, doc.pane)
+                                            v.on_input(|move ev| {
+                                                let mods = ev.mods
+                                                let plain = !mods.cmd && !mods.ctrl && !mods.opt
+                                                match move ev.kind {
+                                                    .Wheel { dy, .. } => ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .Scroll { dy } }),
+                                                    .Down { .. } => if i != focused {
+                                                        ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .FocusField { field: i } })
+                                                    } else {
+                                                        ui.Reply<LauncherMsg>.Pass
+                                                    },
+                                                    .Composing { text, .. } => ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .DocCompose { field: i, text } }),
+                                                    .Text { text } => ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .DocInsert { field: i, text } }),
+                                                    .Key { key, repeat: _ } => {
+                                                        if doc_comp && key is .Enter && plain {
+                                                            return ui.Reply<LauncherMsg>.Take
+                                                        }
+                                                        if plain && key is .Enter {
+                                                            return ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .DocInsert { field: i, text: "\n" } })
+                                                        }
+                                                        if plain && key is .Space {
+                                                            return ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .DocInsert { field: i, text: " " } })
+                                                        }
+                                                        let form_key: Option<FormKey> = if key is .Enter && mods.cmd && !mods.ctrl && !mods.opt {
+                                                            Option<FormKey>.Some(.CmdEnter)
+                                                        } else if key is .Tab && plain {
+                                                            if mods.shift { Option<FormKey>.Some(.ShiftTab) } else { Option<FormKey>.Some(.Tab) }
+                                                        } else if key is .Escape && plain {
+                                                            Option<FormKey>.Some(.Escape)
+                                                        } else {
+                                                            Option<FormKey>.None
+                                                        }
+                                                        if form_key is .Some(fk) {
+                                                            let act = form_key_action(.Multiline, fk)
+                                                            return match act {
+                                                                .Newline => .Send(.ExtForm { msg: .DocInsert { field: i, text: "\n" } }),
+                                                                .Submit => .Send(.ExtForm { msg: .Submit }),
+                                                                .NextField => .Send(.ExtForm { msg: .NextField }),
+                                                                .PrevField => .Send(.ExtForm { msg: .PrevField }),
+                                                                .Escape => .Send(.ExtForm { msg: .Escape }),
+                                                                _ => .Pass
+                                                            }
+                                                        }
+                                                        .Send(.ExtForm { msg: .DocKey { field: i, key, mods } })
+                                                    }
+                                                    _ => ui.Reply<LauncherMsg>.Pass
+                                                }
+                                            })
+                                        }
+                                        .None => ()
+                                    }
+                                }
+                                .Checkbox => {
+                                    let checked = match f.value {
+                                        .Checked(on) => on
+                                        _ => false
+                                    }
+                                    let cs: ui.kit.CheckState = if checked { .Checked } else { .Unchecked }
+                                    ui.kit.checkbox(mut v, "control", cached.label_text, cs, .ExtForm { msg: .Toggle { field: i } }, theme)
+                                }
+                                .Select => {
+                                    let selected: Option<u64> = if open_here {
+                                        match form.open_select {
+                                            .Some(menu) => Option<u64>.Some(menu.highlight)
+                                            .None => f.selected
+                                        }
+                                    } else {
+                                        f.selected
+                                    }
+                                    let placeholder = if f.placeholder.is_empty() { "Choose…" } else { f.placeholder.clone() }
+                                    let options_slice = cached.select_titles.view_of()
+                                    ui.kit.select(
+                                        mut v,
+                                        "control",
+                                        placeholder,
+                                        options_slice,
+                                        selected,
+                                        open_here,
+                                        theme,
+                                        .ExtForm { msg: .SelectToggle { field: i } },
+                                        |ix| .ExtForm { msg: .SelectPick { field: i, index: ix } },
+                                    )
+                                }
+                            }
+                            v.row("error_row", ui.Box { w: .Fill, h: .Fixed { pt: 16.0 }, align: .Center }, |mut v| {
+                                v.text_box("error", f.error, .Fill, .Hug, err_st)
+                                v.describe_live_polite()
+                            })
+                        }
+                        if submitting { v.describe(ui.DISABLED, "") }
+                        v.on_click(.ExtForm { msg: .FocusField { field: i } })
+                    }
+                }
+            })
+        })
+        v.rect("div_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: styles.divider })
+        v.row("footer", heme_footer_box()) { mut v =>
+            let show_failed_footer = (view.status is .Failed) && (view.body is .Some(.Form { .. }))
+            if show_failed_footer {
+                match view.status {
+                    .Failed { message, .. } => {
+                        draw_ext_failure_footer(message, pal, theme, mut v)
+                    }
+                    _ => ()
+                }
+            } else {
+                let hint = if state.discard_armed { EXT_FORM_DISCARD_HINT } else { EXT_FORM_SUBMIT_HINT }
+                v.text_box("hints", hint, .Fill, .Hug, hint_st)
+                v.row("footer_right", ui.Box {
+                    w: .Fill
+                    h: .Hug
+                    align: .Center
+                    justify: .End
+                    gap: 10.0
+                }, |mut v| {
+                    ui.kit.button(
+                        mut v,
+                        "submit",
+                        state.submit_title,
+                        ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: submitting },
+                        theme,
+                        .ExtForm { msg: .Submit },
+                    )
+                    draw_ext_footer_status(view, pal, styles, mut v)
+                })
+            }
+        }
+    })
+    v.on_input(|move ev| {
+        match move ev.kind {
+            .Wheel { dy, .. } => .Send(.ExtForm { msg: .Scroll { dy } }),
+            _ => .Pass
+        }
+    })
+}
+
+pub fn ext_form_prepare_focus(mut state: LauncherState, mut out: Vec<LauncherAction>) {
+    if !(state.mode is .Extension) { return }
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return }
+    let ix = n - 1u64
+    if !(state.ext_views.views[ix].body is .Some(.Form { .. })) { return }
+    if !(state.ext_views.views[ix].form is .Some(_)) { return }
+    let .Some(form) = take_form(mut state.ext_views.views[ix]) else { return }
+    let max_rows = state.config.max_results
+    ext_form_reveal_focus(mut form, max_rows)
+    form.focus_dirty = true
+    put_form(mut state.ext_views.views[ix], move form)
+    match ext_form_focus_action(state.ext_views.views[ix]) {
+        .Some(act) => out.push(act)
+        .None => ()
+    }
+}
+
+pub fn ext_form_on_settle(mut view: ExtensionView) {
+    if !(view.form is .Some(_)) { return }
+    let .Some(form) = take_form(mut view) else { return }
+    form.state.submit_failed()
+    form.sync_read_only()
+    put_form(mut view, move form)
+}
+
+pub fn wants_secure_input(state: LauncherState) -> bool {
+    if !state.visible || !state.app_active { return false }
+    if !(state.mode is .Extension) { return false }
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return false }
+    let view = state.ext_views.views[n - 1u64]
+    if view.status is .Loading { return false }
+    if !(view.body is .Some(.Form { .. })) { return false }
+    let .Some(form) = view.form else { return false }
+    let count = form.state.fields.len()
+    if count == 0u64 { return false }
+    let f = form.state.focused
+    if f >= count { return false }
+    if form.state.submitting { return false }
+    form.state.fields[f].kind is .Password
+}

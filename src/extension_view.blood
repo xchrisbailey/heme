@@ -65,6 +65,7 @@ pub struct ExtensionView {
     pub row_hints: Vec<str>
     pub row_labels: Vec<str>
     pub row_icons: Vec<Option<ExtIcon>>
+    pub form: Option<ExtFormUi>
 }
 
 pub struct ViewStack {
@@ -190,6 +191,7 @@ pub fn ExtensionView.new(
         row_hints: []
         row_labels: []
         row_icons: []
+        form: Option<ExtFormUi>.None
     }
 }
 
@@ -346,6 +348,7 @@ pub fn ExtensionView.settle(mut view: ExtensionView) {
     view.toast = .None
     view.show_spinner = false
     view.spinner_armed = false
+    ext_form_on_settle(mut view)
 }
 
 priv fn resolve_selection(view: ExtensionView, prev_selected: u64, prev_id: Option<str>) -> u64 {
@@ -385,6 +388,11 @@ pub fn ExtensionView.set_body(mut view: ExtensionView, move data: ExtViewData) {
     let prev_selected = view.selected
     let prev_id = selected_item_id(view)
     let was_detail = view.body is .Some(.Detail { .. })
+    let prev_has_form = view.body is .Some(.Form { .. })
+    let prev_form_id = match view.body {
+        .Some(.Form { id, .. }) => id.clone()
+        _ => ""
+    }
     view.body = .Some(move data)
     view.filter_index.rebuild([])
     view.row_hints.clear()
@@ -392,6 +400,7 @@ pub fn ExtensionView.set_body(mut view: ExtensionView, move data: ExtViewData) {
     view.row_icons.clear()
     match view.body {
         .Some(.Detail { markdown, metadata, actions }) => {
+            view.form = Option<ExtFormUi>.None
             let (doc, hint) = ext_detail_build_doc(markdown, metadata, actions)
             view.detail_doc = .Some(move doc)
             view.detail_epoch = view.detail_epoch + 1u64
@@ -405,6 +414,7 @@ pub fn ExtensionView.set_body(mut view: ExtensionView, move data: ExtViewData) {
             }
         }
         .Some(.List { items, placeholder, .. }) => {
+            view.form = Option<ExtFormUi>.None
             view.view_kind = .List
             if was_detail {
                 view.drop_detail_doc()
@@ -434,14 +444,28 @@ pub fn ExtensionView.set_body(mut view: ExtensionView, move data: ExtViewData) {
                 view.row_icons.push(classify_ext_icon(item.icon, view.ext_dir, view.home))
             }
         }
-        .Some(.Form { .. }) => view.drop_detail_doc()
-        _ => ()
+        .Some(.Form { id, fields, submit_title }) => {
+            view.view_kind = .Form
+            if was_detail {
+                view.drop_detail_doc()
+            }
+            let same_form = prev_has_form && prev_form_id == id
+            let form_id = id.clone()
+            let form_fields = fields.clone()
+            let form_submit = submit_title.clone()
+            ext_form_set_body(mut view, form_id, form_fields, form_submit, same_form)
+        }
+        _ => {
+            view.form = Option<ExtFormUi>.None
+            if was_detail {
+                view.drop_detail_doc()
+            }
+        }
     }
     view.rebuild_visible()
     view.selected = resolve_selection(view, prev_selected, prev_id)
     view.menu = .None
 }
-
 pub fn target_action_count(view: ExtensionView) -> u64 {
     match view.body {
         .Some(.List { items, .. }) => match selected_item_index(view) {
@@ -757,6 +781,9 @@ pub fn LauncherState.reduce_ext_escape(mut state: LauncherState) -> Vec<Launcher
         return move out
     }
     let ix = n - 1u64
+    if state.ext_views.views[ix].body is .Some(.Form { .. }) && state.ext_views.views[ix].form is .Some(_) {
+        return ext_form_escape(mut state)
+    }
     if state.ext_views.views[ix].menu is .Some(_) {
         state.ext_views.views[ix].menu = .None
         return []
@@ -861,6 +888,8 @@ priv fn LauncherState.pop_view_effect(mut state: LauncherState, mut out: Vec<Lau
     if n == 1u64 {
         out.push(.ResizePanel { height_pt: compute_panel_height(state) })
         out.push(.FocusSearch)
+    } else if state.mode is .Extension {
+        ext_form_prepare_focus(mut state, mut out)
     }
 }
 
@@ -969,6 +998,7 @@ priv fn LauncherState.apply_effects(
                         row_hints: []
                         row_labels: []
                         row_icons: []
+                        form: Option<ExtFormUi>.None
                     }
                     let pushed_kind: ViewKind = match data {
                         .List { .. } => .List
@@ -1018,6 +1048,13 @@ pub fn LauncherState.reduce_ext_replied(
     let reply_effects = reply.effects
     let out: Vec<LauncherAction> = []
     let view_ix = find_view_token(state, token)
+    if view_ix is .Some(ix) && hidden_changed_form(state) {
+        state.ext_views.views[ix].settle()
+        let fresh = state.ext_views.alloc_token()
+        state.ext_views.views[ix].token = fresh
+        state.finish_panel_resize(before, mut out)
+        return move out
+    }
     if view_ix is .Some(ix) {
         let _ = state.ext_action_tokens.remove(token)
         state.ext_views.views[ix].settle()
@@ -1028,6 +1065,9 @@ pub fn LauncherState.reduce_ext_replied(
                 state.ext_views.views[ix].ensure_selected_visible(page)
             }
             .None => ()
+        }
+        if state.ext_views.views[ix].form is .Some(_) {
+            ext_form_prepare_focus(mut state, mut out)
         }
         let ext_id = state.ext_views.views[ix].ext_id.clone()
         let ctx: EffectContext = if ix == state.ext_views.views.len() - 1u64 { .TopView } else { .Detached }
@@ -1079,6 +1119,18 @@ pub fn LauncherState.reduce_ext_failed(
     let before = compute_panel_height(state)
     let was_action = state.ext_action_tokens.remove(token)
     let view_ix = find_view_token(state, token)
+    if view_ix is .Some(ix) && hidden_changed_form(state) {
+        state.ext_views.views[ix].status = .Ready
+        state.ext_views.views[ix].menu = .None
+        state.ext_views.views[ix].show_spinner = false
+        state.ext_views.views[ix].spinner_armed = false
+        state.ext_views.views[ix].toast = .None
+        let fresh = state.ext_views.alloc_token()
+        state.ext_views.views[ix].token = fresh
+        let ignored: Vec<LauncherAction> = []
+        state.finish_panel_resize(before, mut ignored)
+        return move ignored
+    }
     if view_ix is .Some(ix) {
         state.ext_views.views[ix].status = .Failed {
             message: reason.clone()
@@ -1087,10 +1139,15 @@ pub fn LauncherState.reduce_ext_failed(
         state.ext_views.views[ix].menu = .None
         state.ext_views.views[ix].show_spinner = false
         state.ext_views.views[ix].spinner_armed = false
+        ext_form_on_settle(mut state.ext_views.views[ix])
         // Rotate so a late reply to the failed request can never match this view again.
         let fresh = state.ext_views.alloc_token()
         state.ext_views.views[ix].token = fresh
-        return []
+        let fail_out: Vec<LauncherAction> = []
+        if state.ext_views.views[ix].form is .Some(_) {
+            ext_form_prepare_focus(mut state, mut fail_out)
+        }
+        return move fail_out
     }
     let nv_ix = find_noview_pending(state, token)
     if nv_ix is .Some(ix) {
@@ -1255,6 +1312,9 @@ priv fn LauncherState.retry_ext_view(mut state: LauncherState) -> Vec<LauncherAc
     let ix = n - 1u64
     if !(state.ext_views.views[ix].status is .Failed { .. }) {
         return []
+    }
+    if state.ext_views.views[ix].body is .Some(.Form { .. }) && state.ext_views.views[ix].form is .Some(_) {
+        return ext_form_retry(mut state)
     }
     let spec_opt: Option<ExtRequestSpec> = match state.ext_views.views[ix].pending {
         .Some(spec) => .Some(spec.clone())
@@ -1488,5 +1548,36 @@ pub fn LauncherState.arm_ext_timers(mut state: LauncherState, mark: ExtTimerMark
             let token = state.ext_noview_pending[i].token
             cmds.after(std.time.millis(300), .ExtSpinnerDue { token })
         }
+    }
+}
+
+pub fn top_focus_target(state: LauncherState) -> Option<ui.Id> {
+    match state.mode {
+        .Search => .Some(search_field_id()),
+        .Settings { .. } => .None,
+        .Extension => {
+            let n = state.ext_views.views.len()
+            if n == 0u64 { return .None }
+            let view = state.ext_views.views[n - 1u64]
+            match view.view_kind {
+                .Form => ext_form_top_focus_id(state),
+                .Detail => .None,
+                .List => .Some(search_field_id()),
+                .NoView => .None,
+            }
+        }
+    }
+}
+
+pub fn hidden_changed_form(state: LauncherState) -> bool {
+    if state.visible { return false }
+    if !(state.mode is .Extension) { return false }
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return false }
+    let view = state.ext_views.views[n - 1u64]
+    if !(view.body is .Some(.Form { .. })) { return false }
+    match view.form {
+        .Some(form) => !form.state.submitting && form.state.has_changes()
+        .None => false
     }
 }
