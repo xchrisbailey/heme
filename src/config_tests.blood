@@ -317,3 +317,58 @@ pub fn Config.parse_toml(text: str) -> Config {
         .None => Config.default()
     }
 }
+
+test "config clipboard keys parse, clamp and fall back safely" {
+    let c = Config.default()
+    assert !c.clipboard_history
+    assert c.clipboard_max_items == 500u64
+    assert c.clipboard_max_days == 30u64
+    assert c.clipboard_ignored_apps.is_empty()
+
+    let raw = "clipboard_history = true\nclipboard_max_items = 42\nclipboard_max_days = 7\nclipboard_ignored_apps = [\"com.example.secret\", \"com.apple.Terminal\"]\n"
+    let cfg = Config.parse_toml(raw)
+    assert cfg.clipboard_history
+    assert cfg.clipboard_max_items == 42u64
+    assert cfg.clipboard_max_days == 7u64
+    assert cfg.clipboard_ignored_apps.len() == 2u64
+    assert cfg.clipboard_ignored_apps[0] == "com.example.secret"
+    assert cfg.clipboard_ignored_apps[1] == "com.apple.Terminal"
+
+    let bad = "clipboard_history = \"yes\"\nclipboard_max_items = 0\nclipboard_max_days = -5\nclipboard_ignored_apps = \"com.example\"\n"
+    let fallback = Config.parse_toml(bad)
+    assert !fallback.clipboard_history
+    assert fallback.clipboard_max_items == 500u64
+    assert fallback.clipboard_max_days == 30u64
+    assert fallback.clipboard_ignored_apps.is_empty()
+
+    let huge = Config.parse_toml("clipboard_max_items = 999999999\nclipboard_max_days = 999999999\n")
+    assert huge.clipboard_max_items == 100000u64
+    assert huge.clipboard_max_days == 36500u64
+}
+
+test "config clipboard keys save with comments preserved" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/heme/config.toml"
+        std.sys.Fs.make_dir_all("/cfg/heme")?
+        std.sys.write_text(path, "# keep my note\ntheme = \"dark\"\n")?
+        let cfg = Config.load_from(path)
+        assert !cfg.clipboard_history
+        cfg.clipboard_history = true
+        cfg.clipboard_max_items = 75u64
+        cfg.clipboard_max_days = 14u64
+        cfg.clipboard_ignored_apps = ["com.example.bank"]
+        cfg.save_to(path)?
+        let saved = std.sys.Fs.read_text(path)?
+        assert saved.contains("# keep my note")
+        assert saved.contains("clipboard_history = true")
+        assert saved.contains("clipboard_max_items = 75")
+        assert saved.contains("clipboard_max_days = 14")
+        assert saved.contains("clipboard_ignored_apps = [\"com.example.bank\"]")
+        let reloaded = Config.load_from(path)
+        assert reloaded.clipboard_history
+        assert reloaded.clipboard_max_items == 75u64
+        assert reloaded.clipboard_max_days == 14u64
+        assert reloaded.clipboard_ignored_apps.len() == 1u64
+        assert reloaded.clipboard_ignored_apps[0] == "com.example.bank"
+    }
+}

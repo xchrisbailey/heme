@@ -102,6 +102,20 @@ priv layer E2ePlatform: MacPlatform, HostClipboard, E2eControl needs { HemeMacSy
     fn pipe_notify(wr_fd: i32) { HemeMacSys.pipe_notify(wr_fd) }
     fn pipe_drain(rd_fd: i32) { HemeMacSys.pipe_drain(rd_fd) }
     fn pipe_close(fd: i32) { HemeMacSys.pipe_close(fd) }
+    fn clipboard_behavior() -> ClipAccess { .Default }
+    fn clipboard_probe() -> ClipProbe {
+        ClipProbe { skip: .Empty, kind: .Text, access: .Default }
+    }
+    fn clipboard_capture() -> ClipCapture { ClipCapture.empty() }
+    fn clipboard_write_text(_text: str) -> bool { false }
+    fn clipboard_write_image(_png: [u8]) -> bool { false }
+    fn clipboard_write_files(_files: [str]) -> bool { false }
+    fn clipboard_watch_start(_interval_ms: u32, _leeway_ms: u32, _wr_fd: i32) -> u64 { 0u64 }
+    fn clipboard_watch_stop(_handle: u64) {}
+    fn frontmost_app_info() -> (str, str) { ("", "") }
+    fn accessibility_trusted() -> bool { false }
+    fn paste_if_frontmost(_pid: i32, _timeout_ms: u32) -> bool { false }
+    fn exclude_from_backup(_path: str) -> bool { true }
 }
 
 priv const E2E_FIXTURE_SCRIPT: str = r#"#!/bin/sh

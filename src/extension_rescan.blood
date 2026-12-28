@@ -309,7 +309,7 @@ pub fn rescan_with_scan(
     app.state.ext_snapshot = new_snapshot
     app.state.ext_scan = scan
     let base_apps = app_index_apps_only(app.index)
-    app.index = build_catalog(base_apps, app.state.ext_scan, app.state.ext_store)
+    app.index = with_core_commands(build_catalog(base_apps, app.state.ext_scan, app.state.ext_store))
     if app.state.visible && app.state.mode is .Search {
         app.state.rerank(app.index, mut app.ranker, app.frecency, app.now_s)
     }

@@ -1,0 +1,956 @@
+namespace heme
+
+pub const CORE_CLIPBOARD_EXT_ID: str = "heme-clipboard"
+pub const CORE_CLIPBOARD_COMMAND_ID: str = "clipboard"
+pub const CLIPBOARD_KEYWORD: str = "clip"
+pub const CLIPBOARD_TITLE: str = "Clipboard History"
+pub const CLIP_ACTION_PASTE: str = "paste"
+pub const CLIP_ACTION_COPY: str = "copy"
+pub const CLIP_ACTION_PIN: str = "pin"
+pub const CLIP_ACTION_UNPIN: str = "unpin"
+pub const CLIP_ACTION_DELETE: str = "delete"
+pub const CLIP_ACTION_OPEN_LINK: str = "open-link"
+pub const CLIP_ACTION_SHOW_FINDER: str = "show-finder"
+pub const CLIP_ACTION_CLEAR: str = "clear"
+pub const CLIP_ACTION_TURN_OFF: str = "turn-off"
+pub const CLIP_ACTION_TURN_ON: str = "turn-on"
+pub const CLIP_ACTION_OPEN_ACCESSIBILITY: str = "open-accessibility"
+pub const CLIP_ACTION_OPEN_PASTE_PRIVACY: str = "open-paste-privacy"
+pub const CLIP_ACCESSIBILITY_URL: str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+pub const CLIP_PASTE_PRIVACY_URL: str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Pasteboard"
+
+pub const CLIP_MAX_TEXT_BYTES: u64 = 1048576u64
+pub const CLIP_MAX_IMAGE_BYTES: u64 = 20971520u64
+pub const CLIP_MAX_FILES_BYTES: u64 = 262144u64
+pub const CLIP_INLINE_TEXT_MAX: u64 = 4096u64
+pub const CLIP_PREVIEW_MAX_BYTES: u64 = 120u64
+pub const CLIP_SEARCH_TEXT_LIMIT: u64 = 16384u64
+pub const CLIP_INDEX_VERSION: u64 = 1u64
+pub const CLIP_NOT_TRUSTED_NOTICE: str = "Accessibility off: Return copies instead of pastes."
+
+@derive(Copy, Eq)
+pub enum ClipAccess {
+    Default
+    Ask
+    AlwaysAllow
+    AlwaysDeny
+}
+
+pub fn ClipAccess.from_code(code: u32) -> ClipAccess {
+    match code {
+        1u32 => .Ask
+        2u32 => .AlwaysAllow
+        3u32 => .AlwaysDeny
+        _ => .Default
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ClipSkip {
+    None
+    Private
+    SecureInput
+    AccessDenied
+    TooLarge
+    Empty
+    Error
+}
+
+pub fn ClipSkip.from_code(code: u32) -> ClipSkip {
+    match code {
+        1u32 => .Private
+        2u32 => .SecureInput
+        3u32 => .AccessDenied
+        4u32 => .TooLarge
+        5u32 => .Empty
+        6u32 => .Error
+        _ => .None
+    }
+}
+
+@derive(Copy, Eq)
+pub enum ClipKind {
+    Text
+    Image
+    Files
+}
+
+pub fn ClipKind.from_code(code: u32) -> ClipKind {
+    match code {
+        2u32 => .Image
+        3u32 => .Files
+        _ => .Text
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ClipProbe {
+    pub skip: ClipSkip
+    pub kind: ClipKind
+    pub access: ClipAccess
+}
+
+pub struct ClipCapture {
+    pub kind: ClipKind
+    pub skip: ClipSkip
+    pub text: str
+    pub png: Vec<u8>
+    pub width: u64
+    pub height: u64
+    pub files: Vec<str>
+}
+
+pub fn ClipCapture.empty() -> ClipCapture {
+    ClipCapture {
+        kind: .Text
+        skip: .None
+        text: ""
+        png: []
+        width: 0u64
+        height: 0u64
+        files: []
+    }
+}
+
+pub fn ClipCapture.duplicate(cap: ClipCapture) -> ClipCapture {
+    ClipCapture {
+        kind: cap.kind
+        skip: cap.skip
+        text: cap.text.clone()
+        png: cap.png.clone()
+        width: cap.width
+        height: cap.height
+        files: cap.files.clone()
+    }
+}
+
+@derive(std.Json, Eq)
+pub struct ClipEntry {
+    pub id: str
+    pub kind: str
+    pub text: str
+    pub content_file: str
+    pub preview: str
+    pub files: Vec<str>
+    pub width: u64
+    pub height: u64
+    pub created_s: u64
+    pub pinned: bool
+    pub source_app: str
+    pub source_name: str
+    pub fingerprint: str
+}
+
+@derive(std.Json)
+priv struct ClipIndexFile {
+    version: u64
+    items: Vec<ClipEntry>
+}
+
+pub struct ClipStore {
+    pub items: Vec<ClipEntry>
+}
+
+pub fn ClipStore.new() -> ClipStore {
+    ClipStore { items: [] }
+}
+
+pub fn ClipStore.len(store: ClipStore) -> u64 {
+    store.items.len()
+}
+
+pub fn clipboard_dir_for(home: str) -> str {
+    join_path(join_path(join_path(join_path(home, "Library"), "Application Support"), "heme"), "clipboard")
+}
+
+pub fn clipboard_index_path(dir: str) -> str {
+    join_path(dir, "index.json")
+}
+
+pub fn clipboard_content_path(dir: str, name: str) -> str {
+    join_path(dir, name)
+}
+
+priv fn clip_fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn clip_ensure_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    if clip_fs_exists(dir) { return true }
+    let flavor = std.path.host_flavor()
+    let parent_opt: Option<str> = try { .Some(std.path.parent_in(flavor, dir)?) } catch { std.NotFound { .. } => .None }
+    if parent_opt is .Some(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch { std.sys.IoError { .. } => return false }
+    }
+    std.sys.Fs.create_dir_mode(dir, 448u32) catch {
+        std.sys.IoError { .. } => {
+            if clip_fs_exists(dir) { return true }
+            return false
+        }
+    }
+    true
+}
+
+pub fn clip_prepare_dir(dir: str) -> bool needs { std.sys.Fs } {
+    clip_ensure_dir(dir)
+}
+
+priv fn clip_write_bytes(path: str, move bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.write(path, bytes) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn clip_write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    clip_write_bytes(path, std.bytes.of_str(text))
+}
+
+fn clip_safe_content_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    if std.text.contains(name, "/") || std.text.contains(name, "\\") { return false }
+    for i in 0..name.len() {
+        if name.byte(i) == 0u8 { return false }
+    }
+    true
+}
+
+priv fn clip_remove_content(dir: str, entry: ClipEntry) needs { std.sys.Fs } {
+    if entry.content_file.is_empty() || !clip_safe_content_name(entry.content_file) { return }
+    let path = clipboard_content_path(dir, entry.content_file)
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn clip_quarantine_index(dir: str, now_s: u64) needs { std.sys.Fs } {
+    let index_path = clipboard_index_path(dir)
+    let dest = "${index_path}.corrupt-${now_s}"
+    let n: u64 = 1u64
+    while clip_fs_exists(dest) {
+        dest = "${index_path}.corrupt-${now_s}-${n}"
+        n = n + 1u64
+    }
+    let _ = try {
+        std.sys.Fs.rename_os(std.path.OsPath.from_str(index_path), std.path.OsPath.from_str(dest))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn clip_cleanup_orphans(dir: str, store: ClipStore) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for entry in entries {
+        let name = entry.name
+        if name == "index.json" || name.starts_with("index.json.corrupt") { continue }
+        if !(name.ends_with(".txt") || name.ends_with(".png")) { continue }
+        let referenced = for i in 0..store.items.len() {
+            if store.items[i].content_file == name { break true }
+        } else {
+            false
+        }
+        if !referenced {
+            let path = clipboard_content_path(dir, name)
+            let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+}
+
+pub fn ClipStore.load_from(dir: str, now_s: u64) -> ClipStore needs { std.sys.Fs } {
+    let store = ClipStore.new()
+    if dir.is_empty() || !clip_fs_exists(dir) {
+        return move store
+    }
+    let index_path = clipboard_index_path(dir)
+    if !clip_fs_exists(index_path) {
+        // Missing index with content files still on disk: leave them untouched rather than delete data.
+        return move store
+    }
+    let text = try { std.sys.Fs.read_text(index_path)? } catch {
+        std.sys.IoError { .. } => return move store
+        std.Malformed { .. } => {
+            clip_quarantine_index(dir, now_s)
+            return move store
+        }
+    }
+    let parsed: ClipIndexFile = std.json.decode(text) catch {
+        std.json.Bad { .. } => {
+            clip_quarantine_index(dir, now_s)
+            return move store
+        }
+    }
+    if parsed.version != CLIP_INDEX_VERSION {
+        clip_quarantine_index(dir, now_s)
+        return move store
+    }
+    for entry in move parsed.items {
+        if entry.id.is_empty() || entry.kind.is_empty() { continue }
+        if !entry.content_file.is_empty() && !clip_safe_content_name(entry.content_file) { continue }
+        store.items.push(move entry)
+    }
+    clip_cleanup_orphans(dir, store)
+    move store
+}
+
+pub fn ClipStore.save_to(store: ClipStore, dir: str) -> bool needs { std.sys.Fs } {
+    if !clip_ensure_dir(dir) { return false }
+    let items: Vec<ClipEntry> = []
+    for i in 0..store.items.len() {
+        items.push(store.items[i].clone())
+    }
+    let encoded = std.json.encode(ClipIndexFile { version: CLIP_INDEX_VERSION, items: move items })
+    clip_write_text(clipboard_index_path(dir), encoded)
+}
+
+pub fn clip_normalize_text(text: str) -> str {
+    // Collapse ASCII whitespace into single spaces without splitting UTF-8 scalars.
+    let b = std.text.Builder.new()
+    let started = false
+    let pending_space = false
+    for c: u32 in text.chars() {
+        let is_ws = c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32
+        if is_ws {
+            if started { pending_space = true }
+            continue
+        }
+        if pending_space {
+            b.push_str(" ")
+            pending_space = false
+        }
+        b.push_scalar(c)
+        started = true
+    }
+    b.finish()
+}
+
+pub fn clip_preview(text: str) -> str {
+    let collapsed = clip_normalize_text(text)
+    if collapsed.len() <= CLIP_PREVIEW_MAX_BYTES {
+        return collapsed
+    }
+    let cut = collapsed.floor_char_boundary(CLIP_PREVIEW_MAX_BYTES)
+    let b = std.text.Builder.new()
+    b.push_str_range(collapsed, 0u64, cut)
+    b.push_str("…")
+    b.finish()
+}
+
+pub fn clip_cut_text(text: str, max_bytes: u64) -> str {
+    if text.len() <= max_bytes {
+        return text.clone()
+    }
+    let cut = text.floor_char_boundary(max_bytes)
+    let b = std.text.Builder.new()
+    b.push_str_range(text, 0u64, cut)
+    b.finish()
+}
+
+pub fn clip_is_single_url(text: str) -> bool {
+    let t = text.trim()
+    if t.is_empty() { return false }
+    let sep_opt: Option<u64> = try { .Some(std.text.find(t, "://")?) } catch { std.NotFound { .. } => .None }
+    let .Some(sep) = sep_opt else { return false }
+    if sep == 0u64 || sep + 3u64 >= t.len() { return false }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    let first = t.byte(0u64)
+    if !((first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)) { return false }
+    for i in 1..sep {
+        let b = t.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
+            || b == 43u8 || b == 45u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn clip_age_label(now_s: u64, created_s: u64) -> str {
+    let age = if now_s > created_s { now_s - created_s } else { 0u64 }
+    if age < 60u64 {
+        "just now"
+    } else if age < 3600u64 {
+        "${age / 60u64}m ago"
+    } else if age < 86400u64 {
+        "${age / 3600u64}h ago"
+    } else {
+        "${age / 86400u64}d ago"
+    }
+}
+
+priv fn clip_basename(path: str) -> str {
+    let t = path.trim()
+    if t.len() == 1u64 && t.byte(0u64) == 47u8 { return "/" }
+    let end = t.len()
+    while end > 0u64 && t.byte(end - 1u64) == 47u8 {
+        end = end - 1u64
+    }
+    if end == 0u64 { return t.clone() }
+    let slash_opt: Option<u64> = try { .Some(std.text.rfind(t, "/")?) } catch { std.NotFound { .. } => .None }
+    let start = match slash_opt {
+        .Some(ix) => if ix < end { ix + 1u64 } else { end }
+        .None => 0u64
+    }
+    let count = end - start
+    let b = std.text.Builder.new()
+    b.push_str_range(t, start, count)
+    b.finish()
+}
+
+fn clip_fingerprint_text(kind: str, text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(kind)
+    b.push_byte(58u8)
+    b.push_str(text)
+    std.text.show(std.hash.fnv1a(b.view_of()))
+}
+
+fn clip_fingerprint_bytes(prefix: str, data: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(prefix)
+    b.push_byte(58u8)
+    b.push_bytes(data)
+    std.text.show(std.hash.fnv1a(b.view_of()))
+}
+
+fn clip_fingerprint_files(files: [str]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("files:")
+    for file in files {
+        b.push_str(file)
+        b.push_byte(0u8)
+    }
+    std.text.show(std.hash.fnv1a(b.view_of()))
+}
+
+priv fn clip_pinned_count(store: ClipStore) -> u64 {
+    let i: u64 = 0u64
+    while i < store.items.len() {
+        if !store.items[i].pinned { break }
+        i = i + 1u64
+    }
+    i
+}
+
+priv fn clip_insert_at(mut store: ClipStore, at: u64, move entry: ClipEntry) {
+    let _ = try {
+        store.items.insert(at, move entry)?
+        true
+    } catch { std.NotFound { .. } => false }
+}
+
+pub fn ClipStore.apply_limits(mut store: ClipStore, dir: str, now_s: u64, max_items: u64, max_days: u64) -> bool needs { std.sys.Fs } {
+    let max_age = max_days * 86400u64
+    let needs_expire = for i in 0..store.items.len() {
+        let entry = store.items[i]
+        if !entry.pinned && max_days > 0u64 && now_s > entry.created_s && now_s - entry.created_s > max_age {
+            break true
+        }
+    } else {
+        false
+    }
+    let pinned = clip_pinned_count(store)
+    let has_unpinned = pinned < store.items.len()
+    let needs_trim = max_items > 0u64 && store.items.len() > max_items && has_unpinned
+    if !needs_expire && !needs_trim {
+        return false
+    }
+    let keep: Vec<ClipEntry> = Vec.with_capacity(store.items.len())
+    for i in 0..store.items.len() {
+        let entry = store.items[i].clone()
+        let expired = !entry.pinned && max_days > 0u64 && now_s > entry.created_s && now_s - entry.created_s > max_age
+        if expired {
+            clip_remove_content(dir, entry)
+        } else {
+            keep.push(move entry)
+        }
+    }
+    store.items = move keep
+    while max_items > 0u64 && store.items.len() > max_items {
+        let n = store.items.len()
+        if n == 0u64 || store.items[n - 1u64].pinned { break }
+        let removed = try { store.items.pop()? } catch { std.NotFound { .. } => break }
+        clip_remove_content(dir, removed)
+    }
+    true
+}
+
+pub fn ClipStore.add_capture(
+    mut store: ClipStore,
+    dir: str,
+    cap: ClipCapture,
+    source_app: str,
+    source_name: str,
+    now_s: u64,
+    max_items: u64,
+    max_days: u64,
+) -> bool needs { std.sys.Fs } {
+    if cap.skip != .None { return false }
+    let kind: str = match cap.kind {
+        .Image => "image"
+        .Files => "files"
+        .Text => if clip_is_single_url(cap.text) { "link" } else { "text" }
+    }
+    let text = ""
+    let image_bytes: Vec<u8> = []
+    let files: Vec<str> = []
+    let width = cap.width
+    let height = cap.height
+    let preview = ""
+    let content_text = ""
+    let content_png: Vec<u8> = []
+    let write_txt = false
+    let write_png = false
+    let fp = ""
+    if kind == "text" || kind == "link" {
+        if cap.text.is_empty() { return false }
+        if cap.text.len() > CLIP_MAX_TEXT_BYTES { return false }
+        text = cap.text.clone()
+        preview = clip_preview(text)
+        fp = clip_fingerprint_text(kind, text)
+        if text.len() > CLIP_INLINE_TEXT_MAX {
+            write_txt = true
+            content_text = text.clone()
+        }
+    } else if kind == "image" {
+        if cap.png.is_empty() || cap.png.len() > CLIP_MAX_IMAGE_BYTES { return false }
+        image_bytes = cap.png.clone()
+        fp = clip_fingerprint_bytes("image", image_bytes.view_of())
+        preview = if width > 0u64 && height > 0u64 {
+            "Image ${width}×${height}"
+        } else {
+            "Image"
+        }
+        write_png = true
+        content_png = cap.png.clone()
+    } else {
+        let total_bytes: u64 = 0u64
+        for f in cap.files {
+            if f.is_empty() { continue }
+            files.push(f.clone())
+            total_bytes = total_bytes + f.len() + 1u64
+        }
+        if files.is_empty() || total_bytes > CLIP_MAX_FILES_BYTES { return false }
+        fp = clip_fingerprint_files(files.view_of())
+        preview = if files.len() == 1u64 {
+            clip_basename(files[0u64])
+        } else {
+            let first = clip_basename(files[0u64])
+            "${files.len()} files: ${first}…"
+        }
+    }
+    let existing_ix: Option<u64> = .None
+    for i in 0..store.items.len() {
+        if store.items[i].fingerprint == fp && store.items[i].kind == kind {
+            existing_ix = .Some(i)
+            break
+        }
+    }
+    if existing_ix is .Some(ix) {
+        let entry = try { store.items.remove(ix)? } catch { std.NotFound { .. } => return false }
+        entry.created_s = now_s
+        entry.source_app = source_app.clone()
+        entry.source_name = source_name.clone()
+        let at = if entry.pinned { 0u64 } else { clip_pinned_count(store) }
+        clip_insert_at(mut store, at, move entry)
+        let _ = store.apply_limits(dir, now_s, max_items, max_days)
+        let _ = store.save_to(dir)
+        return true
+    }
+    let id = "c${now_s}_${fp}"
+    let content_name = ""
+    if write_png {
+        content_name = "${id}.png"
+        if !clip_ensure_dir(dir) { return false }
+        if !clip_write_bytes(clipboard_content_path(dir, content_name), move content_png) { return false }
+    } else if write_txt {
+        content_name = "${id}.txt"
+        if !clip_ensure_dir(dir) { return false }
+        if !clip_write_text(clipboard_content_path(dir, content_name), content_text) { return false }
+    }
+    let stored_text = if content_name.is_empty() { text.clone() } else { "" }
+    let entry = ClipEntry {
+        id: id.clone()
+        kind: kind.clone()
+        text: stored_text
+        content_file: content_name.clone()
+        preview: preview.clone()
+        files: move files
+        width
+        height
+        created_s: now_s
+        pinned: false
+        source_app: source_app.clone()
+        source_name: source_name.clone()
+        fingerprint: fp.clone()
+    }
+    let at = clip_pinned_count(store)
+    clip_insert_at(mut store, at, move entry)
+    let _ = store.apply_limits(dir, now_s, max_items, max_days)
+    let _ = store.save_to(dir)
+    true
+}
+
+pub fn ClipStore.set_pinned(mut store: ClipStore, dir: str, id: str, pinned: bool) -> bool needs { std.sys.Fs } {
+    let ix_opt: Option<u64> = .None
+    for i in 0..store.items.len() {
+        if store.items[i].id == id {
+            ix_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(ix) = ix_opt else { return false }
+    let entry = try { store.items.remove(ix)? } catch { std.NotFound { .. } => return false }
+    entry.pinned = pinned
+    let at = if pinned { 0u64 } else { clip_pinned_count(store) }
+    clip_insert_at(mut store, at, move entry)
+    let _ = store.save_to(dir)
+    true
+}
+
+pub fn ClipStore.delete(mut store: ClipStore, dir: str, id: str) -> bool needs { std.sys.Fs } {
+    let ix_opt: Option<u64> = .None
+    for i in 0..store.items.len() {
+        if store.items[i].id == id {
+            ix_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(ix) = ix_opt else { return false }
+    let entry = try { store.items.remove(ix)? } catch { std.NotFound { .. } => return false }
+    clip_remove_content(dir, entry)
+    let _ = store.save_to(dir)
+    true
+}
+
+pub fn ClipStore.clear(mut store: ClipStore, dir: str) -> bool needs { std.sys.Fs } {
+    while store.items.len() > 0u64 {
+        let entry = try { store.items.pop()? } catch { std.NotFound { .. } => break }
+        clip_remove_content(dir, entry)
+    }
+    let _ = store.save_to(dir)
+    true
+}
+
+pub fn ClipStore.find(store: ClipStore, id: str) -> Option<ClipEntry> {
+    for i in 0..store.items.len() {
+        if store.items[i].id == id {
+            return .Some(store.items[i].clone())
+        }
+    }
+    .None
+}
+
+fn clip_valid_utf8_prefix(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    if n == 0u64 { return 0u64 }
+    let cut = n
+    let back: u64 = 0u64
+    while cut > 0u64 && back < 4u64 && (bytes[cut - 1u64] & 0xC0u8) == 0x80u8 {
+        cut = cut - 1u64
+        back = back + 1u64
+    }
+    if cut == 0u64 { return n }
+    let lead = bytes[cut - 1u64]
+    let need = if lead < 0x80u8 {
+        1u64
+    } else if lead >= 0xF0u8 {
+        4u64
+    } else if lead >= 0xE0u8 {
+        3u64
+    } else if lead >= 0xC0u8 {
+        2u64
+    } else {
+        1u64
+    }
+    let have = n - (cut - 1u64)
+    if have < need {
+        cut - 1u64
+    } else {
+        n
+    }
+}
+
+pub fn clip_entry_full_text(entry: ClipEntry, dir: str) -> str needs { std.sys.Fs } {
+    if entry.kind != "text" && entry.kind != "link" { return "" }
+    if !entry.text.is_empty() { return entry.text.clone() }
+    if entry.content_file.is_empty() || !clip_safe_content_name(entry.content_file) { return "" }
+    let path = clipboard_content_path(dir, entry.content_file)
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return ""
+        std.Malformed { .. } => return ""
+    }
+}
+
+pub fn clip_entry_image(entry: ClipEntry, dir: str) -> Vec<u8> needs { std.sys.Fs } {
+    if entry.kind != "image" || entry.content_file.is_empty() || !clip_safe_content_name(entry.content_file) {
+        return []
+    }
+    let path = clipboard_content_path(dir, entry.content_file)
+    try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
+}
+
+pub fn clip_entry_search_text(entry: ClipEntry, dir: str) -> str needs { std.sys.Fs } {
+    if entry.kind == "files" {
+        let b = std.text.Builder.new()
+        for i in 0..entry.files.len() {
+            if i > 0u64 { b.push_str(" ") }
+            b.push_str(entry.files[i])
+        }
+        return b.finish()
+    }
+    if entry.kind == "image" {
+        return entry.preview.clone()
+    }
+    if !entry.text.is_empty() {
+        return clip_cut_text(entry.text, CLIP_SEARCH_TEXT_LIMIT)
+    }
+    if entry.content_file.is_empty() || !clip_safe_content_name(entry.content_file) {
+        return ""
+    }
+    let path = clipboard_content_path(dir, entry.content_file)
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "" }
+    let view = bytes.view_of()
+    let capped = if view.len() > CLIP_SEARCH_TEXT_LIMIT { view[0u64..CLIP_SEARCH_TEXT_LIMIT] } else { view }
+    let len = clip_valid_utf8_prefix(capped)
+    try { std.text.from_utf8_slice(capped[0u64..len])? } catch { std.Malformed { .. } => return "" }
+}
+
+pub fn clip_store_entry_has_file(entry: ClipEntry) -> bool needs { std.sys.Fs } {
+    if entry.kind != "files" { return false }
+    for i in 0..entry.files.len() {
+        let p = entry.files[i]
+        if !p.is_empty() && clip_fs_exists(p) { return true }
+    }
+    false
+}
+
+pub fn clip_first_existing_file(entry: ClipEntry) -> Option<str> needs { std.sys.Fs } {
+    if entry.kind != "files" { return .None }
+    for i in 0..entry.files.len() {
+        let p = entry.files[i]
+        if !p.is_empty() && clip_fs_exists(p) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+priv fn clip_action(id: str, title: str) -> ExtAction {
+    ExtAction { id: id.clone(), title: title.clone(), effects: .None }
+}
+
+pub fn clip_item_actions(entry: ClipEntry, trusted: bool) -> Vec<ExtAction> needs { std.sys.Fs } {
+    let acts: Vec<ExtAction> = []
+    if trusted {
+        acts.push(clip_action(CLIP_ACTION_PASTE, "Paste"))
+    }
+    acts.push(clip_action(CLIP_ACTION_COPY, "Copy"))
+    if entry.pinned {
+        acts.push(clip_action(CLIP_ACTION_UNPIN, "Unpin"))
+    } else {
+        acts.push(clip_action(CLIP_ACTION_PIN, "Pin"))
+    }
+    acts.push(clip_action(CLIP_ACTION_DELETE, "Delete"))
+    if entry.kind == "link" {
+        acts.push(clip_action(CLIP_ACTION_OPEN_LINK, "Open Link"))
+    }
+    if entry.kind == "files" && clip_store_entry_has_file(entry) {
+        acts.push(clip_action(CLIP_ACTION_SHOW_FINDER, "Show in Finder"))
+    }
+    if !trusted {
+        acts.push(clip_action(CLIP_ACTION_OPEN_ACCESSIBILITY, "Open System Settings"))
+    }
+    acts.push(clip_action(CLIP_ACTION_CLEAR, "Clear History"))
+    acts.push(clip_action(CLIP_ACTION_TURN_OFF, "Turn Off"))
+    move acts
+}
+
+pub fn clip_kind_icon(kind: str) -> str {
+    match kind {
+        "link" => "link"
+        "image" => "photo"
+        "files" => "doc.on.doc"
+        _ => "doc.on.clipboard"
+    }
+}
+
+pub fn clip_kind_label(kind: str) -> str {
+    match kind {
+        "link" => "Link"
+        "image" => "Image"
+        "files" => "Files"
+        _ => "Text"
+    }
+}
+
+fn clip_off_markdown(store: ClipStore, access: ClipAccess) -> str {
+    let md = "# Clipboard History\n\nClipboard History is off. When you turn it on, Heme keeps what you copy: text, links, images and copied files.\n\n"
+    md.push("- Stored on this Mac only in ~/Library/Application Support/heme/clipboard/\n")
+    md.push("- Not encrypted: anyone with access to your account can read the stored files\n")
+    md.push("- Passwords and other items marked private by password managers are skipped\n")
+    md.push("- Nothing is recorded until you turn it on\n")
+    if store.items.len() > 0u64 {
+        if store.items.len() == 1u64 {
+            md.push("\n1 stored item from before is kept on this Mac until you clear it.")
+        } else {
+            md.push("\n${store.items.len()} stored items from before are kept on this Mac until you clear them.")
+        }
+    }
+    if access is .AlwaysDeny {
+        md.push("\n\nmacOS is set to never let Heme paste from other apps, so Heme cannot read copied items. Open System Settings > Privacy & Security > Paste from Other Apps to change this.")
+    }
+    md
+}
+
+fn clip_denied_markdown(store: ClipStore) -> str {
+    let md = "# Clipboard History\n\nClipboard History is on, but macOS is set to never let Heme paste from other apps, so Heme cannot read copied items.\n\n"
+    md.push("Open System Settings > Privacy & Security > Paste from Other Apps and allow Heme, or turn Clipboard History off.\n\n")
+    md.push("- Stored on this Mac only in ~/Library/Application Support/heme/clipboard/\n")
+    md.push("- Not encrypted: anyone with access to your account can read the stored files\n")
+    md.push("- Passwords and other items marked private by password managers are skipped")
+    if store.items.len() > 0u64 {
+        md.push("\n\n${store.items.len()} stored items are kept on this Mac until you clear them.")
+    }
+    md
+}
+
+fn clip_empty_markdown() -> str {
+    let md = "# Clipboard History\n\nClipboard History is on. Nothing has been copied yet. Copy text, links, images or files and they will appear here.\n\n"
+    md.push("- Stored on this Mac only in ~/Library/Application Support/heme/clipboard/\n")
+    md.push("- Not encrypted: anyone with access to your account can read the stored files\n")
+    md.push("- Passwords and other items marked private by password managers are skipped")
+    md
+}
+
+fn clip_detail_meta(store: ClipStore) -> Vec<ExtMeta> {
+    let meta: Vec<ExtMeta> = [
+        ExtMeta { label: "Storage", value: "~/Library/Application Support/heme/clipboard/" }
+        ExtMeta { label: "Encryption", value: "Not encrypted" }
+        ExtMeta { label: "Private items", value: "Skipped" }
+    ]
+    if store.items.len() > 0u64 {
+        meta.push(ExtMeta { label: "Stored items", value: std.text.show(store.items.len()) })
+    }
+    move meta
+}
+
+@derive(Copy)
+pub struct ClipViewState {
+    pub enabled: bool
+    pub access: ClipAccess
+    pub trusted: bool
+}
+
+pub fn clip_build_view(
+    store: ClipStore,
+    dir: str,
+    vs: ClipViewState,
+    now_s: u64,
+) -> ExtViewData needs { std.sys.Fs } {
+    let enabled = vs.enabled
+    let access = vs.access
+    let trusted = vs.trusted
+    if !enabled {
+        let actions: Vec<ExtAction> = []
+        actions.push(clip_action(CLIP_ACTION_TURN_ON, "Turn On Clipboard History"))
+        if store.items.len() > 0u64 {
+            actions.push(clip_action(CLIP_ACTION_CLEAR, "Clear History"))
+        }
+        if access is .AlwaysDeny {
+            actions.push(clip_action(CLIP_ACTION_OPEN_PASTE_PRIVACY, "Open Privacy & Security"))
+        }
+        return .Detail {
+            markdown: clip_off_markdown(store, access)
+            metadata: clip_detail_meta(store)
+            actions: move actions
+        }
+    }
+    if access is .AlwaysDeny {
+        let actions: Vec<ExtAction> = []
+        actions.push(clip_action(CLIP_ACTION_OPEN_PASTE_PRIVACY, "Open Privacy & Security"))
+        actions.push(clip_action(CLIP_ACTION_TURN_OFF, "Turn Off"))
+        if store.items.len() > 0u64 {
+            actions.push(clip_action(CLIP_ACTION_CLEAR, "Clear History"))
+        }
+        return .Detail {
+            markdown: clip_denied_markdown(store)
+            metadata: clip_detail_meta(store)
+            actions: move actions
+        }
+    }
+    if store.items.is_empty() {
+        let actions: Vec<ExtAction> = [clip_action(CLIP_ACTION_TURN_OFF, "Turn Off")]
+        return .Detail {
+            markdown: clip_empty_markdown()
+            metadata: clip_detail_meta(store)
+            actions: move actions
+        }
+    }
+    let items: Vec<ExtItem> = Vec.with_capacity(store.items.len())
+    for i in 0..store.items.len() {
+        let entry = store.items[i]
+        let age = clip_age_label(now_s, entry.created_s)
+        let accessory = if entry.pinned { "Pinned · ${age}" } else { age }
+        let subtitle = if entry.source_name.is_empty() {
+            clip_kind_label(entry.kind).clone()
+        } else {
+            entry.source_name.clone()
+        }
+        let actions = clip_item_actions(entry, trusted)
+        let search_text = clip_entry_search_text(entry, dir)
+        let keywords: Vec<str> = []
+        if !search_text.is_empty() && search_text != entry.preview {
+            keywords.push(search_text)
+        }
+        items.push(ExtItem {
+            id: entry.id.clone()
+            title: entry.preview.clone()
+            subtitle
+            accessory
+            icon: clip_kind_icon(entry.kind).clone()
+            keywords
+            actions
+        })
+    }
+    .List {
+        items: move items
+        placeholder: "Search clipboard history…"
+        empty: "No matches"
+        truncated: false
+    }
+}
+
+pub fn clip_view_notice(vs: ClipViewState) -> str {
+    if !vs.enabled || vs.access is .AlwaysDeny { return "" }
+    if !vs.trusted {
+        CLIP_NOT_TRUSTED_NOTICE.clone()
+    } else {
+        ""
+    }
+}
+
+pub fn core_clipboard_command() -> AppEntry {
+    AppEntry.make_command(CommandEntrySpec {
+        ext_id: CORE_CLIPBOARD_EXT_ID.clone()
+        ext_name: "Heme"
+        command_id: CORE_CLIPBOARD_COMMAND_ID.clone()
+        ext_dir: ""
+        title: CLIPBOARD_TITLE.clone()
+        keyword: CLIPBOARD_KEYWORD.clone()
+        icon: .Symbol("doc.on.clipboard")
+        view: .List
+        filter: .Heme
+    })
+}
+
+pub fn with_core_commands(move index: AppIndex) -> AppIndex {
+    let exists = for i in 0..index.apps.len() {
+        if index.apps[i].id == "ext:${CORE_CLIPBOARD_EXT_ID}/${CORE_CLIPBOARD_COMMAND_ID}" { break true }
+    } else {
+        false
+    }
+    if exists { return move index }
+    let out = index
+    out.apps.push(core_clipboard_command())
+    move out
+}

@@ -1,0 +1,566 @@
+namespace heme
+
+priv fn clip_cap_text(text: str) -> ClipCapture {
+    let cap = ClipCapture.empty()
+    cap.kind = .Text
+    cap.text = text.clone()
+    move cap
+}
+
+priv fn clip_cap_image(png: Vec<u8>, w: u64, h: u64) -> ClipCapture {
+    let cap = ClipCapture.empty()
+    cap.kind = .Image
+    cap.png = png.clone()
+    cap.width = w
+    cap.height = h
+    move cap
+}
+
+priv fn clip_cap_files(files: Vec<str>) -> ClipCapture {
+    let cap = ClipCapture.empty()
+    cap.kind = .Files
+    cap.files = files.clone()
+    move cap
+}
+
+priv fn clip_test_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn clip_test_app(move cfg: Config, home: str) -> LauncherApp {
+    let state = LauncherState.new(move cfg, true, .RequiresAppBundle)
+    state.home = home.clone()
+    state.visible = true
+    LauncherApp {
+        state: move state
+        index: AppIndex { apps: [] }
+        ranker: Ranker.new()
+        frecency: FrecencyStore.new()
+        now_s: 10_000u64
+        pending_actions: []
+    }
+}
+
+priv fn clip_core_ident() -> ExtViewIdentity {
+    ExtViewIdentity {
+        ext_id: CORE_CLIPBOARD_EXT_ID.clone()
+        command_id: CORE_CLIPBOARD_COMMAND_ID.clone()
+        title: CLIPBOARD_TITLE.clone()
+        ext_dir: ""
+    }
+}
+
+priv fn clip_send_action(mut app: LauncherApp, action_id: str, move item: Option<str>) -> Vec<LauncherAction> needs {
+    std.sys.Fs,
+    MacPlatform,
+} {
+    let n = app.state.ext_views.views.len()
+    if n == 0u64 { return [] }
+    let token = app.state.ext_views.views[n - 1u64].token + 1000u64
+    app.state.ext_views.views[n - 1u64].token = token
+    let req: ExtRequest = .Action {
+        command: CORE_CLIPBOARD_COMMAND_ID.clone()
+        action: action_id.clone()
+        item
+    }
+    clipboard_handle_request(mut app, token, move req)
+}
+
+priv fn clip_has_action(move acts: Vec<LauncherAction>, kind: str) -> bool {
+    let found = false
+    for act in move acts {
+        let is_kind = match move act {
+            .HidePanel { .. } => kind == "hide",
+            .SaveConfig => kind == "save",
+            .PasteKey { .. } => kind == "paste-key",
+            .OpenTarget { .. } => kind == "open",
+            .RevealPath { .. } => kind == "reveal",
+            _ => false
+        }
+        if is_kind { found = true }
+    }
+    found
+}
+
+test "clipboard storage round-trip, deletes content files and cleans orphans" {
+    provide { std.sys.MemFs, MacPlatformFake(FakePlatformConfig {}) } {
+        let home = "/home"
+        let dir = clipboard_dir_for(home)
+        let store = ClipStore.new()
+        let big = "x"
+        for _ in 0..5000u64 { big.push("x") }
+        assert store.add_capture(dir, clip_cap_text("hello clipboard"), "com.apple.Safari", "Safari", 1000u64, 500u64, 30u64)
+        assert store.add_capture(dir, clip_cap_text("https://example.com/path"), "com.apple.Safari", "Safari", 1001u64, 500u64, 30u64)
+        assert store.add_capture(dir, clip_cap_image([1u8, 2u8, 3u8, 4u8], 12u64, 8u64), "com.apple.Preview", "Preview", 1002u64, 500u64, 30u64)
+        assert store.add_capture(dir, clip_cap_files(["/docs/a.txt", "/docs/b.txt"]), "com.apple.finder", "Finder", 1003u64, 500u64, 30u64)
+        assert store.add_capture(dir, clip_cap_text(big), "com.apple.TextEdit", "TextEdit", 1004u64, 500u64, 30u64)
+        assert store.items.len() == 5u64
+
+        let loaded = ClipStore.load_from(dir, 2000u64)
+        assert loaded.items.len() == 5u64
+        // Newest first.
+        assert loaded.items[0u64].kind == "text"
+        assert loaded.items[0u64].content_file != ""
+        assert clip_test_exists(clipboard_content_path(dir, loaded.items[0u64].content_file))
+        assert clip_entry_full_text(loaded.items[0u64], dir) == big
+        assert loaded.items[1u64].kind == "files"
+        assert loaded.items[1u64].preview == "2 files: a.txt…"
+        assert loaded.items[2u64].kind == "image"
+        assert loaded.items[2u64].preview == "Image 12×8"
+        assert clip_entry_image(loaded.items[2u64], dir).len() == 4u64
+        assert loaded.items[3u64].kind == "link"
+        assert loaded.items[3u64].text == "https://example.com/path"
+        assert loaded.items[4u64].kind == "text"
+        assert loaded.items[4u64].text == "hello clipboard"
+        assert loaded.items[4u64].preview == "hello clipboard"
+        assert loaded.items[4u64].source_name == "Safari"
+        assert loaded.items[4u64].source_app == "com.apple.Safari"
+
+        // Orphan content files are removed on a valid load.
+        let orphan = clipboard_content_path(dir, "c_orphan.txt")
+        std.sys.write_text(orphan, "not referenced")?
+        let cleaned = ClipStore.load_from(dir, 2001u64)
+        assert cleaned.items.len() == 5u64
+        assert !clip_test_exists(orphan)
+
+        let image_file = loaded.items[2u64].content_file.clone()
+        let delete_id = loaded.items[2u64].id.clone()
+        assert loaded.delete(dir, delete_id)
+        assert !clip_test_exists(clipboard_content_path(dir, image_file))
+        let big_file = loaded.items[0u64].content_file // shifted after delete? use loaded items before? re-find big
+        let _ = big_file
+        let after = ClipStore.load_from(dir, 2002u64)
+        assert after.items.len() == 4u64
+        assert after.clear(dir)
+        assert after.items.is_empty()
+        let erased = ClipStore.load_from(dir, 2003u64)
+        assert erased.items.is_empty()
+    }
+}
+
+test "clipboard dedupe moves to top, pins stay at top and limits expire and trim only unpinned" {
+    provide { std.sys.MemFs, MacPlatformFake(FakePlatformConfig {}) } {
+        let dir = clipboard_dir_for("/home")
+        let store = ClipStore.new()
+        assert store.add_capture(dir, clip_cap_text("alpha"), "app.a", "A", 100u64, 3u64, 30u64)
+        assert store.add_capture(dir, clip_cap_text("beta"), "app.b", "B", 101u64, 3u64, 30u64)
+        let big = "z"
+        for _ in 0..4500u64 { big.push("z") }
+        assert store.add_capture(dir, clip_cap_text(big), "app.c", "C", 102u64, 3u64, 30u64)
+        assert store.items.len() == 3u64
+        assert store.items[0u64].kind == "text"
+        assert store.items[0u64].content_file != ""
+        let big_file = store.items[0u64].content_file.clone()
+
+        // Pin the oldest; pinned items live at the top.
+        let alpha = store.items[2u64].id.clone()
+        let beta = store.items[1u64].id.clone()
+        assert store.set_pinned(dir, alpha, true)
+        assert store.items[0u64].id == alpha
+        assert store.items[0u64].pinned
+
+        // Copying an existing item moves it to the top of its group and updates time/source.
+        assert store.add_capture(dir, clip_cap_text("beta"), "app.x", "X", 103u64, 3u64, 30u64)
+        assert store.items.len() == 3u64
+        assert store.items[0u64].id == alpha
+        assert store.items[0u64].pinned
+        assert store.items[1u64].id == beta
+        assert store.items[1u64].created_s == 103u64
+        assert store.items[1u64].source_name == "X"
+
+        // Pinned item copied also moves to the top and updates time.
+        assert store.add_capture(dir, clip_cap_text("alpha"), "app.y", "Y", 104u64, 3u64, 30u64)
+        assert store.items.len() == 3u64
+        assert store.items[0u64].id == alpha
+        assert store.items[0u64].created_s == 104u64
+        assert store.items[0u64].pinned
+
+        // Trim max 2: unpinned large text is dropped and its content file removed.
+        let changed = store.apply_limits(dir, 105u64, 2u64, 30u64)
+        assert changed
+        assert store.items.len() == 2u64
+        assert store.items[0u64].pinned
+        assert store.items[1u64].id == beta
+        assert !clip_test_exists(clipboard_content_path(dir, big_file))
+
+        // Expiry skips pinned and removes unpinned.
+        assert store.add_capture(dir, clip_cap_text("new"), "app.a", "A", 200u64, 10u64, 1u64)
+        assert store.items.len() == 3u64
+        assert store.apply_limits(dir, 100000u64, 10u64, 1u64)
+        assert store.items.len() == 1u64
+        assert store.items[0u64].pinned
+        assert store.items[0u64].id == alpha
+    }
+}
+
+test "clipboard corrupt index is moved aside without deleting content files" {
+    provide { std.sys.MemFs, MacPlatformFake(FakePlatformConfig {}) } {
+        let dir = clipboard_dir_for("/home")
+        let store = ClipStore.new()
+        let big = "q"
+        for _ in 0..5000u64 { big.push("q") }
+        assert store.add_capture(dir, clip_cap_text(big), "app.a", "A", 100u64, 500u64, 30u64)
+        let content = store.items[0u64].content_file.clone()
+        let content_path = clipboard_content_path(dir, content)
+        assert clip_test_exists(content_path)
+        std.sys.write_text(clipboard_index_path(dir), "{ this is not json")?
+
+        let loaded = ClipStore.load_from(dir, 999u64)
+        assert loaded.items.is_empty()
+        assert !clip_test_exists(clipboard_index_path(dir))
+        assert clip_test_exists(content_path)
+        let entries = std.sys.Fs.list(dir)?
+        let saw_backup = false
+        for entry in entries {
+            if entry.name.starts_with("index.json.corrupt-999") {
+                saw_backup = true
+            }
+        }
+        assert saw_backup
+
+        // Missing index also leaves content files alone.
+        let missing = ClipStore.load_from(dir, 1000u64)
+        assert missing.items.is_empty()
+        assert clip_test_exists(content_path)
+    }
+}
+
+test "clipboard previews collapse whitespace and cut on character boundaries" {
+    assert clip_normalize_text("  hello\n\tworld  ") == "hello world"
+    assert clip_preview("") == ""
+    let emoji = "🙂"
+    let text = emoji
+    for _ in 0..50u64 { text.push("🙂") }
+    let preview = clip_preview(text)
+    assert preview.ends_with("…")
+    assert !preview.contains(" ")
+    let valid = try { std.text.from_utf8(std.bytes.of_str(preview))?; true } catch { std.Malformed { .. } => false }
+    assert valid
+    assert preview.len() <= CLIP_PREVIEW_MAX_BYTES + 3u64
+    let cjk = "你好世界"
+    let mixed = cjk
+    for _ in 0..40u64 { mixed.push("你") }
+    let cut = clip_preview(mixed)
+    let valid2 = try { std.text.from_utf8(std.bytes.of_str(cut))?; true } catch { std.Malformed { .. } => false }
+    assert valid2
+    assert cut.ends_with("…")
+
+    assert clip_is_single_url("https://example.com/a?b=1")
+    assert !clip_is_single_url("see https://example.com")
+    assert !clip_is_single_url("not a url")
+    assert clip_age_label(1060u64, 1000u64) == "1m ago"
+    assert clip_age_label(1000u64, 1000u64) == "just now"
+}
+
+test "clipboard search text includes large text up to the chosen limit" {
+    provide { std.sys.MemFs, MacPlatformFake(FakePlatformConfig {}) } {
+        let dir = clipboard_dir_for("/home")
+        let store = ClipStore.new()
+        let text = "prefix "
+        for _ in 0..7000u64 { text.push("a") }
+        // Unique token around byte 8000 (within 16 KiB) and another past the limit.
+        text.push(" insideword ")
+        for _ in 0..10000u64 { text.push("b") }
+        text.push(" beyondword ")
+        for _ in 0..5000u64 { text.push("c") }
+        assert store.add_capture(dir, clip_cap_text(text), "app.a", "A", 100u64, 500u64, 30u64)
+        assert store.items[0u64].content_file != ""
+        let search = clip_entry_search_text(store.items[0u64], dir)
+        assert search.contains("insideword")
+        assert !search.contains("beyondword")
+        assert search.len() <= CLIP_SEARCH_TEXT_LIMIT
+        let data = clip_build_view(store, dir, ClipViewState { enabled: true, access: .Default, trusted: true }, 160u64)
+        match data {
+            .List { items, .. } => {
+                assert items.len() == 1u64
+                assert items[0u64].keywords.len() == 1u64
+                assert items[0u64].keywords[0u64].contains("insideword")
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "clipboard is off by default and records nothing without probing or capturing" {
+    let log = std.hot.box_new<FakeClipboardLog>(FakeClipboardLog {})
+    let fcfg = FakePlatformConfig {
+        clipboard: FakeClipboard {
+            probe_kind: .Text
+            capture_kind: .Text
+            capture_text: "never recorded"
+            trusted: true
+            frontmost_bundle_id: "com.apple.Safari"
+            frontmost_app_name: "Safari"
+        }
+        clipboard_log: log
+    }
+    provide { std.sys.MemFs, MacPlatformFake(fcfg) } {
+        let app = clip_test_app(Config.default(), "/home")
+        assert !app.state.config.clipboard_history
+        let acts = clipboard_on_copy_event(mut app)
+        assert acts.is_empty()
+        assert app.state.clip_store.items.is_empty()
+        assert !app.state.clip_loaded
+        let snap = std.hot.with_box<FakeClipboardLog, (u64, u64, u64)>(log, |e| (e.probes, e.captures, e.watch_starts))
+        assert snap.0 == 0u64 && snap.1 == 0u64 && snap.2 == 0u64
+    }
+    std.hot.box_drop<FakeClipboardLog>(log)
+}
+
+test "clipboard reducer flow: clip keyword opens off page, turns on, records and copies without permission" {
+    let log = std.hot.box_new<FakeClipboardLog>(FakeClipboardLog {})
+    let fcfg = FakePlatformConfig {
+        clipboard: FakeClipboard {
+            probe_kind: .Text
+            capture_kind: .Text
+            capture_text: "first copied line"
+            trusted: false
+            frontmost_bundle_id: "com.apple.Safari"
+            frontmost_app_name: "Safari"
+        }
+        clipboard_log: log
+    }
+    provide { std.sys.MemFs, MacPlatformFake(fcfg) } {
+        let app = clip_test_app(Config.default(), "/home")
+        app.index = with_core_commands(AppIndex { apps: [] })
+        let acts = app.state.reduce(.QueryChanged("clip "), app.index, mut app.ranker, mut app.frecency, app.now_s)
+        assert app.state.mode is .Extension
+        assert app.state.ext_views.views.len() == 1u64
+        assert app.state.ext_views.views[0].ext_id == CORE_CLIPBOARD_EXT_ID
+        let opened = false
+        for act in move acts {
+            if act is .SendExtRequest { token, ext_id, req } {
+                assert ext_id == CORE_CLIPBOARD_EXT_ID
+                let _ = clipboard_handle_request(mut app, token, move req)
+                opened = true
+            }
+        }
+        assert opened
+        assert app.state.ext_views.views[0u64].body is .Some(.Detail { .. })
+        match app.state.ext_views.views[0u64].body {
+            .Some(.Detail { markdown, actions, .. }) => {
+                assert markdown.contains("Clipboard History is off")
+                assert markdown.contains("Not encrypted")
+                assert actions.len() == 1u64
+                assert actions[0u64].id == CLIP_ACTION_TURN_ON
+                assert actions[0u64].title == "Turn On Clipboard History"
+            }
+            _ => assert false
+        }
+
+        // Turn on through the detail action.
+        let on_acts = clip_send_action(mut app, CLIP_ACTION_TURN_ON, .None)
+        assert app.state.config.clipboard_history
+        assert clip_has_action(on_acts, "save")
+        let started = std.hot.with_box<FakeClipboardLog, (u64, u64)>(log, |e| (e.watch_starts, e.captures))
+        assert started.0 == 1u64 && started.1 == 0u64
+
+        // A copy event now records through the probe and capture path.
+        let copy_acts = clipboard_on_copy_event(mut app)
+        assert !clip_has_action(copy_acts, "hide")
+        assert app.state.clip_store.items.len() == 1u64
+        assert app.state.clip_store.items[0u64].text == "first copied line"
+        assert app.state.clip_store.items[0u64].source_name == "Safari"
+        match app.state.ext_views.views[0u64].body {
+            .Some(.List { items, .. }) => {
+                assert items.len() == 1u64
+                assert items[0u64].title == "first copied line"
+                assert items[0u64].subtitle == "Safari"
+                assert items[0u64].actions[0u64].id == CLIP_ACTION_COPY
+                assert items[0u64].actions[0u64].title == "Copy"
+                let saw_open_settings = false
+                let saw_paste = false
+                for a in items[0u64].actions {
+                    if a.id == CLIP_ACTION_OPEN_ACCESSIBILITY { saw_open_settings = true }
+                    if a.id == CLIP_ACTION_PASTE { saw_paste = true }
+                }
+                assert saw_open_settings
+                assert !saw_paste
+            }
+            _ => assert false
+        }
+        assert app.state.ext_views.views[0u64].notice == CLIP_NOT_TRUSTED_NOTICE
+
+        // Without Accessibility, Return copies instead of pasting.
+        app.state.prev_app_pid = 4321i32
+        let item_id = app.state.clip_store.items[0u64].id.clone()
+        let copy_out = clip_send_action(mut app, CLIP_ACTION_COPY, .Some(item_id))
+        assert clip_has_action(copy_out, "hide")
+        assert !app.state.visible
+        let counts = std.hot.with_box<FakeClipboardLog, (u64, u64, u64)>(log, |e| (e.text_writes, e.pastes, e.probes))
+        assert counts.0 == 1u64
+        assert counts.1 == 0u64
+        assert counts.2 >= 1u64
+    }
+    std.hot.box_drop<FakeClipboardLog>(log)
+}
+
+test "clipboard permission fallback: untrusted paste action copies, trusted shows Paste and PasteKey" {
+    let log = std.hot.box_new<FakeClipboardLog>(FakeClipboardLog {})
+    let fcfg = FakePlatformConfig {
+        clipboard: FakeClipboard {
+            probe_kind: .Text
+            capture_kind: .Text
+            capture_text: "clip text"
+            trusted: true
+            frontmost_bundle_id: "com.apple.Safari"
+            frontmost_app_name: "Safari"
+        }
+        clipboard_log: log
+    }
+    provide { std.sys.MemFs, MacPlatformFake(fcfg) } {
+        let cfg = Config.default()
+        cfg.clipboard_history = true
+        let app = clip_test_app(move cfg, "/home")
+        app.state.prev_app_pid = 777i32
+        let acts = app.state.start_extension_command(clip_core_ident(), .List, .Heme, "")
+        let token = 0u64
+        for act in move acts {
+            if act is .SendExtRequest { token: t, .. } { token = t }
+        }
+        let req: ExtRequest = .Open { command: CORE_CLIPBOARD_COMMAND_ID.clone(), query: "" }
+        let _ = clipboard_handle_request(mut app, token, move req)
+        let _ = clipboard_on_copy_event(mut app)
+        assert app.state.clip_store.items.len() == 1u64
+        match app.state.ext_views.views[0u64].body {
+            .Some(.List { items, .. }) => {
+                assert items[0u64].actions[0u64].id == CLIP_ACTION_PASTE
+                assert items[0u64].actions[1u64].id == CLIP_ACTION_COPY
+            }
+            _ => assert false
+        }
+        let item_id = app.state.clip_store.items[0u64].id.clone()
+        let paste_out = clip_send_action(mut app, CLIP_ACTION_PASTE, .Some(item_id))
+        let saw_hide = false
+        let saw_paste_key = false
+        for act in move paste_out {
+            if act is .HidePanel { .. } { saw_hide = true }
+            if act is .PasteKey { .. } { saw_paste_key = true }
+        }
+        assert saw_hide
+        assert saw_paste_key
+    }
+    std.hot.box_drop<FakeClipboardLog>(log)
+}
+
+test "clipboard ignores configured apps and handles alwaysDeny without reading" {
+    let log = std.hot.box_new<FakeClipboardLog>(FakeClipboardLog {})
+    let fcfg = FakePlatformConfig {
+        clipboard: FakeClipboard {
+            access: .AlwaysDeny
+            probe_kind: .Text
+            probe_skip: .AccessDenied
+            capture_kind: .Text
+            capture_text: "should not be captured"
+            trusted: true
+            frontmost_bundle_id: "com.example.bank"
+            frontmost_app_name: "Bank"
+        }
+        clipboard_log: log
+    }
+    provide { std.sys.MemFs, MacPlatformFake(fcfg) } {
+        let cfg = Config.default()
+        cfg.clipboard_history = true
+        cfg.clipboard_ignored_apps = ["com.example.bank"]
+        let app = clip_test_app(move cfg, "/home")
+        let _ = clipboard_on_copy_event(mut app)
+        assert app.state.clip_store.items.is_empty()
+        let snap = std.hot.with_box<FakeClipboardLog, (u64, u64)>(log, |e| (e.probes, e.captures))
+        assert snap.0 == 1u64 && snap.1 == 0u64
+        // The page explains alwaysDeny and links to the privacy setting.
+        let acts = app.state.start_extension_command(clip_core_ident(), .List, .Heme, "")
+        let token = 0u64
+        for act in move acts {
+            if act is .SendExtRequest { token: t, .. } { token = t }
+        }
+        let req: ExtRequest = .Open { command: CORE_CLIPBOARD_COMMAND_ID.clone(), query: "" }
+        let _ = clipboard_handle_request(mut app, token, move req)
+        match app.state.ext_views.views[0u64].body {
+            .Some(.Detail { markdown, actions, .. }) => {
+                assert markdown.contains("never let Heme paste from other apps")
+                let saw_privacy = false
+                for a in actions {
+                    if a.id == CLIP_ACTION_OPEN_PASTE_PRIVACY { saw_privacy = true }
+                }
+                assert saw_privacy
+            }
+            _ => assert false
+        }
+    }
+    std.hot.box_drop<FakeClipboardLog>(log)
+}
+
+test "clipboard turn off keeps stored items and says so; clear removes them" {
+    let log = std.hot.box_new<FakeClipboardLog>(FakeClipboardLog {})
+    let fcfg = FakePlatformConfig {
+        clipboard: FakeClipboard {
+            probe_kind: .Text
+            capture_kind: .Text
+            capture_text: "keep me"
+            trusted: false
+            frontmost_bundle_id: "com.apple.Safari"
+            frontmost_app_name: "Safari"
+        }
+        clipboard_log: log
+    }
+    provide { std.sys.MemFs, MacPlatformFake(fcfg) } {
+        let cfg = Config.default()
+        cfg.clipboard_history = true
+        let app = clip_test_app(move cfg, "/home")
+        let acts = app.state.start_extension_command(clip_core_ident(), .List, .Heme, "")
+        let token = 0u64
+        for act in move acts {
+            if act is .SendExtRequest { token: t, .. } { token = t }
+        }
+        let req: ExtRequest = .Open { command: CORE_CLIPBOARD_COMMAND_ID.clone(), query: "" }
+        let _ = clipboard_handle_request(mut app, token, move req)
+        let _ = clipboard_on_copy_event(mut app)
+        assert app.state.clip_store.items.len() == 1u64
+        let off_acts = clip_send_action(mut app, CLIP_ACTION_TURN_OFF, .None)
+        assert !app.state.config.clipboard_history
+        assert clip_has_action(off_acts, "save")
+        assert app.state.clip_store.items.len() == 1u64
+        match app.state.ext_views.views[0u64].body {
+            .Some(.Detail { markdown, actions, .. }) => {
+                assert markdown.contains("kept on this Mac until you clear it")
+                let saw_clear = false
+                for a in actions {
+                    if a.id == CLIP_ACTION_CLEAR { saw_clear = true }
+                }
+                assert saw_clear
+            }
+            _ => assert false
+        }
+        let _ = clip_send_action(mut app, CLIP_ACTION_CLEAR, .None)
+        assert app.state.clip_store.items.is_empty()
+        match app.state.ext_views.views[0u64].body {
+            .Some(.Detail { markdown, .. }) => assert !markdown.contains("kept on this Mac"),
+            _ => assert false
+        }
+    }
+    std.hot.box_drop<FakeClipboardLog>(log)
+}
+test "clipboard folder is 0700 and index and content files are 0600" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, MacPlatformFake(FakePlatformConfig {}) } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-clip-perm-")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let dir = clipboard_dir_for(home)
+        let store = ClipStore.new()
+        let big = "m"
+        for _ in 0..5000u64 { big.push("m") }
+        assert store.add_capture(dir, clip_cap_text(big), "app.a", "A", 100u64, 500u64, 30u64)
+        let content = store.items[0u64].content_file.clone()
+        assert clip_test_exists(dir)
+        let dir_stat = std.sys.Fs.stat(dir)?
+        assert (dir_stat.mode & 511u16) == 448u16
+        let index_stat = std.sys.Fs.stat(clipboard_index_path(dir))?
+        assert (index_stat.mode & 511u16) == 384u16
+        let content_stat = std.sys.Fs.stat(clipboard_content_path(dir, content))?
+        assert (content_stat.mode & 511u16) == 384u16
+        // Rewriting the index preserves 0600 instead of widening it.
+        let _ = store.save_to(dir)
+        let index_stat2 = std.sys.Fs.stat(clipboard_index_path(dir))?
+        assert (index_stat2.mode & 511u16) == 384u16
+    }
+}

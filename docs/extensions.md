@@ -61,7 +61,7 @@ Turn the extension on in Settings (⌘,) by choosing the Extensions row and swit
 | Key | Required | Default | Meaning |
 |---|---|---|---|
 | `api` | yes | — | Protocol version. Must be `1`; a higher number says the extension needs a newer Heme. |
-| `id` | yes | — | Lowercase letters, digits and hyphens, 1 to 64 characters. Must match the folder name. |
+| `id` | yes | — | Lowercase letters, digits and hyphens, 1 to 64 characters. Must match the folder name. `heme-clipboard` is reserved for Heme's built-in Clipboard History. |
 | `name` | yes | — | Non-empty name shown for the extension. |
 | `description` | no | `""` | Short description. |
 | `icon` | no | `puzzlepiece.extension` | An SF Symbol name, one emoji, or a relative file path inside the extension folder ending in `.png`, `.jpg`, `.jpeg`, `.icns` or `.svg`. Paths must be relative, must not contain `..` or empty components. |

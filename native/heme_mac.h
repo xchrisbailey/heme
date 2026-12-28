@@ -74,4 +74,49 @@ size_t   heme_mac_decode_image(const uint8_t *path, size_t path_len,
                                int32_t *out_dims);
 size_t   heme_mac_resource_dir(uint8_t *out_buf, size_t out_cap);
 
+// Clipboard history capture/read codes.
+#define HEME_CLIP_KIND_NONE   0
+#define HEME_CLIP_KIND_TEXT   1
+#define HEME_CLIP_KIND_IMAGE  2
+#define HEME_CLIP_KIND_FILES  3
+
+#define HEME_CLIP_SKIP_NONE       0
+#define HEME_CLIP_SKIP_PRIVATE    1
+#define HEME_CLIP_SKIP_SECURE     2
+#define HEME_CLIP_SKIP_DENIED     3
+#define HEME_CLIP_SKIP_TOO_LARGE  4
+#define HEME_CLIP_SKIP_EMPTY      5
+#define HEME_CLIP_SKIP_ERROR      6
+
+// All pasteboard functions accept a pasteboard name; empty/NULL means NSPasteboard.generalPasteboard.
+// Probe never reads item data (only accessBehavior, types and changeCount-safe queries).
+uint64_t heme_mac_clipboard_probe(const uint8_t *name, size_t name_len);
+uint32_t heme_mac_clipboard_behavior(const uint8_t *name, size_t name_len);
+// Capture functions return (HEME_CLIP_SKIP_* << 32) | byte_count.
+uint64_t heme_mac_clipboard_capture_text(const uint8_t *name, size_t name_len,
+                                         uint8_t *out_buf, size_t out_cap);
+uint64_t heme_mac_clipboard_capture_image(const uint8_t *name, size_t name_len,
+                                          uint8_t *out_buf, size_t out_cap,
+                                          uint32_t *out_w, uint32_t *out_h);
+uint64_t heme_mac_clipboard_capture_files(const uint8_t *name, size_t name_len,
+                                          uint8_t *out_buf, size_t out_cap);
+int32_t  heme_mac_clipboard_write_text(const uint8_t *name, size_t name_len,
+                                       const uint8_t *text, size_t len);
+int32_t  heme_mac_clipboard_write_image(const uint8_t *name, size_t name_len,
+                                        const uint8_t *png, size_t len);
+int32_t  heme_mac_clipboard_write_files(const uint8_t *name, size_t name_len,
+                                        const uint8_t *paths_nul, size_t len);
+uint64_t heme_mac_clipboard_watch_start(const uint8_t *name, size_t name_len,
+                                        uint32_t interval_ms, uint32_t leeway_ms,
+                                        int32_t wr_fd);
+void     heme_mac_clipboard_watch_stop(uint64_t handle);
+int32_t  heme_mac_frontmost_bundle_id(uint8_t *out_buf, size_t out_cap);
+int32_t  heme_mac_frontmost_app_name(uint8_t *out_buf, size_t out_cap);
+int32_t  heme_mac_accessibility_trusted(void);
+int32_t  heme_mac_paste_if_frontmost(int32_t target_pid, uint32_t timeout_ms);
+int32_t  heme_mac_exclude_from_backup(const uint8_t *path, size_t path_len);
+#ifdef HEME_CLIPBOARD_TESTS
+void     heme_mac_clipboard_test_override_secure(int32_t value);
+#endif
+
 #endif
