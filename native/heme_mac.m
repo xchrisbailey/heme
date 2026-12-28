@@ -1207,7 +1207,8 @@ static uint64_t heme_clipboard_probe_pb(NSPasteboard *pb) {
     } else {
         skip = (uint32_t)HEME_CLIP_SKIP_EMPTY;
     }
-    return (uint64_t)skip | ((uint64_t)kind << 8) | ((uint64_t)behavior << 16);
+    uint64_t secure = heme_clipboard_other_secure_input() ? 1u : 0u;
+    return (uint64_t)skip | ((uint64_t)kind << 8) | ((uint64_t)behavior << 16) | (secure << 24);
 }
 
 uint64_t heme_mac_clipboard_probe(const uint8_t *name, size_t name_len) {
@@ -1521,15 +1522,42 @@ int32_t heme_mac_clipboard_write_files(const uint8_t *name, size_t name_len,
     }
 }
 
+// The app the last detected copy came from. Main thread only.
+static NSString *heme_clip_source_id = nil;
+static NSString *heme_clip_source_name = nil;
+
+// Runs on the main thread only, so nothing here needs a lock.
 @interface HemeClipWatchCtx : NSObject
 @property (nonatomic, strong) NSPasteboard *pasteboard;
-@property (nonatomic, strong) dispatch_queue_t queue;
 @property (nonatomic, strong) dispatch_source_t timer;
+@property (nonatomic, strong) id observer;
+@property (nonatomic, strong) NSRunningApplication *front;
 @property (nonatomic, assign) NSInteger lastCount;
+@property (nonatomic, assign) bool wasSecure;
 @property (nonatomic, assign) int wrFd;
+- (void)check;
 @end
 
 @implementation HemeClipWatchCtx
+- (void)check {
+    // Secure entry may have ended just after the copy, so the previous check counts too.
+    bool secure = heme_clipboard_other_secure_input();
+    bool skip = secure || self.wasSecure;
+    self.wasSecure = secure;
+    NSInteger count = self.pasteboard.changeCount;
+    if (count == self.lastCount) {
+        return;
+    }
+    self.lastCount = count;
+    if (skip || self.wrFd < 0) {
+        return;
+    }
+    heme_clip_source_id = self.front.bundleIdentifier;
+    heme_clip_source_name = self.front.localizedName;
+    uint8_t byte = 1u;
+    ssize_t rc = write(self.wrFd, &byte, 1u);
+    (void)rc;
+}
 @end
 
 uint64_t heme_mac_clipboard_watch_start(const uint8_t *name, size_t name_len,
@@ -1542,50 +1570,39 @@ uint64_t heme_mac_clipboard_watch_start(const uint8_t *name, size_t name_len,
         }
         uint32_t interval = interval_ms == 0u ? 500u : interval_ms;
         if (interval < 100u) interval = 100u;
-        uint32_t leeway = leeway_ms;
         HemeClipWatchCtx *ctx = [[HemeClipWatchCtx alloc] init];
         ctx.pasteboard = pb;
         ctx.lastCount = pb.changeCount;
+        ctx.wasSecure = heme_clipboard_other_secure_input();
+        ctx.front = [[NSWorkspace sharedWorkspace] frontmostApplication];
         ctx.wrFd = wr_fd;
-        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
-            DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0
-        );
-        dispatch_queue_t queue = dispatch_queue_create("com.xchrisbailey.heme.clipboard", attr);
-        ctx.queue = queue;
-        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
         if (!timer) {
             return 0u;
         }
         ctx.timer = timer;
-        uint64_t interval_ns = (uint64_t)interval * 1000000ull;
-        uint64_t leeway_ns = (uint64_t)leeway * 1000000ull;
+        uint64_t interval_ns = (uint64_t)interval * NSEC_PER_MSEC;
         dispatch_source_set_timer(timer,
                                   dispatch_time(DISPATCH_TIME_NOW, (int64_t)interval_ns),
                                   interval_ns,
-                                  leeway_ns);
+                                  (uint64_t)leeway_ms * NSEC_PER_MSEC);
         __weak HemeClipWatchCtx *weak = ctx;
         dispatch_source_set_event_handler(timer, ^{
             @autoreleasepool {
-                HemeClipWatchCtx *strong = weak;
-                if (!strong) {
-                    return;
-                }
-                NSPasteboard *cur = strong.pasteboard;
-                if (!cur) {
-                    return;
-                }
-                NSInteger count = cur.changeCount;
-                if (count == strong.lastCount) {
-                    return;
-                }
-                strong.lastCount = count;
-                if (strong.wrFd >= 0) {
-                    uint8_t byte = 1u;
-                    ssize_t rc = write(strong.wrFd, &byte, 1u);
-                    (void)rc;
-                }
+                [weak check];
             }
         });
+        // People copy and then switch apps at once. Checking at the switch, before noting the new app, credits
+        // the copy to the app it was made in, which the list of ignored apps depends on.
+        ctx.observer = [[[NSWorkspace sharedWorkspace] notificationCenter]
+            addObserverForName:NSWorkspaceDidActivateApplicationNotification
+                        object:nil
+                         queue:nil
+                    usingBlock:^(NSNotification *note) {
+            HemeClipWatchCtx *strong = weak;
+            [strong check];
+            strong.front = note.userInfo[NSWorkspaceApplicationKey];
+        }];
         dispatch_resume(timer);
         return (uint64_t)(uintptr_t)(__bridge_retained void *)ctx;
     }
@@ -1598,18 +1615,14 @@ void heme_mac_clipboard_watch_stop(uint64_t handle) {
     @autoreleasepool {
         HemeClipWatchCtx *ctx =
             (__bridge_transfer HemeClipWatchCtx *)(void *)(uintptr_t)handle;
-        dispatch_source_t timer = ctx.timer;
-        if (timer) {
-            dispatch_source_set_event_handler(timer, ^{});
-            dispatch_source_cancel(timer);
-            ctx.timer = nil;
-        }
-        dispatch_queue_t queue = ctx.queue;
-        if (queue) {
-            dispatch_sync(queue, ^{});
-            ctx.queue = nil;
-        }
-        ctx.pasteboard = nil;
+        [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:ctx.observer];
+        ctx.observer = nil;
+        dispatch_source_cancel(ctx.timer);
+        ctx.timer = nil;
+        // A handler already queued must not write to a closed pipe.
+        ctx.wrFd = -1;
+        heme_clip_source_id = nil;
+        heme_clip_source_name = nil;
     }
 }
 
@@ -1629,23 +1642,15 @@ static int32_t heme_copy_ns_utf8(NSString *str, uint8_t *out_buf, size_t out_cap
     return (int32_t)len;
 }
 
-int32_t heme_mac_frontmost_bundle_id(uint8_t *out_buf, size_t out_cap) {
+int32_t heme_mac_clipboard_source_id(uint8_t *out_buf, size_t out_cap) {
     @autoreleasepool {
-        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
-        if (!front) {
-            return 0;
-        }
-        return heme_copy_ns_utf8(front.bundleIdentifier, out_buf, out_cap);
+        return heme_copy_ns_utf8(heme_clip_source_id, out_buf, out_cap);
     }
 }
 
-int32_t heme_mac_frontmost_app_name(uint8_t *out_buf, size_t out_cap) {
+int32_t heme_mac_clipboard_source_name(uint8_t *out_buf, size_t out_cap) {
     @autoreleasepool {
-        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
-        if (!front) {
-            return 0;
-        }
-        return heme_copy_ns_utf8(front.localizedName, out_buf, out_cap);
+        return heme_copy_ns_utf8(heme_clip_source_name, out_buf, out_cap);
     }
 }
 
@@ -1700,26 +1705,36 @@ static void heme_post_paste(void) {
 
 // frontmostApplication only updates while the main run loop runs, so this checks between turns of the loop
 // instead of sleeping. The first check also comes a moment later, once the panel has given up the keyboard.
-static void heme_paste_when_frontmost(pid_t target, uint32_t left_ms) {
+static uint64_t heme_paste_generation = 0;
+
+static void heme_paste_when_frontmost(pid_t target, uint32_t left_ms, uint64_t generation) {
     const uint32_t step_ms = 20u;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)step_ms * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (generation != heme_paste_generation) {
+            return;
+        }
         NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
         if (front && front.processIdentifier == target && !NSApp.keyWindow.visible) {
             heme_post_paste();
         } else if (left_ms > step_ms) {
-            heme_paste_when_frontmost(target, left_ms - step_ms);
+            heme_paste_when_frontmost(target, left_ms - step_ms, generation);
         }
     });
 }
 
+void heme_mac_paste_cancel(void) {
+    heme_paste_generation++;
+}
+
 int32_t heme_mac_paste_if_frontmost(int32_t target_pid, uint32_t timeout_ms) {
+    heme_mac_paste_cancel();
     if (target_pid <= 0) {
         return 0;
     }
     if (!AXIsProcessTrusted()) {
         return -1;
     }
-    heme_paste_when_frontmost((pid_t)target_pid, timeout_ms);
+    heme_paste_when_frontmost((pid_t)target_pid, timeout_ms, heme_paste_generation);
     return 1;
 }
 

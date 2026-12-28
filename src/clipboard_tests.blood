@@ -576,3 +576,45 @@ test "long keywords need every word of the query, not a fuzzy match" {
         assert ext_filter_score_long(hay.view_of(), needle.view_of(), true) is .Some(_) == found
     }
 }
+
+priv fn clip_test_chmod(mode: str, dir: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = [mode.clone(), dir.clone()]
+    let _ = std.sys.Process.run(cmd)?
+}
+
+test "clipboard keeps items it could not delete and removes interrupted writes" {
+    provide { std.sys.Host, MacPlatformFake(FakePlatformConfig {}) } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-clip-fail-")?
+        defer { tmp.close_quiet() }
+        let dir = clipboard_dir_for(tmp.path())
+        let store = ClipStore.new()
+        let big = "s"
+        for _ in 0..5000u64 { big.push("s") }
+        assert store.add_capture(dir, clip_cap_text(big), "app.a", "A", 100u64, 500u64, 30u64)
+        assert store.add_capture(dir, clip_cap_text("short"), "app.a", "A", 101u64, 500u64, 30u64)
+        let id = store.items[1u64].id.clone()
+        let content = clipboard_content_path(dir, store.items[1u64].content_file)
+        std.sys.write_text(join_path(dir, ".index.json.blood-tmp-1-2"), "copied text")?
+
+        // A folder that cannot be changed stands in for a full or failing disk.
+        clip_test_chmod("500", dir)?
+        assert !store.delete(dir, id)
+        assert store.unsaved
+        assert store.items.len() == 2u64
+        assert clip_entry_full_text(store.items[1u64], dir) == big
+        assert !store.clear(dir)
+        assert store.items.len() == 2u64
+        assert store.apply_limits(dir, 102u64, 1u64, 30u64)
+        assert clip_test_exists(content)
+        clip_test_chmod("700", dir)?
+
+        // The next open writes what is in memory, so the dropped item does not come back.
+        store.retry(dir)
+        assert !store.unsaved
+        assert !clip_test_exists(content)
+        assert ClipStore.load_from(dir, 103u64).items.len() == 1u64
+        assert store.clear(dir)
+        assert std.sys.Fs.list(dir)?.is_empty()
+    }
+}

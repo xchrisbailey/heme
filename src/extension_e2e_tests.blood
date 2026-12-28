@@ -112,9 +112,10 @@ priv layer E2ePlatform: MacPlatform, HostClipboard, E2eControl needs { HemeMacSy
     fn clipboard_write_files(_files: [str]) -> bool { false }
     fn clipboard_watch_start(_interval_ms: u32, _leeway_ms: u32, _wr_fd: i32) -> u64 { 0u64 }
     fn clipboard_watch_stop(_handle: u64) {}
-    fn frontmost_app_info() -> (str, str) { ("", "") }
+    fn clipboard_source_app() -> (str, str) { ("", "") }
     fn accessibility_trusted() -> bool { false }
     fn paste_if_frontmost(_pid: i32, _timeout_ms: u32) -> bool { false }
+    fn paste_cancel() {}
     fn exclude_from_backup(_path: str) -> bool { true }
 }
 

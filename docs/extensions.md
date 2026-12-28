@@ -90,7 +90,7 @@ Heme reads the direct child folders of the extensions folder. Folders whose name
 
 Every reply is an object with an optional `view` and optional `effects` (an array). `view` replaces the current view. Commands with `view = "none"` usually return only effects.
 
-- **List**: `type = "list"`, `items` (required), optional `placeholder` and `empty`. An item has `id` and `title`, plus optional `subtitle`, `icon`, `accessory`, `keywords` (array of strings) and `actions`. Item ids must be unique. Lists over 5,000 items are cut and marked truncated by Heme.
+- **List**: `type = "list"`, `items` (required), optional `placeholder` and `empty`. An item has `id` and `title`, plus optional `subtitle`, `icon`, `accessory`, `keywords` (array of strings) and `actions`. Item ids must be unique. Titles and keywords match fuzzily, except that a keyword over 256 bytes has to contain the words that were typed. Lists over 5,000 items are cut and marked truncated by Heme.
 - **Detail**: `type = "detail"`, `markdown` (required), optional `metadata` (`label`/`value` pairs) and `actions`. Italic Markdown is drawn upright, because Heme's UI library has no italic face yet.
 - **Form**: `type = "form"`, `id`, `fields` and `submit_title` (all required). Each field has `id`, `label` and `type`: `text`, `multiline`, `password`, `checkbox` or `select`. Optional fields are `value`, `placeholder`, `required` and `error`. A `select` needs a non-empty `options` list of `{value, title}` objects with unique values, and its `value` must be one of them. Checkbox values are booleans; other values are strings. Field ids must be unique. Submitting sends the field values as an object keyed by field id.
 

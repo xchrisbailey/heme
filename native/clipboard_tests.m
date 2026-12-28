@@ -211,6 +211,26 @@ static void test_private_types_are_not_read(void) {
     }
 }
 
+static void run_main_loop(double seconds) {
+    CFAbsoluteTime end = CFAbsoluteTimeGetCurrent() + seconds;
+    while (CFAbsoluteTimeGetCurrent() < end) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false);
+    }
+}
+
+static bool readable(int fd) {
+    fd_set set;
+    FD_ZERO(&set);
+    FD_SET(fd, &set);
+    struct timeval none = {0};
+    return select(fd + 1, &set, NULL, NULL, &none) > 0;
+}
+
+static bool take_byte(int fd) {
+    uint8_t byte = 0;
+    return readable(fd) && read(fd, &byte, 1) == 1;
+}
+
 static void test_watch_timer_and_paste_guards(void) {
     @autoreleasepool {
         int32_t rd = -1, wr = -1;
@@ -221,20 +241,52 @@ static void test_watch_timer_and_paste_guards(void) {
         const char *n = [name UTF8String];
         uint64_t watch = heme_mac_clipboard_watch_start((const uint8_t *)n, strlen(n), 100u, 10u, wr);
         CHECK(watch != 0u);
-        // No change yet, then write to the unique pasteboard and wait for one wake byte.
-        usleep(150000u);
+        run_main_loop(0.15);
+        CHECK(!readable(rd));
         CHECK(write_text_name(name, @"watch me") == 1);
-        fd_set rfds;
-        FD_ZERO(&rfds);
-        FD_SET(rd, &rfds);
-        struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
-        int ready = select(rd + 1, &rfds, NULL, NULL, &tv);
-        CHECK(ready > 0);
-        if (ready > 0) {
-            uint8_t b = 0;
-            CHECK(read(rd, &b, 1) == 1);
+        run_main_loop(1.0);
+        CHECK(take_byte(rd));
+
+        // A copy followed at once by an app switch is reported at the switch and credited to the first app.
+        uint8_t source[256];
+        NSNotificationCenter *center = [[NSWorkspace sharedWorkspace] notificationCenter];
+        NSRunningApplication *other = nil;
+        NSString *frontName = [[NSWorkspace sharedWorkspace] frontmostApplication].localizedName;
+        for (NSRunningApplication *app in [[NSWorkspace sharedWorkspace] runningApplications]) {
+            if (app.localizedName.length > 0 && ![app.localizedName isEqualToString:frontName]) other = app;
         }
+        CHECK(other != nil);
+        void (^activate)(void) = ^{
+            [center postNotificationName:NSWorkspaceDidActivateApplicationNotification
+                                  object:[NSWorkspace sharedWorkspace]
+                                userInfo:other ? @{ NSWorkspaceApplicationKey: other } : @{}];
+        };
+        int32_t before = heme_mac_clipboard_source_name(source, sizeof(source));
+        NSString *first = before > 0 ? [[NSString alloc] initWithBytes:source length:(NSUInteger)before encoding:NSUTF8StringEncoding] : nil;
+        CHECK(write_text_name(name, @"copied, then switched") == 1);
+        activate();
+        CHECK(take_byte(rd));
+        int32_t after = heme_mac_clipboard_source_name(source, sizeof(source));
+        NSString *second = after > 0 ? [[NSString alloc] initWithBytes:source length:(NSUInteger)after encoding:NSUTF8StringEncoding] : nil;
+        CHECK(first == second || [first isEqualToString:second]);
+        CHECK(write_text_name(name, @"copied in the second app") == 1);
+        activate();
+        CHECK(take_byte(rd));
+        after = heme_mac_clipboard_source_name(source, sizeof(source));
+        CHECK(after > 0 && [other.localizedName isEqualToString:[[NSString alloc] initWithBytes:source length:(NSUInteger)after encoding:NSUTF8StringEncoding]]);
+
+        // A copy made during secure entry is dropped even when secure entry ends before the next check.
+        heme_mac_clipboard_test_override_secure(1);
+        activate();
+        CHECK(write_text_name(name, @"secret") == 1);
+        heme_mac_clipboard_test_override_secure(0);
+        activate();
+        CHECK(!readable(rd));
         heme_mac_clipboard_watch_stop(watch);
+        CHECK(write_text_name(name, @"after stopping") == 1);
+        activate();
+        run_main_loop(0.3);
+        CHECK(!readable(rd));
         heme_mac_pipe_close(rd);
         heme_mac_pipe_close(wr);
         [pb releaseGlobally];

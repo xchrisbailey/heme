@@ -55,10 +55,11 @@ pub shareable extern service HemeMacSys {
     fn clipboard_write_files(name: [u8], paths_nul: [u8]) -> i32 = "heme_mac_clipboard_write_files"
     fn clipboard_watch_start(name: [u8], interval_ms: u32, leeway_ms: u32, wr_fd: i32) -> u64 = "heme_mac_clipboard_watch_start"
     fn clipboard_watch_stop(handle: u64) = "heme_mac_clipboard_watch_stop"
-    fn frontmost_bundle_id(mut out_buf: [u8]) -> i32 = "heme_mac_frontmost_bundle_id"
-    fn frontmost_app_name(mut out_buf: [u8]) -> i32 = "heme_mac_frontmost_app_name"
+    fn clipboard_source_id(mut out_buf: [u8]) -> i32 = "heme_mac_clipboard_source_id"
+    fn clipboard_source_name(mut out_buf: [u8]) -> i32 = "heme_mac_clipboard_source_name"
     fn accessibility_trusted() -> i32 = "heme_mac_accessibility_trusted"
     fn paste_if_frontmost(pid: i32, timeout_ms: u32) -> i32 = "heme_mac_paste_if_frontmost"
+    fn paste_cancel() = "heme_mac_paste_cancel"
     fn exclude_from_backup(path: [u8]) -> i32 = "heme_mac_exclude_from_backup"
 }
 
@@ -173,9 +174,10 @@ pub shareable service MacPlatform {
     fn clipboard_write_files(files: [str]) -> bool
     fn clipboard_watch_start(interval_ms: u32, leeway_ms: u32, wr_fd: i32) -> u64
     fn clipboard_watch_stop(handle: u64)
-    fn frontmost_app_info() -> (str, str)
+    fn clipboard_source_app() -> (str, str)
     fn accessibility_trusted() -> bool
     fn paste_if_frontmost(pid: i32, timeout_ms: u32) -> bool
+    fn paste_cancel()
     fn exclude_from_backup(path: str) -> bool
 }
 
@@ -218,7 +220,7 @@ priv fn clip_packed_len(ret: u64) -> u64 {
     ret & 0xffff_ffffu64
 }
 
-priv fn decode_frontmost_str(bytes: [u8], n: i32) -> str {
+priv fn decode_source_str(bytes: [u8], n: i32) -> str {
     if n <= 0i32 || n.to_u64() > bytes.len() {
         return ""
     }
@@ -254,6 +256,7 @@ priv fn live_clipboard_probe() -> ClipProbe needs { HemeMacSys } {
         skip: ClipSkip.from_code((packed & 0xffu64).to_u32())
         kind: ClipKind.from_code(((packed >> 8u64) & 0xffu64).to_u32())
         access: ClipAccess.from_code(((packed >> 16u64) & 0xffu64).to_u32())
+        secure: (packed >> 24u64) & 1u64 != 0u64
     }
 }
 
@@ -531,18 +534,21 @@ pub layer MacPlatformLive: MacPlatform needs { HemeMacSys } {
     fn clipboard_watch_stop(handle: u64) {
         HemeMacSys.clipboard_watch_stop(handle)
     }
-    fn frontmost_app_info() -> (str, str) {
+    fn clipboard_source_app() -> (str, str) {
         let id_buf: Vec<u8> = Vec.filled(512u64, 0u8)
-        let n1 = HemeMacSys.frontmost_bundle_id(mut id_buf.items.slice_mut(0u64, 512u64))
+        let n1 = HemeMacSys.clipboard_source_id(mut id_buf.items.slice_mut(0u64, 512u64))
         let name_buf: Vec<u8> = Vec.filled(512u64, 0u8)
-        let n2 = HemeMacSys.frontmost_app_name(mut name_buf.items.slice_mut(0u64, 512u64))
-        (decode_frontmost_str(id_buf.view_of(), n1), decode_frontmost_str(name_buf.view_of(), n2))
+        let n2 = HemeMacSys.clipboard_source_name(mut name_buf.items.slice_mut(0u64, 512u64))
+        (decode_source_str(id_buf.view_of(), n1), decode_source_str(name_buf.view_of(), n2))
     }
     fn accessibility_trusted() -> bool {
         HemeMacSys.accessibility_trusted() != 0
     }
     fn paste_if_frontmost(pid: i32, timeout_ms: u32) -> bool {
         HemeMacSys.paste_if_frontmost(pid, timeout_ms) > 0
+    }
+    fn paste_cancel() {
+        HemeMacSys.paste_cancel()
     }
     fn exclude_from_backup(path: str) -> bool {
         let pb = std.bytes.of_str(path)
@@ -687,6 +693,7 @@ pub layer MacPlatformFake(move cfg: FakePlatformConfig): MacPlatform {
             skip: cfg.clipboard.probe_skip
             kind: cfg.clipboard.probe_kind
             access: cfg.clipboard.access
+            secure: cfg.clipboard.probe_skip is .SecureInput
         }
     }
     fn clipboard_capture() -> ClipCapture {
@@ -744,10 +751,11 @@ pub layer MacPlatformFake(move cfg: FakePlatformConfig): MacPlatform {
             })
         }
     }
-    fn frontmost_app_info() -> (str, str) {
+    fn clipboard_source_app() -> (str, str) {
         (cfg.clipboard.frontmost_bundle_id.clone(), cfg.clipboard.frontmost_app_name.clone())
     }
     fn accessibility_trusted() -> bool { cfg.clipboard.trusted }
+    fn paste_cancel() {}
     fn paste_if_frontmost(pid: i32, timeout_ms: u32) -> bool {
         if cfg.clipboard_log != 0u64 {
             std.hot.with_box_mut<FakeClipboardLog, ()>(cfg.clipboard_log, |mut log| {

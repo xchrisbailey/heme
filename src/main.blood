@@ -143,6 +143,8 @@ pub fn execute_extension_action(
 } {
     match move act {
         .ShowPanel => {
+            // A paste still waiting for the previous app must not go off after the user came back.
+            MacPlatform.paste_cancel()
             let h = compute_panel_height(app.state)
             sync_scene_resize(mut app, mut sh, mut w, h)
             position_panel_on_active_display(mut sh, PANEL_WIDTH_PT, h)

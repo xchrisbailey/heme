@@ -91,6 +91,7 @@ pub struct ClipProbe {
     pub skip: ClipSkip
     pub kind: ClipKind
     pub access: ClipAccess
+    pub secure: bool = false
 }
 
 pub struct ClipCapture {
@@ -152,6 +153,8 @@ priv struct ClipIndexFile {
 
 pub struct ClipStore {
     pub items: Vec<ClipEntry>
+    /// The files on disk do not match `items` because a write or removal failed.
+    pub unsaved: bool = false
 }
 
 pub fn ClipStore.new() -> ClipStore {
@@ -246,7 +249,8 @@ priv fn clip_cleanup_orphans(dir: str, store: ClipStore) -> bool needs { std.sys
     let ok = true
     for entry in entries {
         let name = entry.name
-        let content = name.ends_with(".txt") || name.ends_with(".png")
+        // An interrupted write leaves its temporary file behind.
+        let content = name.ends_with(".txt") || name.ends_with(".png") || std.text.contains(name, ".blood-tmp-")
         if !content && !name.starts_with("index.json.corrupt") { continue }
         let referenced = for i in 0..store.items.len() {
             if store.items[i].content_file == name { break true }
@@ -310,6 +314,27 @@ pub fn ClipStore.save_to(store: ClipStore, dir: str) -> bool needs { std.sys.Fs 
     }
     let encoded = std.json.encode(ClipIndexFile { version: CLIP_INDEX_VERSION, items: move items })
     clip_write_text(clipboard_index_path(dir), encoded)
+}
+
+/// Writes the index, and only then removes the files of `removed`, so a failed write never leaves an index
+/// that lists items whose files are gone.
+priv fn ClipStore.commit(mut store: ClipStore, dir: str, move removed: Vec<ClipEntry>) -> bool needs { std.sys.Fs } {
+    let saved = store.save_to(dir)
+    store.unsaved = !saved
+    if saved {
+        for entry in removed { clip_remove_content(dir, entry) }
+    }
+    saved
+}
+
+/// Tries again after a failed write.
+pub fn ClipStore.retry(mut store: ClipStore, dir: str) needs { std.sys.Fs } {
+    if !store.unsaved { return }
+    if store.items.is_empty() {
+        let _ = store.clear(dir)
+    } else if store.commit(dir, []) {
+        store.unsaved = !clip_cleanup_orphans(dir, store)
+    }
 }
 
 pub fn clip_normalize_text(text: str) -> str {
@@ -450,7 +475,16 @@ priv fn clip_insert_at(mut store: ClipStore, at: u64, move entry: ClipEntry) {
     } catch { std.NotFound { .. } => false }
 }
 
+/// Drops expired and surplus items and saves. Returns whether anything was dropped.
 pub fn ClipStore.apply_limits(mut store: ClipStore, dir: str, now_s: u64, max_items: u64, max_days: u64) -> bool needs { std.sys.Fs } {
+    let removed = store.take_surplus(now_s, max_items, max_days)
+    if removed.is_empty() { return false }
+    let _ = store.commit(dir, move removed)
+    true
+}
+
+priv fn ClipStore.take_surplus(mut store: ClipStore, now_s: u64, max_items: u64, max_days: u64) -> Vec<ClipEntry> {
+    let gone: Vec<ClipEntry> = []
     let max_age = max_days * 86400u64
     let needs_expire = for i in 0..store.items.len() {
         let entry = store.items[i]
@@ -464,14 +498,14 @@ pub fn ClipStore.apply_limits(mut store: ClipStore, dir: str, now_s: u64, max_it
     let limit = clip_pinned_count(store) + max_items
     let needs_trim = max_items > 0u64 && store.items.len() > limit
     if !needs_expire && !needs_trim {
-        return false
+        return move gone
     }
     let keep: Vec<ClipEntry> = Vec.with_capacity(store.items.len())
     for i in 0..store.items.len() {
         let entry = store.items[i].clone()
         let expired = !entry.pinned && max_days > 0u64 && now_s > entry.created_s && now_s - entry.created_s > max_age
         if expired {
-            clip_remove_content(dir, entry)
+            gone.push(move entry)
         } else {
             keep.push(move entry)
         }
@@ -481,9 +515,9 @@ pub fn ClipStore.apply_limits(mut store: ClipStore, dir: str, now_s: u64, max_it
         let n = store.items.len()
         if n == 0u64 || store.items[n - 1u64].pinned { break }
         let removed = try { store.items.pop()? } catch { std.NotFound { .. } => break }
-        clip_remove_content(dir, removed)
+        gone.push(move removed)
     }
-    true
+    move gone
 }
 
 pub fn ClipStore.add_capture(
@@ -561,8 +595,8 @@ pub fn ClipStore.add_capture(
         entry.created_s = now_s
         let at = if entry.pinned { 0u64 } else { clip_pinned_count(store) }
         clip_insert_at(mut store, at, move entry)
-        let _ = store.apply_limits(dir, now_s, max_items, max_days)
-        let _ = store.save_to(dir)
+        let removed = store.take_surplus(now_s, max_items, max_days)
+        let _ = store.commit(dir, move removed)
         return true
     }
     let id = "c${now_s}_${fp}"
@@ -570,11 +604,17 @@ pub fn ClipStore.add_capture(
     if write_png {
         content_name = "${id}.png"
         if !clip_ensure_dir(dir) { return false }
-        if !clip_write_bytes(clipboard_content_path(dir, content_name), move content_png) { return false }
+        if !clip_write_bytes(clipboard_content_path(dir, content_name), move content_png) {
+            store.unsaved = true
+            return true
+        }
     } else if write_txt {
         content_name = "${id}.txt"
         if !clip_ensure_dir(dir) { return false }
-        if !clip_write_text(clipboard_content_path(dir, content_name), content_text) { return false }
+        if !clip_write_text(clipboard_content_path(dir, content_name), content_text) {
+            store.unsaved = true
+            return true
+        }
     }
     let stored_text = clip_cut_text(text, CLIP_INLINE_TEXT_MAX)
     let entry = ClipEntry {
@@ -594,8 +634,8 @@ pub fn ClipStore.add_capture(
     }
     let at = clip_pinned_count(store)
     clip_insert_at(mut store, at, move entry)
-    let _ = store.apply_limits(dir, now_s, max_items, max_days)
-    let _ = store.save_to(dir)
+    let removed = store.take_surplus(now_s, max_items, max_days)
+    let _ = store.commit(dir, move removed)
     true
 }
 
@@ -612,7 +652,7 @@ pub fn ClipStore.set_pinned(mut store: ClipStore, dir: str, id: str, pinned: boo
     entry.pinned = pinned
     let at = if pinned { 0u64 } else { clip_pinned_count(store) }
     clip_insert_at(mut store, at, move entry)
-    store.save_to(dir)
+    store.commit(dir, [])
 }
 
 pub fn ClipStore.delete(mut store: ClipStore, dir: str, id: str) -> bool needs { std.sys.Fs } {
@@ -625,18 +665,25 @@ pub fn ClipStore.delete(mut store: ClipStore, dir: str, id: str) -> bool needs {
     }
     let .Some(ix) = ix_opt else { return false }
     let entry = try { store.items.remove(ix)? } catch { std.NotFound { .. } => return false }
-    clip_remove_content(dir, entry)
-    store.save_to(dir)
+    let removed: Vec<ClipEntry> = [entry.clone()]
+    if store.commit(dir, move removed) { return true }
+    // Still on disk, so it stays in the list where it can be deleted again.
+    clip_insert_at(mut store, ix, move entry)
+    false
 }
 
 /// Forgets everything and removes every file holding copied content, including ones an unreadable index
 /// left behind. Returns false when a file could not be removed.
 pub fn ClipStore.clear(mut store: ClipStore, dir: str) -> bool needs { std.sys.Fs } {
-    store.items = []
     let index_path = clipboard_index_path(dir)
     let gone = !clip_fs_exists(index_path)
         || try { std.sys.Fs.remove(index_path)?; true } catch { std.sys.IoError { .. } => false }
-    clip_cleanup_orphans(dir, store) && gone
+    if gone {
+        store.items = []
+        gone = clip_cleanup_orphans(dir, store)
+    }
+    store.unsaved = !gone
+    gone
 }
 
 pub fn ClipStore.find(store: ClipStore, id: str) -> Option<ClipEntry> {
@@ -820,7 +867,7 @@ pub fn clip_build_view(
     if !enabled {
         let actions: Vec<ExtAction> = []
         actions.push(clip_action(CLIP_ACTION_TURN_ON, "Turn On Clipboard History"))
-        if store.items.len() > 0u64 {
+        if store.items.len() > 0u64 || store.unsaved {
             actions.push(clip_action(CLIP_ACTION_CLEAR, "Clear History"))
         }
         if access is .AlwaysDeny {
@@ -836,7 +883,7 @@ pub fn clip_build_view(
         let actions: Vec<ExtAction> = []
         actions.push(clip_action(CLIP_ACTION_OPEN_PASTE_PRIVACY, "Open Privacy & Security"))
         actions.push(clip_action(CLIP_ACTION_TURN_OFF, "Turn Off"))
-        if store.items.len() > 0u64 {
+        if store.items.len() > 0u64 || store.unsaved {
             actions.push(clip_action(CLIP_ACTION_CLEAR, "Clear History"))
         }
         return .Detail {
@@ -846,7 +893,14 @@ pub fn clip_build_view(
         }
     }
     if store.items.is_empty() {
-        let actions: Vec<ExtAction> = [clip_action(CLIP_ACTION_TURN_OFF, "Turn Off")]
+        let actions: Vec<ExtAction> = []
+        if access is .Ask {
+            actions.push(clip_action(CLIP_ACTION_OPEN_PASTE_PRIVACY, "Open Privacy & Security"))
+        }
+        actions.push(clip_action(CLIP_ACTION_TURN_OFF, "Turn Off"))
+        if store.unsaved {
+            actions.push(clip_action(CLIP_ACTION_CLEAR, "Clear History"))
+        }
         return .Detail {
             markdown: clip_empty_markdown()
             metadata: clip_detail_meta(store)

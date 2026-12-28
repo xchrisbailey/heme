@@ -110,11 +110,13 @@ uint64_t heme_mac_clipboard_watch_start(const uint8_t *name, size_t name_len,
                                         uint32_t interval_ms, uint32_t leeway_ms,
                                         int32_t wr_fd);
 void     heme_mac_clipboard_watch_stop(uint64_t handle);
-int32_t  heme_mac_frontmost_bundle_id(uint8_t *out_buf, size_t out_cap);
-int32_t  heme_mac_frontmost_app_name(uint8_t *out_buf, size_t out_cap);
+// The app the watcher's last reported copy came from.
+int32_t  heme_mac_clipboard_source_id(uint8_t *out_buf, size_t out_cap);
+int32_t  heme_mac_clipboard_source_name(uint8_t *out_buf, size_t out_cap);
 int32_t  heme_mac_accessibility_trusted(void);
 // Returns 1 once scheduled. Command-V is posted later, and only if the target app is in front by then.
 int32_t  heme_mac_paste_if_frontmost(int32_t target_pid, uint32_t timeout_ms);
+void     heme_mac_paste_cancel(void);
 int32_t  heme_mac_exclude_from_backup(const uint8_t *path, size_t path_len);
 #ifdef HEME_CLIPBOARD_TESTS
 void     heme_mac_clipboard_test_override_secure(int32_t value);
