@@ -190,7 +190,7 @@ pub fn palette_for(id: ThemeId, base: ui.tokens.Theme) -> HemePalette {
             row_selected_text: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
         }
         .NeonRonin => HemePalette {
-            panel_bg: ui.Color.srgb(18u8, 9u8, 52u8, 0.80)
+            panel_bg: ui.Color.srgb(18u8, 9u8, 52u8, 0.90)
             panel_border: ui.Color.srgb(169u8, 75u8, 255u8, 1.0)
             divider: ui.Color.srgb(140u8, 110u8, 255u8, 0.30)
             text_primary: ui.Color.srgb(247u8, 240u8, 255u8, 1.0)

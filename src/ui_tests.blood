@@ -309,6 +309,43 @@ test "headless UI warm search frame rebuilds with zero heap allocations" {
     assert shell.presented >= 6u64
 }
 
+test "warm search frames allocate nothing for every theme and keep row 0 inside the viewport" {
+    let modes: Vec<ThemeMode> = [.Dark, .Light, .BloodRush, .NeonRonin, .SpiritGrove, .PixelDungeon]
+    for mode in modes {
+        let app = build_ui_test_app()
+        let id = ThemeId.of(mode)
+        app.state.config.theme = mode
+        app.state.effective_theme = resolve_theme(mode, true)
+        app.art = ThemeArt.none(id)
+        let _ = app.state.reduce(.QueryChanged("s"), app.index, mut app.ranker, mut app.frecency, app.now_s)
+        assert app.state.results.len() >= 2u64
+
+        let h = compute_panel_height(app.state)
+        let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+        let shell = ui.FakeShell {}
+        let outline = ui.OutlineText {}
+
+        let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+        w.invalidate()
+        let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+        warm_frame_step_zero_alloc(app, mut w, mut shell, outline)
+        assert shell.presented >= 3u64
+        assert w.slab.shown.find(ui.key("root").child("search_bar")).is_some()
+        assert w.slab.shown.find(ui.key("root").child("results")).is_some()
+        assert w.slab.shown.find(ui.key("root").child("footer")).is_some()
+
+        let row0_id = ui.key("root").child("results").index(0u64)
+        let .Some(row0_ix) = w.slab.shown.find(row0_id) else {
+            assert false
+            return
+        }
+        let row0_rect = w.slab.shown.laid[row0_ix]
+        assert row0_rect.h >= 40.0
+        assert row0_rect.y >= 0.0
+        assert row0_rect.y + row0_rect.h <= w.slab.v.vh
+    }
+}
+
 priv fn apply_test_actions(
     move actions: Vec<LauncherAction>,
     mut app: LauncherApp,
@@ -596,4 +633,52 @@ test "settings content stays above the footer for glass and a custom theme with 
     assert note.y + note.h <= body2.y + body2.h + 0.5
     assert note.y + note.h <= footer2.y + 0.5
     assert note.h > 0.0
+}
+
+priv fn click_center(
+    id: ui.Id,
+    mut app: LauncherApp,
+    mut w: ui.Scene<LauncherMsg>,
+    mut shell: ui.FakeShell,
+    outline: ui.OutlineText,
+) -> bool {
+    let .Some(ix) = w.slab.shown.find(id) else { return false }
+    let r = w.slab.shown.laid[ix]
+    let x = r.x + r.w * 0.5
+    let y = r.y + r.h * 0.5
+    w.input_with(mut app, ui.Input.Move { x, y }, draw_launcher, on_launcher_msg)
+    w.input_with(mut app, ui.Input.Down { x, y }, draw_launcher, on_launcher_msg)
+    w.input_with(mut app, ui.Input.Up { x, y }, draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    true
+}
+
+test "theme art never swallows clicks on rows or the settings button" {
+    let modes: Vec<ThemeMode> = [.Dark, .BloodRush, .NeonRonin, .SpiritGrove, .PixelDungeon]
+    // An unbound external slot draws nothing but still lays out every art node.
+    let .Some(slot) = ui.ExternalSlot.new(1u32) else { assert false; return }
+    let img = ui.ImageId.external(slot)
+    for mode in modes {
+        let app = build_ui_test_app()
+        app.state.config.theme = mode
+        app.state.effective_theme = resolve_theme(mode, true)
+        let id = ThemeId.of(mode)
+        app.art = ThemeArt { id, backdrop: img, hero: img, footer: img, row: img, font_ok: false }
+        let _ = app.state.reduce(.QueryChanged("s"), app.index, mut app.ranker, mut app.frecency, app.now_s)
+        let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, compute_panel_height(app.state))
+        let shell = ui.FakeShell {}
+        let outline = ui.OutlineText {}
+        let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+
+        // Row 0 is selected, so it is the one with art behind its content.
+        let row0 = ui.key("root").child("results").index(0u64)
+        assert click_center(row0, mut app, mut w, mut shell, outline)
+        let acts = std.mem.take(mut app.pending_actions)
+        assert acts.len() == 3u64
+        assert acts[0] is .LaunchApp { .. }
+
+        let settings = ui.key("root").child("footer").child("settings_btn")
+        assert click_center(settings, mut app, mut w, mut shell, outline)
+        assert app.state.mode is .Settings { .. }
+    }
 }
