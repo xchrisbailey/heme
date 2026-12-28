@@ -1,0 +1,289 @@
+---
+title: "Heme — A dead-fast macOS launcher"
+summary: "Native Liquid Glass macOS application launcher written in Blood. Sub-microsecond fuzzy search, zero idle CPU, and scriptable extensions."
+body_class: "surface-paper"
+---
+{{#partial src="nav"}}
+
+<section class="hero">
+  <div class="hero-inner">
+    <div class="hero-copy">
+      <div class="pill-badge">
+        <span class="spark-icon"><rubric:inline src="icons/erythro-spark.svg" /></span>
+        <span>macOS 15+ · Apple Silicon · Written in Blood</span>
+      </div>
+
+      <div class="hero-mascot-row">
+        <button type="button" class="mascot-button" data-mascot-dash aria-label="Make Erythro-Dash zoom">
+          <rubric:image src="img/erythro-dash.png" widths="256,512" sizes="78px" loading="eager" alt="Erythro-Dash, Heme's grinning red blood cell mascot with a glowing halo and speed flames" />
+        </button>
+        <div class="mascot-caption">
+          <span class="mascot-name">Meet Erythro-Dash</span>
+          <span class="mascot-quip" data-mascot-quip>Click him for a speed burst</span>
+        </div>
+      </div>
+
+      <h1 class="hero-title">Apps open in a <span class="accent">heartbeat.</span></h1>
+      <p class="hero-lead">A native Liquid Glass launcher written in Blood. Fuzzy search ranks 250 apps in about a microsecond, idle CPU stays at zero, and scriptable extensions fit in a single folder.</p>
+
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="{{ $data.release.dmg_url }}">Download v{{ $data.release.version }} (.dmg)</a>
+        <a class="btn btn-secondary" href="{{ $site.base_path }}/docs/">Read the Handbook &rarr;</a>
+      </div>
+      <p class="hero-meta">Developer ID signed &amp; notarized · Auto-updates via bsparkle</p>
+    </div>
+
+    <div class="launcher-stage" data-launcher>
+      <div class="launcher-panel" role="region" aria-label="Interactive Heme launcher demo">
+        <div class="launcher-search-row">
+          <span class="launcher-glyph" aria-hidden="true"><rubric:inline src="icons/erythro-mark.svg" /></span>
+          <input
+            type="text"
+            class="launcher-input"
+            data-launcher-input
+            placeholder="Search apps, bm, gh, or unit 10 km to mi..."
+            aria-label="Try searching apps or extensions"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <span class="launcher-kbd">⌥ Space</span>
+        </div>
+        <ul class="launcher-results" data-launcher-results role="listbox" aria-label="Demo results"></ul>
+        <div class="launcher-toast" data-launcher-toast hidden role="status" aria-live="polite"></div>
+        <div class="launcher-footer">
+          <span data-launcher-hint>↑↓ Move · ↵ Launch · Esc Clear</span>
+          <span>Try typing!</span>
+        </div>
+      </div>
+
+      <div class="launcher-chips" aria-label="Demo queries">
+        <span class="launcher-chips-label">Try:</span>
+        <button type="button" class="demo-chip" data-demo-query="vsc">vsc</button>
+        <button type="button" class="demo-chip" data-demo-query="saf">saf</button>
+        <button type="button" class="demo-chip" data-demo-query="bm ">bm </button>
+        <button type="button" class="demo-chip" data-demo-query="unit 10 km to mi">unit 10 km to mi</button>
+        <button type="button" class="demo-chip" data-demo-query="dash">dash</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="stat-strip" aria-label="Key metrics">
+  <div class="stat-strip-inner">
+    <div class="stat-cell">
+      <div class="stat-value"><span class="accent">~1 µs</span></div>
+      <div class="stat-label">Median ranker · 250 apps</div>
+    </div>
+    <div class="stat-cell">
+      <div class="stat-value">0%</div>
+      <div class="stat-label">Idle CPU · FSEventStream</div>
+    </div>
+    <div class="stat-cell">
+      <div class="stat-value">3</div>
+      <div class="stat-label">Extension runtimes</div>
+    </div>
+    <div class="stat-cell">
+      <div class="stat-value">0</div>
+      <div class="stat-label">Electron or Node deps</div>
+    </div>
+  </div>
+</section>
+
+<section id="features" class="section">
+  <div class="section-inner">
+    <div class="section-head">
+      <div class="eyebrow"><span class="spark-icon"><rubric:inline src="icons/erythro-spark.svg" /></span>Why Heme</div>
+      <h2>Small, native, and unreasonably quick.</h2>
+      <p>No web view, no background daemon farm, no waiting around for a search box to wake up. Erythro-Dash keeps the whole loop tight and calm.</p>
+    </div>
+
+    <div class="feature-grid">
+      <article class="feature-cell">
+        <span class="feature-num">01</span>
+        <h3>Liquid Glass Overlay</h3>
+        <p>Non-activating borderless <code>FloatingPanel</code> over any Space, including fullscreen apps, built on <code>NSGlassEffectView</code> and <code>NSVisualEffectView</code>.</p>
+      </article>
+      <article class="feature-cell">
+        <span class="feature-num">02</span>
+        <h3>Sub-Microsecond Ranking</h3>
+        <p>Warm, zero-alloc-per-candidate fuzzy and acronym matching backed by <code>pkg/fuzzy</code>, blended with recency-weighted frecency.</p>
+      </article>
+      <article class="feature-cell">
+        <span class="feature-num">03</span>
+        <h3>Metal Icon Atlas</h3>
+        <p>App icons prewarm directly into Blood's GPU icon atlas on startup and evict on updates—<code>.icns</code> and Asset Catalog icons never hitch.</p>
+      </article>
+      <article class="feature-cell">
+        <span class="feature-num">04</span>
+        <h3>Live Directory Watching</h3>
+        <p>An <code>FSEventStream</code> self-pipe wakes the loop only when apps are installed, updated, or deleted, keeping idle CPU near zero.</p>
+      </article>
+      <article class="feature-cell">
+        <span class="feature-num">05</span>
+        <h3>Verified bsparkle Updates</h3>
+        <p>Pure-Blood HTTPS updater verified with Ed25519 manifests, streaming SHA-256, and <code>SecStaticCode</code> Team ID checks, plus atomic APFS swaps.</p>
+      </article>
+      <article class="feature-cell">
+        <span class="feature-num">06</span>
+        <h3>Quiet Accessory Process</h3>
+        <p>Runs with <code>LSUIElement = true</code> (no Dock icon), an optional Erythro-Dash menu bar glyph, direct <code>NSWorkspace</code> launches, and launch-at-login.</p>
+      </article>
+    </div>
+  </div>
+</section>
+
+<section id="extensions" class="section section-tint">
+  <div class="section-inner">
+    <div class="ext-split">
+      <div>
+        <div class="ext-sticker" aria-hidden="true">
+          <rubric:inline src="icons/erythro-dash-sticker.svg" />
+        </div>
+        <div class="eyebrow"><span class="spark-icon"><rubric:inline src="icons/erythro-spark.svg" /></span>Extensions</div>
+        <h2>Drop in a folder. Ship a command.</h2>
+        <p class="ext-split-lead">Extensions speak JSON-RPC 2.0 over stdin and stdout. You return data—lists, Markdown detail pages, or forms—and Heme draws them natively in Liquid Glass.</p>
+
+        <div class="runtime-pills">
+          <span class="runtime-pill is-lua">Built-in Lua 5.1</span>
+          <span class="runtime-pill is-ts">TypeScript (Bun / Node / Deno)</span>
+          <span class="runtime-pill">Native Executables</span>
+        </div>
+
+        <a class="btn btn-primary" href="{{ $site.base_path }}/docs/extensions/">Build your first extension &rarr;</a>
+      </div>
+
+      <div class="code-card" data-code-tabs>
+        <div class="code-card-head">
+          <div class="code-tabs" role="tablist" aria-label="Extension code examples">
+            <button type="button" class="code-tab is-active" role="tab" aria-selected="true" data-tab="lua">main.lua</button>
+            <button type="button" class="code-tab" role="tab" aria-selected="false" data-tab="ts">main.ts</button>
+            <button type="button" class="code-tab" role="tab" aria-selected="false" data-tab="toml">extension.toml</button>
+          </div>
+          <button type="button" class="copy-btn" data-tab-copy data-label="Copy">Copy</button>
+        </div>
+
+        <pre class="code-panel" data-panel="lua"><code><span class="tok-keyword">function</span> <span class="tok-function">open</span>(command, query)
+  <span class="tok-keyword">return</span> {
+    view = {
+      type = <span class="tok-string">"list"</span>,
+      placeholder = <span class="tok-string">"Say hello"</span>,
+      items = {
+        {
+          id = <span class="tok-string">"hello"</span>,
+          title = <span class="tok-string">"Hello from Lua"</span>,
+          accessory = <span class="tok-string">"Copy"</span>,
+          actions = { { id = <span class="tok-string">"copy"</span>, title = <span class="tok-string">"Copy greeting"</span> } },
+        },
+      },
+    },
+  }
+<span class="tok-keyword">end</span>
+
+<span class="tok-keyword">function</span> <span class="tok-function">action</span>(command, act, item)
+  <span class="tok-keyword">return</span> {
+    effects = {
+      { type = <span class="tok-string">"copy"</span>, text = <span class="tok-string">"Hello, "</span> .. <span class="tok-function">tostring</span>(item) },
+      { type = <span class="tok-string">"toast"</span>, message = <span class="tok-string">"Copied!"</span>, tone = <span class="tok-string">"success"</span> },
+    },
+  }
+<span class="tok-keyword">end</span></code></pre>
+
+        <pre class="code-panel" data-panel="ts" hidden><code><span class="tok-keyword">import</span> { serve } <span class="tok-keyword">from</span> <span class="tok-string">"./heme.ts"</span>;
+
+<span class="tok-function">serve</span>({
+  <span class="tok-keyword">async</span> <span class="tok-function">query</span>({ text }, { signal, settings }) {
+    <span class="tok-keyword">const</span> base = <span class="tok-keyword">typeof</span> settings.api_url === <span class="tok-string">"string"</span>
+      ? settings.api_url
+      : <span class="tok-string">"https://api.github.com"</span>;
+    <span class="tok-keyword">const</span> res = <span class="tok-keyword">await</span> <span class="tok-function">fetch</span>(
+      <span class="tok-string">`${base}/search/repositories?q=${encodeURIComponent(text)}`</span>,
+      { signal },
+    );
+    <span class="tok-keyword">const</span> data = <span class="tok-keyword">await</span> res.<span class="tok-function">json</span>();
+    <span class="tok-keyword">return</span> {
+      view: {
+        type: <span class="tok-string">"list"</span>,
+        items: (data.items ?? []).<span class="tok-function">map</span>((r) =&gt; ({
+          id: <span class="tok-function">String</span>(r.id),
+          title: r.full_name,
+          subtitle: r.description ?? <span class="tok-string">""</span>,
+          actions: [{ id: <span class="tok-string">"open"</span>, title: <span class="tok-string">"Open"</span>, effects: [{ type: <span class="tok-string">"open"</span>, target: r.html_url }] }],
+        })),
+      },
+    };
+  },
+});</code></pre>
+
+        <pre class="code-panel" data-panel="toml" hidden><code><span class="tok-property">api</span> = <span class="tok-number">1</span>
+<span class="tok-property">id</span> = <span class="tok-string">"hello"</span>
+<span class="tok-property">name</span> = <span class="tok-string">"Hello"</span>
+<span class="tok-property">description</span> = <span class="tok-string">"A first Lua extension"</span>
+<span class="tok-property">icon</span> = <span class="tok-string">"bolt"</span>
+<span class="tok-property">runtime</span> = <span class="tok-string">"lua"</span>
+<span class="tok-property">entry</span> = <span class="tok-string">"main.lua"</span>
+
+<span class="tok-keyword">[[commands]]</span>
+<span class="tok-property">id</span> = <span class="tok-string">"hello"</span>
+<span class="tok-property">title</span> = <span class="tok-string">"Say Hello"</span>
+<span class="tok-property">keyword</span> = <span class="tok-string">"hi"</span></code></pre>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="install" class="section">
+  <div class="section-inner">
+    <div class="install-split">
+      <div class="install-card">
+        <h3>Install Heme</h3>
+        <p>Requires macOS 15+ on Apple Silicon. Signed, notarized, and ready for auto-updates.</p>
+
+        <div class="install-step">
+          <div class="install-step-label">Direct Download</div>
+          <a class="btn btn-primary" href="{{ $data.release.dmg_url }}">Download Heme-{{ $data.release.version }}-arm64.dmg</a>
+          <p class="snippet-note">Or browse all assets on <a href="{{ $data.release.releases_url }}" rel="noopener">GitHub Releases</a>.</p>
+        </div>
+
+        <div class="install-step">
+          <div class="install-step-label">Build from Source (Blood 0.0.25)</div>
+          <div class="snippet-bar">
+            <code>git clone https://github.com/xchrisbailey/heme &amp;&amp; cd heme &amp;&amp; ./scripts/build-app.sh</code>
+            <button type="button" class="copy-btn" data-copy="git clone https://github.com/xchrisbailey/heme && cd heme && ./scripts/build-app.sh" data-label="Copy">Copy</button>
+          </div>
+          <p class="snippet-note">A ready-to-publish Homebrew Cask template lives at <code>packaging/Casks/heme.rb</code>.</p>
+        </div>
+      </div>
+
+      <div class="install-card">
+        <h3>Muscle-Memory Shortcuts</h3>
+        <p>Every keystroke stays on the home row. Rebind the summon hotkey anytime in Settings.</p>
+        <div class="shortcut-grid">
+          <div class="shortcut-row"><span class="shortcut-action">Summon / dismiss</span><kbd>⌥ Space</kbd></div>
+          <div class="shortcut-row"><span class="shortcut-action">Next / prev result</span><span><kbd>↓</kbd> <kbd>↑</kbd></span></div>
+          <div class="shortcut-row"><span class="shortcut-action">Launch selected</span><kbd>↵</kbd></div>
+          <div class="shortcut-row"><span class="shortcut-action">Reveal in Finder</span><kbd>⌘↵</kbd></div>
+          <div class="shortcut-row"><span class="shortcut-action">Quick launch #1–9</span><span><kbd>⌘1</kbd>–<kbd>⌘9</kbd></span></div>
+          <div class="shortcut-row"><span class="shortcut-action">Inline Settings</span><kbd>⌘,</kbd></div>
+          <div class="shortcut-row"><span class="shortcut-action">Clear / dismiss</span><kbd>Esc</kbd></div>
+          <div class="shortcut-row"><span class="shortcut-action">Quit Heme</span><kbd>⌘Q</kbd></div>
+        </div>
+        <p class="snippet-note" style="margin-top: 1rem !important;">Inside extensions, press <kbd>⌘K</kbd> for the action menu and <kbd>⌘↵</kbd> for the secondary action.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="cta-strip">
+  <div class="cta-strip-inner">
+    <div>
+      <h2>Dive into the Handbook.</h2>
+      <p>Learn config tuning, frecency scoring, and how to build Lua, TypeScript, or compiled Blood extensions from scratch.</p>
+    </div>
+    <div class="hero-actions">
+      <a class="btn btn-primary" href="{{ $site.base_path }}/docs/">Open Handbook &rarr;</a>
+      <a class="btn btn-secondary" href="{{ $site.base_path }}/docs/protocol/">Protocol v1 Spec</a>
+    </div>
+  </div>
+</section>
+
+{{#partial src="footer"}}
