@@ -137,10 +137,7 @@ pub fn execute_extension_action(
             focus_search_field(mut app, mut sh, mut w)
             .None
         }
-        .Quit => {
-            host.shutdown()
-            .None
-        }
+        .Quit => .Some(.Quit)
         .SendExtRequest { token, ext_id, req } => {
             host.submit(token, ext_id, move req)
             .None
@@ -299,6 +296,10 @@ priv fn execute_actions(
                 let _ = sh.set_glass(glass_knobs_for(theme))
                 host.update_appearance(if theme is .Light { "light" } else { "dark" })
                 w.invalidate()
+            }
+            .Quit => {
+                host.shutdown()
+                keep_running = false
             }
             _ => {}
         }
