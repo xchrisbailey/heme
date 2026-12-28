@@ -444,9 +444,20 @@ test "writes extension settings screenshots when HEME_SHOTS is set" {
         assert shot(mut dark, compute_panel_height(dark.state), shot_join(dir, "extensions-dark.png"))
         let empty = shot_extensions_app(.Dark, true)
         assert shot(mut empty, compute_panel_height(empty.state), shot_join(dir, "extensions-empty-dark.png"))
+        let calc = shot_calc_app(.Dark)
+        assert shot(mut calc, compute_panel_height(calc.state), shot_join(dir, "calculator-dark.png"))
+        let calc_light = shot_calc_app(.Light)
+        assert shot(mut calc_light, compute_panel_height(calc_light.state), shot_join(dir, "calculator-light.png"))
         let settings = shot_settings_app(.Dark)
         assert shot(mut settings, compute_panel_height(settings.state), shot_join(dir, "settings-dark.png"))
     }
+}
+
+priv fn shot_calc_app(theme: ui.tokens.Theme) -> LauncherApp {
+    let app = shot_app(theme, 6u64)
+    app.index.apps.push(AppEntry.make("5 km to mi Trainer", "", "/System/Applications/Stocks.app", "/System/Applications/Stocks.app", "test.trainer", "Applications", 0i64))
+    let _ = shot_reduce(mut app, .QueryChanged("5 km to mi"))
+    move app
 }
 
 priv fn shot_search_app() -> LauncherApp {
@@ -486,6 +497,7 @@ test "writes themed extension screenshots when HEME_SHOTS is set" {
             let theme = resolve_theme(mode, true)
             let pages: Vec<(str, LauncherApp)> = [
                 ("search", shot_search_app())
+                ("calculator", shot_calc_app(theme))
                 ("list", shot_list_app(theme))
                 ("detail", shot_detail_app(theme, false))
                 ("form", shot_form_app(theme, false))

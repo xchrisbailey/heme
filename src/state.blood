@@ -91,6 +91,8 @@ pub struct LauncherState {
     pub mode: Mode
     pub query: str
     pub results: Vec<RankedResult>
+    /// Drawn as the first row, above `results`, when the query is arithmetic or a unit conversion.
+    pub calc: Option<CalcAnswer>
     pub selected: u64
     pub running_bundle_ids: Set<str>
     pub prev_app_pid: i32
@@ -193,6 +195,7 @@ pub fn LauncherState.new(
         mode: .Search
         query: ""
         results: Vec.with_capacity(cap)
+        calc: .None
         selected: 0u64
         running_bundle_ids: Set.new()
         prev_app_pid: 0
@@ -252,9 +255,21 @@ pub fn compute_panel_height(state: LauncherState) -> f32 {
     if !has_active_query(state.query) {
         return SEARCH_BAR_H_PT + note_h
     }
-    let raw_rows = if state.results.is_empty() { 1u64 } else { state.results.len() }
+    let found = search_row_count(state)
+    let raw_rows = if found == 0u64 { 1u64 } else { found }
     let rows = std.num.min(raw_rows, state.config.max_results)
     SEARCH_BAR_H_PT + note_h + 1.0 + 8.0 + rows.to_f32() * ROW_H_PT + 8.0 + 1.0 + FOOTER_H_PT
+}
+
+/// Rows in the search list. An answer, when there is one, is row 0 and moves the results down by one.
+pub fn search_row_count(state: LauncherState) -> u64 {
+    if state.calc.is_some() { state.results.len() + 1u64 } else { state.results.len() }
+}
+
+/// The result shown at a row, or `.None` for the answer row and rows past the end.
+pub fn result_at_row(state: LauncherState, row: u64) -> Option<u64> {
+    let shift = if state.calc.is_some() { 1u64 } else { 0u64 }
+    if row >= shift && row - shift < state.results.len() { .Some(row - shift) } else { .None }
 }
 
 pub fn build_prewarm_paths(
@@ -285,23 +300,22 @@ pub fn LauncherState.rerank(
 ) {
     if !has_active_query(state.query) {
         state.results.clear()
+        state.calc = .None
         state.selected = 0u64
         return
     }
+    state.calc = calculate(state.query)
+    let limit = if state.calc.is_some() && state.config.max_results > 0u64 { state.config.max_results - 1u64 } else { state.config.max_results }
     ranker.rank_into(
         state.query,
         index,
         frecency,
         state.running_bundle_ids,
         now_s,
-        state.config.max_results,
+        limit,
         mut state.results,
     )
-    if state.results.is_empty() {
-        state.selected = 0u64
-    } else if state.selected >= state.results.len() {
-        state.selected = 0u64
-    }
+    if state.selected >= search_row_count(state) { state.selected = 0u64 }
 }
 
 pub fn LauncherState.on_summon(
@@ -492,10 +506,15 @@ priv fn launch_action_for(
     mut frecency: FrecencyStore,
     now_s: u64,
 ) -> Vec<LauncherAction> {
-    if ix >= state.results.len() {
-        return []
+    if ix == 0u64 && state.calc is .Some(answer) {
+        let text = answer.copy.clone()
+        state.visible = false
+        state.clear_extension_on_hide()
+        // Back to the app the number is for.
+        return [.CopyText { text }, .HidePanel { restore_pid: state.prev_app_pid }]
     }
-    let entry = index.apps[state.results[ix].app_idx]
+    let .Some(result_ix) = result_at_row(state, ix) else { return [] }
+    let entry = index.apps[state.results[result_ix].app_idx]
     match entry.kind {
         .App { path, bundle_id, .. } => {
             frecency.record_launch(entry.id, now_s)
@@ -577,7 +596,7 @@ pub fn LauncherState.reduce(
                 state.clear_extension_note()
                 return []
             }
-            let n = state.results.len()
+            let n = search_row_count(state)
             if n > 0u64 {
                 state.selected = (state.selected + 1u64) % n
             }
@@ -592,7 +611,7 @@ pub fn LauncherState.reduce(
                 state.clear_extension_note()
                 return []
             }
-            let n = state.results.len()
+            let n = search_row_count(state)
             if n > 0u64 {
                 state.selected = if state.selected == 0u64 { n - 1u64 } else { state.selected - 1u64 }
             }
@@ -617,10 +636,8 @@ pub fn LauncherState.reduce(
             launch_action_for(mut state, ix, index, mut frecency, now_s)
         }
         .RevealSelected => {
-            if state.selected >= state.results.len() {
-                return []
-            }
-            let entry = index.apps[state.results[state.selected].app_idx]
+            let .Some(result_ix) = result_at_row(state, state.selected) else { return [] }
+            let entry = index.apps[state.results[result_ix].app_idx]
             let .App { path, .. } = entry.kind else { return [] }
             state.visible = false
             state.clear_extension_on_hide()

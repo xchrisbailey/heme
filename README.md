@@ -8,6 +8,7 @@ A dead-fast, native-feeling macOS application launcher written in [Blood](https:
 
 - **Liquid Glass / Vibrancy overlay:** Non-activating borderless `FloatingPanel` that appears over any Space (including fullscreen apps) via `NSGlassEffectView` / `NSVisualEffectView`. Shows a compact search bar until you start typing, then expands results smoothly downward.
 - **Sub-millisecond search:** Warm, zero-alloc-per-candidate fuzzy + frecency ranker (`~1 µs` median over 250 apps via `blood bench`) backed by `pkg/fuzzy`.
+- **Calculator:** Type `20% of 50`, `sqrt(2) * 3` or `5 km to mi` in search and press Return to copy the answer. Converts length, mass, volume, area, time, speed, data and temperature, offline.
 - **Native app icons:** Uses Blood's Metal icon atlas (`IconKind.File` + startup `IconKind.Prewarm` + `evict_icon` on updates) for `.icns` and Asset Catalog icons without hitching.
 - **Live directory watching:** `FSEventStream` self-pipe watcher wakes the event loop on app installs, updates, and removals while keeping idle CPU near zero.
 - **Auto-updates (`bsparkle`):** Pure-Blood HTTPS/TLS updater with inline Liquid Glass progress and install controls in Settings and the menu bar, verified with Ed25519 signatures (`update.json`), streaming SHA-256, and `SecStaticCode` Team ID checks, with atomic APFS swaps and automatic Touch ID/admin elevation when needed.
@@ -118,7 +119,7 @@ Required GitHub Actions secrets:
 | `⌥ Space` | Summon / dismiss Heme (configurable) |
 | `↓` / `Ctrl+N` / `Tab` | Next result |
 | `↑` / `Ctrl+P` / `Shift+Tab` | Previous result |
-| `↵` | Launch or focus selected app, open a command, or run an item's first action |
+| `↵` | Launch or focus selected app, open a command, copy a calculator answer, or run an item's first action |
 | `⌘↵` | Reveal selected app in Finder; run an item's second action; submit a form |
 | `⌘K` | Show the actions of the selected extension item or page |
 | `⌘R` | Retry a failed extension request, or reload an extension that changed |
