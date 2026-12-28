@@ -38,6 +38,7 @@ pub extern service HemeMacSys {
     fn app_version(mut out_buf: [u8]) -> u64 = "heme_mac_app_version"
     fn info_string(key: [u8], mut out_buf: [u8]) -> u64 = "heme_mac_info_string"
     fn decode_image(path: [u8], mut out_rgba: [u8]) -> u64 = "heme_mac_decode_image"
+    fn secure_input(on: i32) = "heme_mac_secure_input"
 }
 
 @derive(Copy, Eq)
@@ -137,6 +138,8 @@ pub service MacPlatform {
     fn app_version() -> str
     fn info_string(key: str) -> str
     fn decode_image(path: str) -> Option<DecodedImage>
+    fn secure_input(on: bool)
+    fn secure_input_counts() -> (u64, u64)
 }
 
 priv fn decode_slice_opt(buf: [u8], off: u32, len: u32) -> Option<str> {
@@ -276,6 +279,12 @@ pub layer MacPlatformLive: MacPlatform needs { HemeMacSys } {
         }
         decode_slice_opt(buf.view_of(), 0u32, n.to_u32()) ?? ""
     }
+    fn secure_input(on: bool) {
+        HemeMacSys.secure_input(if on { 1 } else { 0 })
+    }
+    fn secure_input_counts() -> (u64, u64) {
+        (0u64, 0u64)
+    }
     fn decode_image(path: str) -> Option<DecodedImage> {
         let pb = std.bytes.of_str(path)
         let buf: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 0u8)
@@ -312,9 +321,11 @@ pub struct FakePlatformConfig {
     pub login_status: LoginItemStatus = .Disabled
     pub app_version: str = ""
     pub decoded_images: Vec<FakeDecodedImage> = []
+    pub secure_on_calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    pub secure_off_calls: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
 }
 
-pub layer MacPlatformFake(cfg: FakePlatformConfig): MacPlatform {
+pub layer MacPlatformFake(move cfg: FakePlatformConfig): MacPlatform {
     fn frontmost_pid() -> i32 { cfg.frontmost }
     fn system_is_dark() -> bool { cfg.dark }
     fn bundle_meta(path: str) -> Option<BundleMeta> {
@@ -348,6 +359,18 @@ pub layer MacPlatformFake(cfg: FakePlatformConfig): MacPlatform {
     fn menubar_destroy(_handle: MenuBarHandle) {}
     fn app_version() -> str { cfg.app_version.clone() }
     fn info_string(_key: str) -> str { "" }
+    fn secure_input(on: bool) {
+        if on {
+            let _ = std.sync.Atomic.fetch_add(cfg.secure_on_calls, 1u64, .SeqCst)
+        } else {
+            let _ = std.sync.Atomic.fetch_add(cfg.secure_off_calls, 1u64, .SeqCst)
+        }
+    }
+    fn secure_input_counts() -> (u64, u64) {
+        let on = std.sync.Atomic.load(cfg.secure_on_calls, .SeqCst)
+        let off = std.sync.Atomic.load(cfg.secure_off_calls, .SeqCst)
+        (on, off)
+    }
     fn decode_image(path: str) -> Option<DecodedImage> {
         for entry in cfg.decoded_images {
             if entry.path == path {

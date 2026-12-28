@@ -42,6 +42,7 @@ pub enum LauncherMsg {
     ExtScroll { pub dy: f32 }
     ExtSpinnerDue { pub token: u64 }
     ExtToastExpired { pub token: u64, pub seq: u64 }
+    ExtForm { pub msg: ExtFormMsg }
 }
 
 pub enum LauncherAction {
@@ -68,10 +69,13 @@ pub enum LauncherAction {
     OpenTarget { pub target: str }
     RevealPath { pub path: str }
     OpenLog { pub ext_id: str }
+    FocusFormField { pub id: ui.Id }
+    PasteFormText { pub field: u64 }
 }
 
 pub struct LauncherState {
     pub visible: bool
+    pub app_active: bool
     pub mode: Mode
     pub query: str
     pub results: Vec<RankedResult>
@@ -163,6 +167,7 @@ pub fn LauncherState.new(
     let cap = cfg.max_results
     LauncherState {
         visible: false
+        app_active: true
         mode: .Search
         query: ""
         results: Vec.with_capacity(cap)
@@ -207,6 +212,9 @@ pub fn compute_panel_height(state: LauncherState) -> f32 {
     }
     if state.mode is .Extension {
         let rows = state.config.max_results
+        if state.ext_views.views.len() > 0u64 && state.ext_views.views[state.ext_views.views.len() - 1u64].body is .Some(.Form { .. }) {
+            return ext_form_panel_height(rows)
+        }
         return SEARCH_BAR_H_PT + 1.0 + 8.0 + rows.to_f32() * ROW_H_PT + 8.0 + 1.0 + FOOTER_H_PT
     }
     let note_h = if state.ext_note is .Some(_) { EXT_NOTE_H_PT } else { 0.0 }
@@ -277,6 +285,7 @@ pub fn LauncherState.on_summon(
 ) -> Vec<LauncherAction> {
     state.clear_extension_on_hide()
     state.visible = true
+    state.app_active = true
     state.mode = .Search
     state.query = ""
     state.selected = 0u64
@@ -305,6 +314,7 @@ pub fn LauncherState.on_summon_settings(
 ) -> Vec<LauncherAction> {
     state.clear_extension_on_hide()
     state.visible = true
+    state.app_active = true
     state.mode = .Settings { recording_hotkey: false, status_note: .None }
     state.query = ""
     state.selected = 0u64
@@ -321,6 +331,7 @@ pub fn LauncherState.on_summon_settings(
 }
 
 pub fn LauncherState.on_blur(mut state: LauncherState) -> Vec<LauncherAction> {
+    state.app_active = false
     if !state.visible {
         return []
     }
@@ -658,6 +669,7 @@ pub fn LauncherState.reduce(
         .ExtScroll { dy } => state.reduce_ext_scroll(dy)
         .ExtSpinnerDue { token } => state.reduce_ext_spinner_due(token)
         .ExtToastExpired { token, seq } => state.reduce_ext_toast_expired(token, seq)
+        .ExtForm { msg: form_msg } => state.reduce_ext_form(form_msg)
         .Dismiss => {
             if !state.visible {
                 return []

@@ -66,6 +66,28 @@ priv fn focus_search_field(
     w.invalidate()
 }
 
+priv fn focus_scene_field(
+    mut app: LauncherApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<LauncherMsg>,
+    id: ui.Id,
+) needs { ui.WindowHost } {
+    if w.control(id).is_none() {
+        let _ = w.step_host_with(app, mut sh, draw_launcher)
+    }
+    w.input_with(mut app, ui.Input.Focus { id }, draw_launcher, on_launcher_msg)
+    w.invalidate()
+}
+
+priv fn apply_secure_input(secure_on: bool, state: LauncherState) -> bool needs { MacPlatform } {
+    let want = wants_secure_input(state)
+    if want != secure_on {
+        MacPlatform.secure_input(want)
+        return want
+    }
+    secure_on
+}
+
 priv fn execute_actions(
     move actions: Vec<LauncherAction>,
     mut app: LauncherApp,
@@ -87,6 +109,12 @@ priv fn execute_actions(
                 let kind = w.step_host_with(app, mut sh, draw_launcher)
                 let _ = sh.present(mut w, kind, w.wants_frame())
                 sh.set_visible(true)
+                if app.state.mode is .Extension {
+                    match ext_form_top_focus_id(app.state) {
+                        .Some(id) => focus_scene_field(mut app, mut sh, mut w, id),
+                        .None => ()
+                    }
+                }
             }
             .HidePanel { restore_pid } => {
                 if restore_pid > 0 {
@@ -182,6 +210,15 @@ priv fn execute_actions(
             .RevealPath { path } => {
                 if is_valid_local_path(path) {
                     let _ = MacPlatform.reveal_in_finder(path)
+                }
+            }
+            .FocusFormField { id } => {
+                focus_scene_field(mut app, mut sh, mut w, id)
+            }
+            .PasteFormText { field } => {
+                let text = sh.clipboard_read() ?? ""
+                if !text.is_empty() {
+                    deliver_ext_msg(mut w, mut app, .ExtForm { msg: .DocPaste { field, text } })
                 }
             }
             .OpenLog { ext_id } => {
@@ -355,6 +392,7 @@ priv fn run_launcher() -> u8 needs {
         let outline = ui.OutlineText {}
 
         let running = true
+        let secure_on = false
         while running {
             let wait_ms: u64 = if !app.state.visible {
                 60_000u64
@@ -516,6 +554,7 @@ priv fn run_launcher() -> u8 needs {
                         break
                     }
                 } else if ev.kind == ui.engine.EV_FOCUS {
+                    app.state.app_active = true
                     if app.state.visible && ((app.state.mode is .Search) || (app.state.mode is .Extension)) && w.focused() != search_field_id() {
                         focus_search_field(mut app, mut sh, mut w)
                     }
@@ -552,6 +591,8 @@ priv fn run_launcher() -> u8 needs {
                 }
             }
 
+            ext_form_flush_ops(mut w, mut app)
+            secure_on = apply_secure_input(secure_on, app.state)
             if running && app.state.visible {
                 if prepare_extension_images(mut app, mut sh) {
                     w.invalidate()
@@ -561,6 +602,9 @@ priv fn run_launcher() -> u8 needs {
                     let _ = sh.present(mut w, kind, w.wants_frame())
                 }
             }
+        }
+        if secure_on {
+            MacPlatform.secure_input(false)
         }
 
         0u8
