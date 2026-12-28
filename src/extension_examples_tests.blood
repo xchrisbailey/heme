@@ -1113,6 +1113,17 @@ test "lua bookmarks example through ExtensionSession" {
             assert after_delete.len() == 0u64
             assert !ex_file_text(data_file).contains("example.com/docs")
 
+            // A bookmarks file that exists but cannot be read must stop a save, not count as empty.
+            std.sys.Fs.remove(data_file)?
+            std.sys.Fs.make_dir_all(data_file)?
+            let _ = cmds_tx.send(.Request {
+                token: 7u64
+                ext_id: manifest.id.clone()
+                req: .Open { command: "search", query: "" }
+            })
+            let (unreadable, _) = ex_expect_failed(events, 7u64)?
+            assert unreadable.contains("Could not read bookmarks")
+
             let _ = cmds_tx.send(.Stop)
             ex_expect_stopped(events)?
         }
@@ -1664,7 +1675,7 @@ test "first Lua extension in docs through ExtensionSession" {
                 .Some(.List { items, .. }) => {
                     assert items.len() == 1u64
                     assert items[0u64].id == "hello"
-                    assert items[0u64].title == "Hello from world"
+                    assert items[0u64].title == "Hello from Lua"
                     assert items[0u64].actions.len() == 1u64
                     assert items[0u64].actions[0u64].id == "copy"
                     assert items[0u64].actions[0u64].effects.is_none()

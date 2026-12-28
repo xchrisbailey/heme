@@ -1,6 +1,6 @@
 # Heme extensions
 
-An extension is a folder with an `extension.toml` manifest and some code. It adds commands to Heme's search. Heme draws lists, detail pages and forms itself; the extension returns data. Each command runs in its own child process and talks to Heme with JSON-RPC 2.0 over stdin and stdout; the protocol is in [protocol.md](extensions/protocol.md). Lua extensions use the built-in Lua host described in [lua.md](extensions/lua.md).
+An extension is a folder with an `extension.toml` manifest and some code. It adds commands to Heme's search. Heme draws lists, detail pages and forms itself; the extension returns data. Each extension runs in its own child process, started the first time one of its commands is used, and talks to Heme with JSON-RPC 2.0 over stdin and stdout; the protocol is in [protocol.md](extensions/protocol.md). Lua extensions use the built-in Lua host described in [lua.md](extensions/lua.md).
 
 ## First Lua extension
 
@@ -37,7 +37,7 @@ function open(command, query)
       items = {
         {
           id = "hello",
-          title = "Hello from " .. query,
+          title = "Hello from Lua",
           keywords = { "hello" },
           actions = { { id = "copy", title = "Copy greeting" } },
         },
@@ -52,7 +52,7 @@ end
 ```
 <!-- first-lua-extension:lua:end -->
 
-Turn the extension on in Settings, then search for `Say Hello` and press Enter. <!-- TODO settings --> Typing after the command is open sends that text as `query` (this command uses the default `filter = "heme"`).
+Turn the extension on in Settings, then search for `Say Hello` and press Enter. <!-- TODO settings --> Typing after the command is open filters its items; press Enter on one to copy the greeting. To get every change of the search text in a `query` function instead, set `filter = "extension"` on the command.
 
 ## Manifest
 
@@ -120,7 +120,7 @@ api_url = "https://api.github.com"
 
 Heme passes that table to the extension as the `settings` object in `initialize`; a missing table is `{}`. TOML strings, numbers, booleans, arrays and tables become JSON values. For example, the TypeScript example reads `api_url` from `[extensions.typescript-github]`; Lua reads `heme.settings`.
 
-Heme's Settings page turns extensions on and off and edits these values. A new extension stays off until it is switched on once. <!-- TODO settings -->
+Edit these values in `config.toml`; Heme's Settings page only turns extensions on and off. A new extension stays off until it is switched on once. <!-- TODO settings -->
 
 ## Folders
 
@@ -139,7 +139,7 @@ Heme's Settings page turns extensions on and off and edits these values. A new e
 
 stdout carries only protocol lines. Write diagnostics to stderr: use `print` or `heme.log` in Lua, `console.log`, `info`, `warn`, `error` or `debug` with the TypeScript SDK (all go to stderr), or stderr in an executable. Lines on stdout without `"jsonrpc"` are logged, cut to 4 KiB, and skipped.
 
-stderr is appended to `~/Library/Logs/heme/extensions/<id>.log`. Follow it with `tail -f` while testing. When a request fails, Heme shows the error and the last lines of that log. For Lua, Heme's own binary can run the host directly on stdin and stdout with `heme --extension-host lua <folder>`.
+stderr is appended to `~/Library/Logs/heme/extensions/<id>.log`. Follow it with `tail -f` while testing. When a request fails, Heme shows the error and the last lines of that log. For Lua, Heme's own binary can run the host directly on stdin and stdout with `/Applications/Heme.app/Contents/MacOS/heme --extension-host lua <folder>`.
 
 ## Choosing a language
 

@@ -7,8 +7,14 @@ local function trim(text)
 end
 
 local function load_bookmarks()
-  local text = heme.read_file(data_file())
+  local text, read_err = heme.read_file(data_file())
   if text == nil then
+    -- An unreadable file is not an empty one: saving over it would lose the bookmarks.
+    for _, entry in ipairs(heme.list_dir(heme.data_dir) or {}) do
+      if entry.name == "bookmarks.json" then
+        return nil, "Could not read bookmarks: " .. tostring(read_err)
+      end
+    end
     return {}, nil
   end
   local decoded, decode_err = heme.json_decode(text)
