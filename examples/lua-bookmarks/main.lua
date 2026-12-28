@@ -31,6 +31,7 @@ end
 
 local function save_bookmarks(bookmarks)
   local encoded = heme.json_encode(bookmarks)
+  -- heme.write_file writes through a temporary file and rename, so a crash cannot truncate bookmarks.
   local ok, err = heme.write_file(data_file(), encoded)
   if not ok then
     return nil, tostring(err)
@@ -81,8 +82,13 @@ local function form_reply(url, title, url_error)
   }
   return {
     view = { type = "form", id = "bookmark", submit_title = "Save Bookmark", fields = fields },
-    effects = url_error and { { type = "toast", message = url_error, tone = "error" } } or nil,
   }
+end
+
+local function form_with_toast(url, title, message)
+  local reply = form_reply(url, title, nil)
+  reply.effects = { { type = "toast", message = message, tone = "error" } }
+  return reply
 end
 
 local function list_reply(bookmarks)
@@ -122,6 +128,12 @@ local function find_bookmark(bookmarks, id)
   return nil
 end
 
+local function check_command(command)
+  if command ~= "search" and command ~= "add" then
+    error("Unknown command: " .. tostring(command))
+  end
+end
+
 function open(command, query)
   if command == "search" then
     local bookmarks, err = load_bookmarks()
@@ -141,9 +153,7 @@ function query(command, text)
 end
 
 function action(command, action, item)
-  if command ~= "search" then
-    error("Unknown command: " .. tostring(command))
-  end
+  check_command(command)
   if action == "open" or action == "copy" then
     if type(item) ~= "string" then
       error(action .. " needs a bookmark id")
@@ -202,7 +212,7 @@ function submit(command, form, values)
   end
   local bookmarks, load_err = load_bookmarks()
   if bookmarks == nil then
-    return form_reply(raw_url, raw_title, load_err)
+    return form_with_toast(raw_url, raw_title, load_err)
   end
   for i = 1, #bookmarks do
     if bookmarks[i].url == url then
@@ -223,7 +233,7 @@ function submit(command, form, values)
   bookmarks[#bookmarks + 1] = { id = tostring(next_id), title = title, url = url }
   local ok, save_err = save_bookmarks(bookmarks)
   if not ok then
-    return form_reply(raw_url, raw_title, "Could not save bookmark: " .. tostring(save_err))
+    return form_with_toast(raw_url, raw_title, "Could not save bookmark: " .. tostring(save_err))
   end
   local reply = list_reply(bookmarks)
   reply.effects = { { type = "toast", message = "Bookmark saved", tone = "success" } }
