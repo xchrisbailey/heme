@@ -1190,51 +1190,88 @@ test "blood units example through ExtensionSession" {
             match query_reply.view {
                 .Some(.List { items, .. }) => {
                     assert items.len() == 1u64
-                    assert items[0u64].id == "6.2137 mi"
-                    assert items[0u64].title == "10 km = 6.2137 mi"
+                    assert items[0u64].id == "6.21371 mi"
+                    assert items[0u64].title == "10 km = 6.21371 mi"
                     assert items[0u64].subtitle == "length conversion"
                     assert items[0u64].accessory == "Copy"
                     assert items[0u64].actions.len() == 1u64
                     assert items[0u64].actions[0u64].id == "copy"
-                    assert items[0u64].actions[0u64].effects.is_none()
+                    match items[0u64].actions[0u64].effects {
+                        .Some(effects) => match effects[0u64] {
+                            .Copy { text } => assert text == "6.21371 mi"
+                            _ => assert false
+                        }
+                        .None => assert false
+                    }
                 }
                 _ => assert false
             }
 
-            let _ = cmds_tx.send(.Request {
-                token: 3u64
-                ext_id: manifest.id.clone()
-                req: .Action { command: "convert", action: "copy", item: .Some("6.2137 mi") }
-            })
-            let action_reply = ex_expect_replied(events, 3u64)?
-            assert action_reply.effects.len() == 1u64
-            match action_reply.effects[0u64] {
-                .Copy { text } => assert text == "6.2137 mi"
-                _ => assert false
+            for pair in [("10km to mi", 3u64), ("10 km mi", 4u64)] {
+                let (text, token) = pair
+                let _ = cmds_tx.send(.Request { token, ext_id: manifest.id.clone(), req: .Query { command: "convert", text: text.clone() } })
+                let reply = ex_expect_replied(events, token)?
+                match reply.view {
+                    .Some(.List { items, .. }) => {
+                        assert items.len() == 1u64
+                        assert items[0u64].title == "10 km = 6.21371 mi"
+                    }
+                    _ => assert false
+                }
             }
 
-            let _ = cmds_tx.send(.Request { token: 4u64, ext_id: manifest.id.clone(), req: .Query { command: "convert", text: "100 f to c" } })
-            let temp_reply = ex_expect_replied(events, 4u64)?
-            match temp_reply.view {
+            let cases: [str; 8] = [
+                "1 mm to mi",
+                "1e300 km to m",
+                "nan km to mi",
+                "inf km to mi",
+                "-0 km to m",
+                "100 f to c",
+                "1 kg to lb",
+                "1 gb to mb",
+            ]
+            let wanted: [str; 8] = [
+                "1 mm = 6.21371e-7 mi",
+                "1e300 km = 1e303 m",
+                "is not finite",
+                "is not finite",
+                "0 km = 0 m",
+                "100 f = 37.7778 c",
+                "1 kg = 2.20462 lb",
+                "1 gb = 1000 mb",
+            ]
+            for idx in 0..cases.len() {
+                let token = 5u64 + idx
+                let text = cases[idx].clone()
+                let expected = wanted[idx].clone()
+                let _ = cmds_tx.send(.Request { token, ext_id: manifest.id.clone(), req: .Query { command: "convert", text } })
+                let reply = ex_expect_replied(events, token)?
+                match reply.view {
+                    .Some(.List { items, empty, .. }) => {
+                        if expected == "is not finite" {
+                            assert items.is_empty()
+                            assert empty.contains("not finite")
+                        } else {
+                            assert items.len() == 1u64
+                            assert items[0u64].title == expected
+                        }
+                    }
+                    _ => assert false
+                }
+            }
+
+            let _ = cmds_tx.send(.Request { token: 13u64, ext_id: manifest.id.clone(), req: .Query { command: "convert", text: "1 gib to mib" } })
+            let binary_reply = ex_expect_replied(events, 13u64)?
+            match binary_reply.view {
                 .Some(.List { items, .. }) => {
                     assert items.len() == 1u64
-                    assert items[0u64].title == "100 f = 37.7778 c"
+                    assert items[0u64].title == "1 gib = 1024 mib"
                 }
                 _ => assert false
             }
 
-            let _ = cmds_tx.send(.Request { token: 5u64, ext_id: manifest.id.clone(), req: .Query { command: "convert", text: "1 gb to mb" } })
-            let data_reply = ex_expect_replied(events, 5u64)?
-            match data_reply.view {
-                .Some(.List { items, .. }) => {
-                    assert items.len() == 1u64
-                    assert items[0u64].title == "1 gb = 1024 mb"
-                }
-                _ => assert false
-            }
-
-            let _ = cmds_tx.send(.Request { token: 6u64, ext_id: manifest.id.clone(), req: .Open { command: "hint", query: "" } })
-            let hint_reply = ex_expect_replied(events, 6u64)?
+            let _ = cmds_tx.send(.Request { token: 14u64, ext_id: manifest.id.clone(), req: .Open { command: "hint", query: "" } })
+            let hint_reply = ex_expect_replied(events, 14u64)?
             assert hint_reply.view.is_none()
             assert hint_reply.effects.len() == 1u64
             match hint_reply.effects[0u64] {
