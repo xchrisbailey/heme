@@ -12,6 +12,16 @@ pub const DEFAULT_APP_VERSION: str = "0.2.1"
 pub const DEFAULT_UPDATE_FEED_URL: str = "https://github.com/xchrisbailey/heme/releases/latest/download/update.json"
 pub const DEFAULT_UPDATE_PUBLIC_KEY: str = "nflK5tEyFGjT8CPH3mqEsdBCHDhWu/w5sI0cyslu+QM="
 
+pub service HostClipboard {
+    fn write(sh: ui.Window, text: str) -> bool
+}
+
+pub layer HostClipboard.Live: HostClipboard needs { ui.WindowHost } {
+    fn write(sh: ui.Window, text: str) -> bool {
+        sh.clipboard_write(text)
+    }
+}
+
 priv fn position_panel_on_active_display(mut sh: ui.Window, panel_w: f32, panel_h: f32) needs { ui.WindowHost } {
     let dm_opt = sh.display_at_pointer()
     let dm_fallback = if dm_opt.is_some() { dm_opt } else { sh.window_display() }
@@ -89,6 +99,163 @@ priv fn apply_secure_input(secure_on: bool, state: LauncherState) -> bool needs 
     secure_on
 }
 
+priv fn report_action_error(
+    mut app: LauncherApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<LauncherMsg>,
+    mut host: ExtensionHost,
+    message: str,
+    ext_id: str,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    deliver_ext_msg(mut w, mut app, .ExtActionFailed { message: message.clone(), ext_id: ext_id.clone() })
+    let follow = std.mem.take(mut app.pending_actions)
+    for next in move follow {
+        let rest_opt = execute_extension_action(move next, mut app, mut sh, mut w, mut host)
+        match move rest_opt {
+            .Some(rest) => app.pending_actions.push(move rest)
+            .None => ()
+        }
+    }
+}
+
+pub fn execute_extension_action(
+    move act: LauncherAction,
+    mut app: LauncherApp,
+    mut sh: ui.Window,
+    mut w: ui.Scene<LauncherMsg>,
+    mut host: ExtensionHost,
+) -> Option<LauncherAction> needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    ui.WindowHost,
+    MacPlatform,
+    HostClipboard,
+} {
+    match move act {
+        .ShowPanel => {
+            let h = compute_panel_height(app.state)
+            sync_scene_resize(mut app, mut sh, mut w, h)
+            position_panel_on_active_display(mut sh, PANEL_WIDTH_PT, h)
+            if app.state.mode is .Search {
+                focus_search_field(mut app, mut sh, mut w)
+            }
+            let kind = w.step_host_with(app, mut sh, draw_launcher)
+            let _ = sh.present(mut w, kind, w.wants_frame())
+            sh.set_visible(true)
+            app.state.panel_on_screen = true
+            if ext_form_top_focus_id(app.state) is .Some(id) {
+                focus_scene_field(mut app, mut sh, mut w, id)
+            }
+            .None
+        }
+        .HidePanel { restore_pid } => {
+            if !app.state.visible {
+                host.cancel_scheduled()
+                if restore_pid > 0 {
+                    let _ = sh.hide_to_app(restore_pid)
+                } else {
+                    sh.set_visible(false)
+                }
+                app.state.panel_on_screen = false
+            }
+            .None
+        }
+        .ResizePanel { height_pt } => {
+            sync_scene_resize(mut app, mut sh, mut w, height_pt)
+            .None
+        }
+        .FocusSearch => {
+            focus_search_field(mut app, mut sh, mut w)
+            .None
+        }
+        .Quit => .Some(.Quit)
+        .SendExtRequest { token, ext_id, req } => {
+            host.submit(token, ext_id, move req)
+            .None
+        }
+        .ScheduleExtQuery { token, ext_id, command_id, text } => {
+            host.schedule_query(token, ext_id, command_id, text, std.sys.Clock.now())
+            .None
+        }
+        .CopyText { text } => {
+            if !HostClipboard.write(sh, text) {
+                report_action_error(mut app, mut sh, mut w, mut host, "Could not copy to the clipboard", "")
+            }
+            .None
+        }
+        .OpenTarget { target } => {
+            if !is_valid_open_target(target) {
+                report_action_error(mut app, mut sh, mut w, mut host, "Cannot open ${target}: not a URL or absolute path", "")
+            } else if !MacPlatform.open_target(target) {
+                report_action_error(mut app, mut sh, mut w, mut host, "Could not open ${target}", "")
+            }
+            .None
+        }
+        .RevealPath { path } => {
+            if !is_valid_local_path(path) {
+                report_action_error(mut app, mut sh, mut w, mut host, "Cannot reveal ${path}: not an absolute path", "")
+            } else if !MacPlatform.reveal_in_finder(path) {
+                report_action_error(mut app, mut sh, mut w, mut host, "Could not reveal ${path}", "")
+            }
+            .None
+        }
+        .OpenLog { ext_id } => {
+            let home = std.sys.Env.var("HOME") ?? ""
+            let paths = extension_paths(home, ext_id)
+            let exists = std.sys.Fs.exists(paths.log) catch {
+                std.sys.IoError { .. } => false
+            }
+            if !exists {
+                report_action_error(mut app, mut sh, mut w, mut host, "No log file for '${ext_id}' yet", ext_id)
+            } else if !MacPlatform.open_target(paths.log) {
+                report_action_error(mut app, mut sh, mut w, mut host, "Could not open the log file for '${ext_id}'", ext_id)
+            }
+            .None
+        }
+        .FocusFormField { id } => {
+            focus_scene_field(mut app, mut sh, mut w, id)
+            .None
+        }
+        .PasteFormText { field } => {
+            let text = sh.clipboard_read() ?? ""
+            if !text.is_empty() {
+                deliver_ext_msg(mut w, mut app, .ExtForm { msg: .DocPaste { field, text } })
+            }
+            .None
+        }
+        other => .Some(move other)
+    }
+}
+
+pub fn pump_extension_events(
+    mut app: LauncherApp,
+    mut w: ui.Scene<LauncherMsg>,
+    mut host: ExtensionHost,
+) -> Vec<LauncherAction> {
+    let out: Vec<LauncherAction> = Vec.new<LauncherAction>()
+    let hevents = host.drain_events()
+    for hev in move hevents {
+        let msg: LauncherMsg = match move hev {
+            .Replied { token, reply } => .ExtReplied { token, reply }
+            .Failed { token, reason, log_tail } => .ExtFailed { token, reason, log_tail }
+        }
+        deliver_ext_msg(mut w, mut app, move msg)
+        let drained = std.mem.take(mut app.pending_actions)
+        for act in move drained {
+            out.push(move act)
+        }
+    }
+    move out
+}
+
 priv fn execute_actions(
     move actions: Vec<LauncherAction>,
     mut app: LauncherApp,
@@ -97,44 +264,18 @@ priv fn execute_actions(
     mb_handle: Option<MenuBarHandle>,
     upd_client: bsparkle.ClientHandle,
     mut host: ExtensionHost,
-) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, MacPlatform } {
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, MacPlatform, HostClipboard } {
     let keep_running = true
     for act in move actions {
-        match move act {
-            .ShowPanel => {
-                let h = compute_panel_height(app.state)
-                sync_scene_resize(mut app, mut sh, mut w, h)
-                position_panel_on_active_display(mut sh, PANEL_WIDTH_PT, h)
-                if app.state.mode is .Search {
-                    focus_search_field(mut app, mut sh, mut w)
-                }
-                let kind = w.step_host_with(app, mut sh, draw_launcher)
-                let _ = sh.present(mut w, kind, w.wants_frame())
-                sh.set_visible(true)
-                if app.state.mode is .Extension {
-                    match ext_form_top_focus_id(app.state) {
-                        .Some(id) => focus_scene_field(mut app, mut sh, mut w, id),
-                        .None => ()
-                    }
-                }
-            }
-            .HidePanel { restore_pid } => {
-                host.cancel_scheduled()
-                if restore_pid > 0 {
-                    let _ = sh.hide_to_app(restore_pid)
-                } else {
-                    sh.set_visible(false)
-                }
-            }
+        let rest_opt = execute_extension_action(move act, mut app, mut sh, mut w, mut host)
+        let .Some(rest) = move rest_opt else { continue }
+        match move rest {
             .LaunchApp { path, bundle_id, app_id } => {
                 let _ = app_id
                 let _ = MacPlatform.launch_or_focus(path, bundle_id)
             }
             .RevealApp { path } => {
                 let _ = MacPlatform.reveal_in_finder(path)
-            }
-            .ResizePanel { height_pt } => {
-                sync_scene_resize(mut app, mut sh, mut w, height_pt)
             }
             .RebindHotkey { chord } => {
                 let ok = sh.register_hotkey(HOTKEY_SUMMON_ID, chord.key_code, chord.mods)
@@ -195,51 +336,11 @@ priv fn execute_actions(
                 host.update_appearance(if theme is .Light { "light" } else { "dark" })
                 w.invalidate()
             }
-            .FocusSearch => {
-                focus_search_field(mut app, mut sh, mut w)
-            }
             .Quit => {
                 host.shutdown()
                 keep_running = false
             }
-            .SendExtRequest { token, ext_id, req } => {
-                host.submit(token, ext_id, move req)
-            }
-            .ScheduleExtQuery { token, ext_id, command_id, text } => {
-                host.schedule_query(token, ext_id, command_id, text, std.sys.Clock.now())
-            }
-            .CopyText { text } => {
-                let _ = sh.clipboard_write(text)
-            }
-            .OpenTarget { target } => {
-                if is_valid_open_target(target) {
-                    let _ = MacPlatform.open_target(target)
-                }
-            }
-            .RevealPath { path } => {
-                if is_valid_local_path(path) {
-                    let _ = MacPlatform.reveal_in_finder(path)
-                }
-            }
-            .FocusFormField { id } => {
-                focus_scene_field(mut app, mut sh, mut w, id)
-            }
-            .PasteFormText { field } => {
-                let text = sh.clipboard_read() ?? ""
-                if !text.is_empty() {
-                    deliver_ext_msg(mut w, mut app, .ExtForm { msg: .DocPaste { field, text } })
-                }
-            }
-            .OpenLog { ext_id } => {
-                let home = std.sys.Env.var("HOME") ?? ""
-                let paths = extension_paths(home, ext_id)
-                let exists = std.sys.Fs.exists(paths.log) catch {
-                    std.sys.IoError { .. } => false
-                }
-                if exists && is_valid_open_target(paths.log) {
-                    let _ = MacPlatform.open_target(paths.log)
-                }
-            }
+            _ => {}
         }
     }
     keep_running
@@ -279,6 +380,7 @@ priv fn run_launcher() -> u8 needs {
     bsparkle.Platform,
     ui.WindowHost,
     MacPlatform,
+    HostClipboard,
 } {
     let cfg = Config.load()
     let (upd_cfg, bundle_ver) = build_updater_config(cfg.auto_check_updates)
@@ -471,20 +573,9 @@ priv fn run_launcher() -> u8 needs {
                     if host_wake is .Some(fw) {
                         let _ = fw.rearm()
                     }
-                    let hevents = host.drain_events()
-                    for hev in move hevents {
-                        let msg: LauncherMsg = match move hev {
-                            .Replied { token, reply } => .ExtReplied { token, reply }
-                            .Failed { token, reason, log_tail } => .ExtFailed { token, reason, log_tail }
-                        }
-                        deliver_ext_msg(mut w, mut app, move msg)
-                        let acts = std.mem.take(mut app.pending_actions)
-                        if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
-                            running = false
-                            break
-                        }
-                    }
-                    if !running {
+                    let acts = pump_extension_events(mut app, mut w, mut host)
+                    if !execute_actions(move acts, mut app, mut sh, mut w, mb_handle, upd_client, mut host) {
+                        running = false
                         break
                     }
                 } else if ev.kind == EV_APP_DIR_CHANGED {
@@ -683,7 +774,7 @@ priv fn run_launcher() -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, bsparkle.Live, ui.WindowHost, HemeMacSys, MacPlatformLive } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bsparkle.Live, ui.WindowHost, HemeMacSys, MacPlatformLive, HostClipboard.Live } {
         let args = std.os.args()
         if lua_host_cli(args.view_of()) is .Some(code) {
             return code

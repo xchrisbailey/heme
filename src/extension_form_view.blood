@@ -1,6 +1,8 @@
 namespace heme
 
+pub const EXT_FORM_PAD_TOP: f32 = 12.0
 pub const EXT_FORM_FIELD_H: f32 = 80.0
+pub const EXT_FORM_CHECKBOX_H: f32 = 56.0
 pub const EXT_FORM_MULTILINE_FIELD_H: f32 = 122.0
 pub const EXT_FORM_SELECT_ROW_H: f32 = 30.0
 pub const EXT_FORM_SELECT_EXTRA: f32 = 38.0
@@ -112,12 +114,33 @@ pub fn ext_form_panel_height(max_results: u64) -> f32 {
     std.num.max(list_h, SETTINGS_H_PT)
 }
 
+/// Room for fields, below the inset that keeps the first label off the divider.
 pub fn ext_form_body_height(max_results: u64) -> f32 {
-    ext_form_panel_height(max_results) - SEARCH_BAR_H_PT - 1.0 - FOOTER_H_PT - 1.0
+    ext_form_panel_height(max_results) - SEARCH_BAR_H_PT - 1.0 - FOOTER_H_PT - 1.0 - EXT_FORM_PAD_TOP
+}
+
+/// Text boxes of every kind share one look; an empty one is muted so its placeholder does not read as a value.
+priv fn ext_form_box_style(theme: ui.tokens.Theme, pal: HemePalette, empty: bool, mut v: ui.View<LauncherMsg>) -> ui.StyleId {
+    let t = if theme is .Light { ui.Theme.light() } else { ui.Theme.dark() }
+    let id = v.scope_id().child("control")
+    v.style(ui.Style {
+        bg: .Some(t.bg)
+        color: .Some(if empty { pal.text_muted } else { t.text })
+        font: ui.Font.body()
+        radius: 6.0
+        border_w: 1.0
+        border: .Some(t.border)
+        pad: ui.Insets.xy(10.0, 6.0)
+        focus_for: id
+    })
 }
 
 pub fn ext_form_field_height(field: ExtFormFieldState, select_open: bool) -> f32 {
-    let base = if field.kind is .Multiline { EXT_FORM_MULTILINE_FIELD_H } else { EXT_FORM_FIELD_H }
+    let base = match field.kind {
+        .Multiline => EXT_FORM_MULTILINE_FIELD_H
+        .Checkbox => EXT_FORM_CHECKBOX_H
+        _ => EXT_FORM_FIELD_H
+    }
     if select_open && field.kind is .Select {
         base + EXT_FORM_SELECT_EXTRA + field.options.len().to_f32() * EXT_FORM_SELECT_ROW_H
     } else {
@@ -658,15 +681,6 @@ pub fn draw_extension_form(app: LauncherApp, view: ExtensionView, pal: HemePalet
         font: ui.Font.sized(11.5, ui.FACE_REGULAR)
         text_trim: .Cap
     })
-    let editor_st = v.style(ui.Style {
-        bg: .Some(pal.field_bg)
-        color: .Some(pal.text_primary)
-        font: ui.Font.body()
-        radius: 6.0
-        border_w: 1.0
-        border: .Some(pal.divider)
-        pad: ui.Insets.xy(10.0, 6.0)
-    })
     let hint_st = v.style(ui.Style {
         color: .Some(if state.discard_armed { ext_tone_color(.Error, pal) } else { pal.text_muted })
         font: ui.Font.sized(11.5, ui.FACE_REGULAR)
@@ -701,7 +715,12 @@ pub fn draw_extension_form(app: LauncherApp, view: ExtensionView, pal: HemePalet
         }
         v.rect("div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: styles.divider })
         let body_st = v.style(ui.Style { clip_children: true })
-        v.stack("form_body", ui.Box { w: .Fill, h: .Fixed { pt: body_h }, style: body_st }, |mut v| {
+        v.stack("form_body", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: body_h + EXT_FORM_PAD_TOP }
+            pad: ui.Insets { left: 0.0, top: EXT_FORM_PAD_TOP, right: 0.0, bottom: 0.0, specified: true }
+            style: body_st
+        }, |mut v| {
             v.col("fields", ui.Box { w: .Fill, h: .Hug }, |mut v| {
                 if start < end {
                     for i in start..end {
@@ -715,22 +734,29 @@ pub fn draw_extension_form(app: LauncherApp, view: ExtensionView, pal: HemePalet
                             gap: 2.0
                             pad: ui.Insets.xy(16.0, 0.0)
                         }) { mut v =>
-                            if f.kind is .Checkbox {
-                                v.row("label_row", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 } }, |_v| ())
-                            } else {
+                            if !(f.kind is .Checkbox) {
                                 v.row("label_row", ui.Box { w: .Fill, h: .Fixed { pt: 18.0 }, align: .Center }, |mut v| {
                                     v.text_box("label", cached.label_text, .Fill, .Hug, label_st)
                                 })
                             }
-                            let field_hint = if f.placeholder.is_empty() { f.label.clone() } else { f.placeholder.clone() }
+                            // The engine draws a field's label as its placeholder, so pass the real label once there is text.
+                            let is_empty_text = match f.value {
+                                .Text(text) => text.is_empty()
+                                .Checked(_) => false
+                            }
+                            let show_placeholder = is_empty_text && !f.placeholder.is_empty()
+                            let field_hint = if show_placeholder { f.placeholder.clone() } else { f.label.clone() }
                             match f.kind {
                                 .Text => {
                                     match ext_form_text_index(form, f.id.clone()) {
                                         .Some(tix) => {
                                             let tf = form.texts[tix].field
-                                            ui.kit.field(mut v, "control", field_hint, tf, theme, |move change| .ExtForm { msg: .TextEdit { field: i, change: move change } })
+                                            let box_st = ext_form_box_style(theme, pal, is_empty_text, mut v)
+                                            v.text_field("control", field_hint, tf, .{ style: box_st }, |move change| .ExtForm { msg: .TextEdit { field: i, change: move change } })
+                                            if show_placeholder { v.describe(0u8, f.label) }
                                             v.on_input(|move ev| match move ev.kind {
                                                 .Text { text } => ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .TextEdit { field: i, change: ui.FieldChange { operation: .Type, selection: tf.selection, text } } }),
+                                                .Wheel { dy, .. } => ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .Scroll { dy } }),
                                                 .Down { .. } => if i != focused { ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .FocusField { field: i } }) } else { ui.Reply<LauncherMsg>.Pass },
                                                 _ => ui.Reply<LauncherMsg>.Pass
                                             })
@@ -742,10 +768,13 @@ pub fn draw_extension_form(app: LauncherApp, view: ExtensionView, pal: HemePalet
                                     match ext_form_text_index(form, f.id.clone()) {
                                         .Some(tix) => {
                                             let tf = form.texts[tix].field
-                                            ui.kit.field(mut v, "control", field_hint, tf, theme, |move change| .ExtForm { msg: .TextEdit { field: i, change: move change } })
+                                            let box_st = ext_form_box_style(theme, pal, is_empty_text, mut v)
+                                            v.text_field("control", field_hint, tf, .{ style: box_st }, |move change| .ExtForm { msg: .TextEdit { field: i, change: move change } })
+                                            if show_placeholder { v.describe(0u8, f.label) }
                                             v.on_input(|move ev| match move ev.kind {
                                                 .Text { text } => ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .TextEdit { field: i, change: ui.FieldChange { operation: .Type, selection: tf.selection, text } } }),
                                                 .Composing { .. } => ui.Reply<LauncherMsg>.Take,
+                                                .Wheel { dy, .. } => ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .Scroll { dy } }),
                                                 .Down { .. } => if i != focused { ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .FocusField { field: i } }) } else { ui.Reply<LauncherMsg>.Pass },
                                                 _ => ui.Reply<LauncherMsg>.Pass
                                             })
@@ -758,11 +787,13 @@ pub fn draw_extension_form(app: LauncherApp, view: ExtensionView, pal: HemePalet
                                         .Some(dix) => {
                                             let doc = form.docs[dix]
                                             let doc_comp = doc.composing
-                                            v.editor_in_styled("control", f.label, .Fill, .Fixed { pt: 76.0 }, editor_st, doc.book, doc.pane)
+                                            let box_st = ext_form_box_style(theme, pal, is_empty_text, mut v)
+                                            v.editor_in_styled("control", f.label, .Fill, .Fixed { pt: 76.0 }, box_st, doc.book, doc.pane)
                                             v.on_input(|move ev| {
                                                 let mods = ev.mods
                                                 let plain = !mods.cmd && !mods.ctrl && !mods.opt
                                                 match move ev.kind {
+                                                    .Wheel { dy, .. } => ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .Scroll { dy } }),
                                                     .Down { .. } => if i != focused {
                                                         ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .FocusField { field: i } })
                                                     } else {

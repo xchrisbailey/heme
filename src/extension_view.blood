@@ -1381,6 +1381,42 @@ pub fn LauncherState.reduce_ext_open_log(mut state: LauncherState) -> Vec<Launch
     }
 }
 
+pub fn LauncherState.reduce_ext_action_failed(
+    mut state: LauncherState,
+    move message: str,
+    move ext_id: str,
+) -> Vec<LauncherAction> {
+    let before = compute_panel_height(state)
+    let out: Vec<LauncherAction> = []
+    if state.panel_on_screen {
+        state.visible = true
+        if state.mode is .Extension && !state.ext_views.views.is_empty() {
+            let n = state.ext_views.views.len()
+            state.ext_views.views[n - 1u64].toast = .Some(ExtToast { message, tone: .Error })
+            state.ext_views.views[n - 1u64].toast_seq = state.ext_views.views[n - 1u64].toast_seq + 1u64
+        } else {
+            state.ext_note = .Some(ExtNotice {
+                message
+                tone: .Error
+                log_tail: ""
+                ext_id
+                retryable: false
+            })
+        }
+        state.finish_panel_resize(before, mut out)
+        return move out
+    }
+    state.visible = false
+    state.deferred_ext_note = .Some(ExtNotice {
+        message
+        tone: .Error
+        log_tail: ""
+        ext_id
+        retryable: false
+    })
+    move out
+}
+
 pub fn LauncherState.clear_active_toast(mut state: LauncherState) {
     if state.mode is .Extension {
         let n = state.ext_views.views.len()

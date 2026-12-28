@@ -94,7 +94,7 @@ Every reply is an object with an optional `view` and optional `effects` (an arra
 - **Detail**: `type = "detail"`, `markdown` (required), optional `metadata` (`label`/`value` pairs) and `actions`.
 - **Form**: `type = "form"`, `id`, `fields` and `submit_title` (all required). Each field has `id`, `label` and `type`: `text`, `multiline`, `password`, `checkbox` or `select`. Optional fields are `value`, `placeholder`, `required` and `error`. A `select` needs a non-empty `options` list of `{value, title}` objects with unique values, and its `value` must be one of them. Checkbox values are booleans; other values are strings. Field ids must be unique. Submitting sends the field values as an object keyed by field id.
 
-Multiline fields edit with the keyboard (clicking focuses but does not place the caret), and password fields have no undo. If you blur the panel while a changed form is not submitting, Heme keeps its typed values and restores that form on the next summon.
+In a multiline field, a click focuses it but does not move the caret; use the keyboard for that. Password fields have no undo. If Heme is hidden while a form has unsent changes, it keeps them and shows the form again the next time it opens.
 
 An action has `id`, `title` and optional `effects`. Without `effects`, Heme sends an `action` request back to the extension with the command, action and selected item. With `effects`, Heme runs them itself. Action ids must be unique in their list.
 
