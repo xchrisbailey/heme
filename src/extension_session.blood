@@ -816,8 +816,10 @@ priv fn Session.handle_input(
     emit: std.sync.Sink<SessionEvent>,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Clock, SessionWake } {
     let stray = std.text.Builder.new()
-    let scanning = true
-    while scanning {
+    // Lines are consumed together after the loop: shifting per line is quadratic when output floods.
+    let start = 0u64
+    let failure: Option<str> = .None
+    while failure is .None {
         let nl_opt: Option<u64> = .None
         let k = s.scan_pos
         while k < s.incoming.len() {
@@ -828,27 +830,24 @@ priv fn Session.handle_input(
             k += 1u64
         }
         let .Some(nl) = nl_opt else {
-            s.scan_pos = s.incoming.len()
-            let over = s.incoming.len() > MAX_MESSAGE_BYTES + 1u64 ||
-                (s.incoming.len() == MAX_MESSAGE_BYTES + 1u64 &&
-                    s.incoming.byte(s.incoming.len() - 1u64) != '\r')
+            let len = s.incoming.len()
+            let pending = len - start
+            let over = pending > MAX_MESSAGE_BYTES + 1u64 ||
+                (pending == MAX_MESSAGE_BYTES + 1u64 && s.incoming.byte(len - 1u64) != '\r')
             if over {
-                return .Some("message is larger than 4 MiB")
+                failure = .Some("message is larger than 4 MiB")
             }
-            scanning = false
-            continue
+            break
         }
-        let incoming: ExtIncoming = decode_line(s.incoming.view_range(0u64, nl + 1u64))
-        s.incoming.consume(nl + 1u64)
-        s.scan_pos = 0u64
-        let fail_opt = s.handle_line(cfg, emit, move incoming, mut stray)
-        if fail_opt is .Some(reason) {
-            flush_stray(mut s, cfg, move stray)
-            return .Some(reason)
-        }
+        let incoming: ExtIncoming = decode_line(s.incoming.view_range(start, nl + 1u64))
+        start = nl + 1u64
+        s.scan_pos = start
+        failure = s.handle_line(cfg, emit, move incoming, mut stray)
     }
+    s.incoming.consume(start)
+    s.scan_pos = s.incoming.len()
     flush_stray(mut s, cfg, move stray)
-    .None
+    move failure
 }
 
 priv fn flush_stray(mut s: Session, cfg: SessionConfig, move stray: std.text.Builder) needs { std.sys.Fs } {
