@@ -6,6 +6,7 @@ pub enum Mode {
         pub recording_hotkey: bool
         pub status_note: Option<str>
     }
+    Extension
 }
 
 pub enum LauncherMsg {
@@ -29,6 +30,14 @@ pub enum LauncherMsg {
     RevealStagedUpdate
     SelectTheme(u64)
     QuitRequested
+    ExtReplied { pub token: u64, pub reply: ExtReply }
+    ExtFailed { pub token: u64, pub reason: str, pub log_tail: str }
+    ActivateSecondary
+    RunAction(u64)
+    OpenActionMenu
+    Retry
+    OpenLog
+    Back
 }
 
 pub enum LauncherAction {
@@ -50,6 +59,12 @@ pub enum LauncherAction {
     UpdateTheme { pub theme: ui.tokens.Theme }
     FocusSearch
     Quit
+    SendExtRequest { pub token: u64, pub ext_id: str, pub req: ExtRequest }
+    ScheduleExtQuery { pub token: u64, pub ext_id: str, pub command_id: str, pub text: str }
+    CopyText { pub text: str }
+    OpenTarget { pub target: str, pub app: str }
+    RevealPath { pub path: str }
+    OpenLog { pub ext_id: str }
 }
 
 pub struct LauncherState {
@@ -73,6 +88,11 @@ pub struct LauncherState {
     pub prewarm_paths: Vec<str>
     pub prewarm_active: bool
     pub hotkey_display: str
+    pub ext_views: ViewStack
+    pub ext_action_tokens: Set<u64>
+    pub ext_noview_pending: Vec<ExtNoViewPending>
+    pub ext_noview_failed: Option<ExtNoViewPending>
+    pub ext_note: Option<ExtNotice>
 }
 
 priv fn format_update_ui(
@@ -158,6 +178,11 @@ pub fn LauncherState.new(
         prewarm_paths: []
         prewarm_active: false
         hotkey_display: hk_disp
+        ext_views: ViewStack.new()
+        ext_action_tokens: Set.new()
+        ext_noview_pending: []
+        ext_noview_failed: .None
+        ext_note: .None
     }
 }
 
@@ -174,6 +199,10 @@ pub fn has_active_query(q: str) -> bool {
 pub fn compute_panel_height(state: LauncherState) -> f32 {
     if state.mode is .Settings { .. } {
         return SETTINGS_H_PT
+    }
+    if state.mode is .Extension {
+        let rows = state.config.max_results
+        return SEARCH_BAR_H_PT + 1.0 + 8.0 + rows.to_f32() * ROW_H_PT + 8.0 + 1.0 + FOOTER_H_PT
     }
     if !has_active_query(state.query) {
         return SEARCH_BAR_H_PT
@@ -240,6 +269,7 @@ pub fn LauncherState.on_summon(
     frecency: FrecencyStore,
     now_s: u64,
 ) -> Vec<LauncherAction> {
+    state.clear_extension_on_hide()
     state.visible = true
     state.mode = .Search
     state.query = ""
@@ -267,6 +297,7 @@ pub fn LauncherState.on_summon_settings(
     frecency: FrecencyStore,
     now_s: u64,
 ) -> Vec<LauncherAction> {
+    state.clear_extension_on_hide()
     state.visible = true
     state.mode = .Settings { recording_hotkey: false, status_note: .None }
     state.query = ""
@@ -291,6 +322,7 @@ pub fn LauncherState.on_blur(mut state: LauncherState) -> Vec<LauncherAction> {
     if state.mode is .Settings { .. } {
         state.mode = .Settings { recording_hotkey: false, status_note: .None }
     }
+    state.clear_extension_on_hide()
     [.HidePanel { restore_pid: 0 }]
 }
 
@@ -393,6 +425,7 @@ priv fn launch_action_for(
         .App { path, bundle_id, .. } => {
             frecency.record_launch(entry.id, now_s)
             state.visible = false
+            state.clear_extension_on_hide()
             [
                 .LaunchApp {
                     path: path.clone()
@@ -403,16 +436,22 @@ priv fn launch_action_for(
                 .HidePanel { restore_pid: 0 }
             ]
         }
-        .Command { ext_id, command_id, .. } => {
+        .Command { ext_id, command_id, keyword, view, filter, .. } => {
+            let _ = keyword
             frecency.record_launch(entry.id, now_s)
-            [
-                .OpenCommand {
-                    ext_id: ext_id.clone()
-                    command_id: command_id.clone()
-                    query: state.query.clone()
-                }
-                .SaveFrecency
-            ]
+            let acts = state.start_extension_command(
+                ext_id,
+                command_id,
+                entry.name,
+                view,
+                filter,
+                state.query.clone(),
+            )
+            acts.push(.SaveFrecency)
+            if state.mode is .Extension {
+                acts.push(.ResizePanel { height_pt: compute_panel_height(state) })
+            }
+            move acts
         }
     }
 }
@@ -427,12 +466,30 @@ pub fn LauncherState.reduce(
 ) -> Vec<LauncherAction> {
     match move msg {
         .QueryChanged(q) => {
+            if state.mode is .Extension {
+                return state.reduce_ext_query(move q)
+            }
+            let old_query = state.query.clone()
+            let keyword_actions_opt = state.try_keyword_open(
+                old_query,
+                q,
+                index,
+                mut ranker,
+                mut frecency,
+                now_s,
+            )
+            if keyword_actions_opt is .Some(actions) {
+                return move actions
+            }
             state.query = move q
             state.selected = 0u64
             state.rerank(index, mut ranker, frecency, now_s)
             [.ResizePanel { height_pt: compute_panel_height(state) }]
         }
         .MoveNext => {
+            if state.mode is .Extension {
+                return state.reduce_ext_move(true)
+            }
             let n = state.results.len()
             if n > 0u64 {
                 state.selected = (state.selected + 1u64) % n
@@ -440,14 +497,27 @@ pub fn LauncherState.reduce(
             []
         }
         .MovePrev => {
+            if state.mode is .Extension {
+                return state.reduce_ext_move(false)
+            }
             let n = state.results.len()
             if n > 0u64 {
                 state.selected = if state.selected == 0u64 { n - 1u64 } else { state.selected - 1u64 }
             }
             []
         }
-        .ActivateSelected => launch_action_for(mut state, state.selected, index, mut frecency, now_s)
-        .ActivateIndex(ix) => launch_action_for(mut state, ix, index, mut frecency, now_s)
+        .ActivateSelected => {
+            if state.mode is .Extension {
+                return state.reduce_ext_activate_selected()
+            }
+            launch_action_for(mut state, state.selected, index, mut frecency, now_s)
+        }
+        .ActivateIndex(ix) => {
+            if state.mode is .Extension {
+                return state.reduce_ext_activate_index(ix)
+            }
+            launch_action_for(mut state, ix, index, mut frecency, now_s)
+        }
         .RevealSelected => {
             if state.selected >= state.results.len() {
                 return []
@@ -461,6 +531,9 @@ pub fn LauncherState.reduce(
             ]
         }
         .EscapePressed => {
+            if state.mode is .Extension {
+                return state.reduce_ext_escape()
+            }
             if state.mode is .Settings { recording_hotkey, .. } {
                 if recording_hotkey {
                     state.mode = .Settings { recording_hotkey: false, status_note: .None }
@@ -482,6 +555,7 @@ pub fn LauncherState.reduce(
                 ]
             } else {
                 state.visible = false
+                state.clear_extension_on_hide()
                 [.HidePanel { restore_pid: state.prev_app_pid }]
             }
         }
@@ -493,6 +567,7 @@ pub fn LauncherState.reduce(
                     .FocusSearch
                 ]
             } else {
+                state.clear_extension_on_hide()
                 state.mode = .Settings { recording_hotkey: false, status_note: .None }
                 [.ResizePanel { height_pt: compute_panel_height(state) }]
             }
@@ -533,6 +608,38 @@ pub fn LauncherState.reduce(
         .RevealStagedUpdate => {
             if state.update_state is .ReadyToInstall { staged } {
                 [.RevealApp { path: staged.staged_app_path.clone() }]
+            } else {
+                []
+            }
+        }
+        .ExtReplied { token, reply } => state.reduce_ext_replied(token, move reply)
+        .ExtFailed { token, reason, log_tail } => state.reduce_ext_failed(token, reason, log_tail)
+        .ActivateSecondary => {
+            if state.mode is .Extension {
+                state.reduce_ext_activate_secondary()
+            } else {
+                []
+            }
+        }
+        .RunAction(ix) => {
+            if state.mode is .Extension {
+                state.reduce_ext_run_action(ix)
+            } else {
+                []
+            }
+        }
+        .OpenActionMenu => {
+            if state.mode is .Extension {
+                state.reduce_ext_open_menu()
+            } else {
+                []
+            }
+        }
+        .Retry => state.reduce_ext_retry()
+        .OpenLog => state.reduce_ext_open_log()
+        .Back => {
+            if state.mode is .Extension {
+                state.reduce_ext_back()
             } else {
                 []
             }

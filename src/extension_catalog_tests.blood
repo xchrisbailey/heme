@@ -104,7 +104,7 @@ test "catalog adds commands from enabled extensions after apps in stable order" 
     assert cmd0.alt_name == "pr"
     assert cmd0.label == "Alpha Tools"
     match cmd0.kind {
-        .Command { ext_id, command_id, icon } => {
+        .Command { ext_id, command_id, icon, .. } => {
             assert ext_id == "alpha"
             assert command_id == "search"
             assert icon is .Symbol { .. }
@@ -225,13 +225,20 @@ test "activating a command records frecency and returns OpenCommand without hidi
     assert !state.results.is_empty()
     let actions = state.reduce(.ActivateSelected, catalog, mut ranker, mut frec, now)
     assert state.visible
-    assert actions.len() == 2u64
+    assert state.mode is .Extension
+    assert actions.len() == 3u64
     assert actions[1] is .SaveFrecency
+    assert actions[2] is .ResizePanel { .. }
     match actions[0] {
-        .OpenCommand { ext_id, command_id, query } => {
+        .SendExtRequest { ext_id, req, .. } => {
             assert ext_id == "alpha"
-            assert command_id == "search"
-            assert query == "pr"
+            match req {
+                .Open { command, query } => {
+                    assert command == "search"
+                    assert query == "pr"
+                }
+                _ => assert false
+            }
         }
         _ => assert false
     }
@@ -411,6 +418,8 @@ priv fn build_mixed_350() -> AppIndex {
             title: "Search Pull Requests ${i}"
             keyword: if i == 0u64 { "pr" } else { "kw${i}" }
             icon: .Symbol("star")
+            view: .List
+            filter: .Heme
         }))
     }
     AppIndex { apps: move entries }

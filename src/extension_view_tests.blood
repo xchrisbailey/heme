@@ -1,0 +1,1135 @@
+namespace heme
+
+priv fn cmd_entry(
+    ext_id: str,
+    command_id: str,
+    title: str,
+    keyword: str,
+    view: ViewKind,
+    filter: FilterMode,
+) -> AppEntry {
+    AppEntry.make_command(CommandEntrySpec {
+        ext_id: ext_id.clone()
+        ext_name: "Ext ${ext_id}"
+        command_id: command_id.clone()
+        title: title.clone()
+        keyword: keyword.clone()
+        icon: .Symbol("star")
+        view
+        filter
+    })
+}
+
+priv fn sample_ext_index() -> AppIndex {
+    AppIndex {
+        apps: [
+            AppEntry.make("Preview", "", "/Applications/Preview.app", "/Applications/Preview.app", "com.apple.Preview", "Applications", 1i64)
+            AppEntry.make("Safari", "", "/Applications/Safari.app", "/Applications/Safari.app", "com.apple.Safari", "Applications", 2i64)
+            AppEntry.make("Visual Studio Code", "Code", "/Applications/Code.app", "/Applications/Code.app", "com.microsoft.VSCode", "Applications", 3i64)
+            cmd_entry("alpha", "search", "Search Pull Requests", "pr", .List, .Heme)
+            cmd_entry("alpha", "issues", "List Issues", "issue", .List, .Extension)
+            cmd_entry("alpha", "detail", "Show Detail", "detail", .Detail, .Heme)
+            cmd_entry("beta", "search", "Beta PR Search", "pr", .List, .Heme)
+            cmd_entry("alpha", "run", "Run Silent", "run", .NoView, .Heme)
+        ]
+    }
+}
+
+priv fn ext_test_app() -> LauncherApp {
+    let idx = sample_ext_index()
+    let frec = FrecencyStore.new()
+    let state = LauncherState.new(Config.default(), true, .RequiresAppBundle)
+    let ranker = Ranker.new()
+    let running: Set<str> = Set.new()
+    let _ = state.on_summon(42, true, move running, idx, mut ranker, frec, 10_000u64)
+    LauncherApp {
+        state: move state
+        index: idx
+        ranker
+        frecency: frec
+        now_s: 10_000u64
+        pending_actions: []
+    }
+}
+
+priv fn reduce_ext(mut app: LauncherApp, move msg: LauncherMsg) -> Vec<LauncherAction> {
+    app.state.reduce(move msg, app.index, mut app.ranker, mut app.frecency, app.now_s)
+}
+
+priv fn ext_act(id: str, title: str, move effects: Option<Vec<ExtEffect>>) -> ExtAction {
+    ExtAction { id: id.clone(), title: title.clone(), effects }
+}
+
+priv fn ext_item(id: str, title: str, move actions: Vec<ExtAction>) -> ExtItem {
+    ExtItem {
+        id: id.clone()
+        title: title.clone()
+        subtitle: ""
+        accessory: ""
+        icon: ""
+        keywords: []
+        actions
+    }
+}
+
+priv fn ext_list_data(move items: Vec<ExtItem>) -> ExtViewData {
+    .List { items, placeholder: "Search items", empty: "Nothing found", truncated: false }
+}
+
+priv fn ext_detail_data(move actions: Vec<ExtAction>) -> ExtViewData {
+    .Detail { markdown: "# Detail", metadata: [], actions }
+}
+
+priv fn ext_items_abc() -> Vec<ExtItem> {
+    let copy_effect: Vec<ExtEffect> = [.Toast { message: "copied", tone: .Success }]
+    [
+        ext_item("a", "Alpha", [
+            ext_act("open", "Open", .None)
+            ext_act("copy", "Copy", .Some(copy_effect))
+            ext_act("noop", "Noop", .Some([]))
+        ])
+        ext_item("b", "Beta", [
+            ext_act("go-b", "Go B", .None)
+        ])
+        ext_item("c", "Gamma", [])
+    ]
+}
+
+priv fn reply_list(move items: Vec<ExtItem>, move effects: Vec<ExtEffect>) -> ExtReply {
+    ExtReply { view: .Some(ext_list_data(move items)), effects }
+}
+
+priv fn reply_detail(move actions: Vec<ExtAction>, move effects: Vec<ExtEffect>) -> ExtReply {
+    ExtReply { view: .Some(ext_detail_data(move actions)), effects }
+}
+
+priv fn reply_effects(move effects: Vec<ExtEffect>) -> ExtReply {
+    ExtReply { view: .None, effects }
+}
+
+priv fn first_request_token(actions: Vec<LauncherAction>) -> u64 {
+    let token = 0u64
+    for act in actions {
+        match act {
+            .SendExtRequest { token: t, .. } => token = t
+            .ScheduleExtQuery { token: t, .. } => token = t
+            _ => ()
+        }
+    }
+    token
+}
+
+priv fn open_ready_pr(mut app: LauncherApp) -> u64 {
+    let _ = reduce_ext(mut app, .QueryChanged("pr"))
+    let acts = reduce_ext(mut app, .ActivateSelected)
+    let token = first_request_token(acts)
+    let _ = reduce_ext(mut app, .ExtReplied { token, reply: reply_list(ext_items_abc(), []) })
+    token
+}
+
+
+test "extension open pushes loading view, sends open request and keeps panel height steady" {
+    let app = ext_test_app()
+    let _ = reduce_ext(mut app, .QueryChanged("pr"))
+    assert app.state.results.len() >= 1u64
+    let full_height = SEARCH_BAR_H_PT + 1.0 + 8.0 + app.state.config.max_results.to_f32() * ROW_H_PT + 8.0 + 1.0 + FOOTER_H_PT
+    let actions = reduce_ext(mut app, .ActivateSelected)
+    assert app.state.mode is .Extension
+    assert app.state.visible
+    assert app.state.query.is_empty()
+    assert app.state.results.is_empty()
+    assert app.state.ext_views.views.len() == 1u64
+    assert app.state.ext_views.views[0].status is .Loading
+    assert app.state.ext_views.views[0].body is .None
+    assert app.state.ext_views.views[0].title == "Search Pull Requests"
+    assert app.state.ext_views.views[0].query == "pr"
+    assert app.state.ext_views.views[0].filter is .Heme
+    assert compute_panel_height(app.state) == full_height
+    assert actions.len() == 3u64
+    let token = first_request_token(actions)
+    assert token == app.state.ext_views.views[0].token
+    match actions[0] {
+        .SendExtRequest { ext_id, req, .. } => {
+            assert ext_id == "alpha"
+            match req {
+                .Open { command, query } => {
+                    assert command == "search"
+                    assert query == "pr"
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    assert actions[1] is .SaveFrecency
+    match actions[2] {
+        .ResizePanel { height_pt } => assert height_pt == full_height
+        _ => assert false
+    }
+
+    // Enter while Loading with no body does nothing.
+    assert reduce_ext(mut app, .ActivateSelected).is_empty()
+    assert app.state.ext_views.views.len() == 1u64
+
+    let reply_actions = reduce_ext(mut app, .ExtReplied { token, reply: reply_list(ext_items_abc(), []) })
+    assert reply_actions.is_empty()
+    assert app.state.ext_views.views[0].status is .Ready
+    assert app.state.ext_views.views[0].visible.len() == 3u64
+    assert app.state.ext_views.views[0].visible[0] == 0u64
+    assert app.state.ext_views.views[0].visible[2] == 2u64
+    assert app.state.ext_views.views[0].selected == 0u64
+    assert app.state.ext_views.views[0].placeholder == "Search items"
+    assert compute_panel_height(app.state) == full_height
+}
+
+test "extension no-view commands stay in search, apply effects and report failures" {
+    let app = ext_test_app()
+    let _ = reduce_ext(mut app, .QueryChanged("run"))
+    let actions = reduce_ext(mut app, .ActivateSelected)
+    assert app.state.mode is .Search
+    assert app.state.visible
+    assert app.state.ext_views.views.is_empty()
+    assert app.state.ext_noview_pending.len() == 1u64
+    assert actions.len() == 2u64
+    assert actions[1] is .SaveFrecency
+    let token = first_request_token(actions)
+    match actions[0] {
+        .SendExtRequest { ext_id, req, .. } => {
+            assert ext_id == "alpha"
+            assert req is .Open { .. }
+        }
+        _ => assert false
+    }
+
+    // A toast effect in search becomes a search note.
+    let _ = reduce_ext(mut app, .ExtReplied {
+        token
+        reply: reply_effects([.Toast { message: "All done", tone: .Success }])
+    })
+    assert app.state.visible
+    let .Some(note) = app.state.ext_note else { assert false; return }
+    assert note.message == "All done"
+    assert note.tone is .Success
+    assert !note.retryable
+
+    // A returned view for a no-view command is an error message.
+    let _ = reduce_ext(mut app, .QueryChanged("run"))
+    let acts2 = reduce_ext(mut app, .ActivateSelected)
+    let token2 = first_request_token(acts2)
+    let _ = reduce_ext(mut app, .ExtReplied { token: token2, reply: reply_list(ext_items_abc(), []) })
+    let .Some(note2) = app.state.ext_note else { assert false; return }
+    assert note2.tone is .Error
+    assert note2.message.contains("no view")
+    assert !note2.retryable
+
+    // A failure becomes a retryable failure note in search.
+    let _ = reduce_ext(mut app, .QueryChanged("run"))
+    let acts3 = reduce_ext(mut app, .ActivateSelected)
+    let token3 = first_request_token(acts3)
+    let _ = reduce_ext(mut app, .ExtFailed { token: token3, reason: "crashed", log_tail: "stderr tail" })
+    let .Some(note3) = app.state.ext_note else { assert false; return }
+    assert note3.message == "crashed"
+    assert note3.log_tail == "stderr tail"
+    assert note3.tone is .Error
+    assert note3.retryable
+    assert note3.ext_id == "alpha"
+    let retry_acts = reduce_ext(mut app, .Retry)
+    assert retry_acts.len() == 1u64
+    let token4 = first_request_token(retry_acts)
+    assert token4 != token3
+    assert app.state.ext_note is .None
+    assert app.state.ext_noview_pending.len() == 1u64
+    assert app.state.ext_noview_pending[0].token == token4
+    // A duplicate late failure for the old token changes nothing.
+    let _ = reduce_ext(mut app, .ExtFailed { token: token3, reason: "late", log_tail: "" })
+    assert app.state.ext_note is .None
+
+    // Open in a no-view command still hides the panel and drops later toast.
+    let _ = reduce_ext(mut app, .QueryChanged("run"))
+    let acts5 = reduce_ext(mut app, .ActivateSelected)
+    let token5 = first_request_token(acts5)
+    let open_acts = reduce_ext(mut app, .ExtReplied {
+        token: token5
+        reply: reply_effects([
+            .Open { target: "https://example.com" }
+            .Toast { message: "hidden", tone: .Info }
+        ])
+    })
+    assert open_acts.len() == 2u64
+    match open_acts[0] {
+        .OpenTarget { target, app: app_name } => {
+            assert target == "https://example.com"
+            assert app_name.is_empty()
+        }
+        _ => assert false
+    }
+    assert open_acts[1] is .HidePanel { restore_pid: 0 }
+    assert !app.state.visible
+    assert app.state.ext_note is .None
+    assert app.state.ext_noview_pending.is_empty()
+}
+
+test "keyword opening picks the highest ranked command and leaves ordinary space searches alone" {
+    let app = ext_test_app()
+    app.frecency.record_launch("ext:beta/search", app.now_s - 5u64)
+    let _ = reduce_ext(mut app, .QueryChanged("p"))
+    let _ = reduce_ext(mut app, .QueryChanged("pr"))
+    assert app.state.mode is .Search
+    let acts = reduce_ext(mut app, .QueryChanged("pr fix"))
+    assert app.state.mode is .Extension
+    assert app.state.visible
+    assert app.state.ext_views.views.len() == 1u64
+    assert app.state.ext_views.views[0].ext_id == "beta"
+    assert app.state.ext_views.views[0].command_id == "search"
+    assert app.state.ext_views.views[0].title == "Beta PR Search"
+    assert app.state.ext_views.views[0].query == "fix"
+    assert app.state.query.is_empty()
+    assert acts.len() == 3u64
+    let token = first_request_token(acts)
+    assert token == app.state.ext_views.views[0].token
+    match acts[0] {
+        .SendExtRequest { ext_id, req, .. } => {
+            assert ext_id == "beta"
+            match req {
+                .Open { command, query } => {
+                    assert command == "search"
+                    assert query == "fix"
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    assert acts[1] is .SaveFrecency
+    assert acts[2] is .ResizePanel { .. }
+
+    // Pasting the whole keyword and rest in one edit also opens it.
+    let app6 = ext_test_app()
+    let paste_acts = reduce_ext(mut app6, .QueryChanged("pr pull"))
+    assert app6.state.mode is .Extension
+    assert app6.state.ext_views.views[0].query == "pull"
+    let paste_token = first_request_token(paste_acts)
+    assert paste_token == app6.state.ext_views.views[0].token
+
+    // Case-insensitive keyword with the rest empty.
+    let app2 = ext_test_app()
+    let _ = reduce_ext(mut app2, .QueryChanged("PR"))
+    let _ = reduce_ext(mut app2, .QueryChanged("PR "))
+    assert app2.state.mode is .Extension
+    assert app2.state.ext_views.views[0].query.is_empty()
+
+    // Typing past an app name that starts with the keyword does not trigger it.
+    let app3 = ext_test_app()
+    let _ = reduce_ext(mut app3, .QueryChanged("pr"))
+    assert app3.state.mode is .Search
+    let _ = reduce_ext(mut app3, .QueryChanged("pre"))
+    assert app3.state.mode is .Search
+    assert app3.state.results.len() >= 1u64
+    assert app3.index.apps[app3.state.results[0].app_idx].name == "Preview"
+
+    // A query whose first word is not a keyword keeps ordinary space search.
+    let app4 = ext_test_app()
+    let _ = reduce_ext(mut app4, .QueryChanged("visual"))
+    let _ = reduce_ext(mut app4, .QueryChanged("visual "))
+    let _ = reduce_ext(mut app4, .QueryChanged("visual s"))
+    assert app4.state.mode is .Search
+    assert app4.state.query == "visual s"
+    assert app4.state.results.len() >= 1u64
+    assert app4.index.apps[app4.state.results[0].app_idx].name == "Visual Studio Code"
+
+    // Returning to search shows an empty query and does not re-trigger the keyword.
+    let app5 = ext_test_app()
+    let _ = reduce_ext(mut app5, .QueryChanged("pr"))
+    let _ = reduce_ext(mut app5, .QueryChanged("pr "))
+    assert app5.state.mode is .Extension
+    assert app5.state.ext_views.views[0].query.is_empty()
+    let back = reduce_ext(mut app5, .EscapePressed)
+    assert app5.state.mode is .Search
+    assert app5.state.query.is_empty()
+    assert app5.state.results.is_empty()
+    assert back.len() == 2u64
+    assert back[0] is .ResizePanel { .. }
+    assert back[1] is .FocusSearch
+}
+
+test "escape steps, back, and nested push and pop navigate extension views" {
+    let app = ext_test_app()
+    let _ = open_ready_pr(mut app)
+    assert app.state.mode is .Extension
+    assert app.state.ext_views.views[0].query == "pr"
+    let _ = reduce_ext(mut app, .QueryChanged("abc"))
+    assert app.state.ext_views.views[0].query == "abc"
+    let menu_acts = reduce_ext(mut app, .OpenActionMenu)
+    assert menu_acts.is_empty()
+    match app.state.ext_views.views[0].menu {
+        .Some(menu) => assert menu.selected == 0u64
+        .None => assert false
+    }
+    let _ = reduce_ext(mut app, .MoveNext)
+    match app.state.ext_views.views[0].menu {
+        .Some(menu) => assert menu.selected == 1u64
+        .None => assert false
+    }
+    let esc_menu = reduce_ext(mut app, .EscapePressed)
+    assert esc_menu.is_empty()
+    assert app.state.ext_views.views[0].menu is .None
+    assert app.state.ext_views.views[0].query == "abc"
+    let _ = reduce_ext(mut app, .MoveNext)
+    assert app.state.ext_views.views[0].selected == 1u64
+
+    let esc_query = reduce_ext(mut app, .EscapePressed)
+    assert esc_query.is_empty()
+    assert app.state.ext_views.views[0].query.is_empty()
+    assert app.state.ext_views.views[0].selected == 0u64
+    assert app.state.mode is .Extension
+    assert app.state.ext_views.views.len() == 1u64
+
+    let esc_root = reduce_ext(mut app, .EscapePressed)
+    assert app.state.mode is .Search
+    assert app.state.visible
+    assert app.state.query.is_empty()
+    assert app.state.results.is_empty()
+    assert app.state.ext_views.views.is_empty()
+    assert esc_root.len() == 2u64
+    let search_height = compute_panel_height(app.state)
+    assert search_height == SEARCH_BAR_H_PT
+    assert esc_root[0] is .ResizePanel { .. }
+    assert esc_root[1] is .FocusSearch
+
+    // Nested push and pop, including Back from the child and from the root.
+    let app2 = ext_test_app()
+    let root_token = open_ready_pr(mut app2)
+    let push_reply = reply_effects([.Push {
+        view: std.Box.new(ext_detail_data([
+            ext_act("d1", "Detail One", .None)
+            ext_act("d2", "Detail Two", .None)
+        ]))
+    }])
+    let push_acts = reduce_ext(mut app2, .ExtReplied { token: root_token, reply: push_reply })
+    assert push_acts.is_empty()
+    assert app2.state.ext_views.views.len() == 2u64
+    assert app2.state.ext_views.views[0].token == root_token
+    let child_token = app2.state.ext_views.views[1].token
+    assert child_token != root_token
+    assert app2.state.ext_views.views[1].body is .Some { .. }
+    assert app2.state.mode is .Extension
+    let back_child = reduce_ext(mut app2, .Back)
+    assert back_child.is_empty()
+    assert app2.state.ext_views.views.len() == 1u64
+    assert app2.state.ext_views.views[0].token == root_token
+    let back_root = reduce_ext(mut app2, .Back)
+    assert app2.state.mode is .Search
+    assert app2.state.ext_views.views.is_empty()
+    assert back_root.len() == 2u64
+
+    // Escape on a pushed view pops only the child.
+    let app3 = ext_test_app()
+    let t3 = open_ready_pr(mut app3)
+    let _ = reduce_ext(mut app3, .ExtReplied {
+        token: t3
+        reply: reply_effects([.Push { view: std.Box.new(ext_detail_data([])) }])
+    })
+    assert app3.state.ext_views.views.len() == 2u64
+    let _ = reduce_ext(mut app3, .EscapePressed)
+    assert app3.state.ext_views.views.len() == 1u64
+    assert app3.state.mode is .Extension
+    assert app3.state.ext_views.views[0].token == t3
+}
+
+test "extension actions run locally, open the menu and send action requests" {
+    let app = ext_test_app()
+    let token0 = open_ready_pr(mut app)
+    assert app.state.ext_views.views[0].selected == 0u64
+    // Enter runs the first action of the selected item, which has no effects.
+    let acts = reduce_ext(mut app, .ActivateSelected)
+    assert acts.len() == 1u64
+    let act_token = first_request_token(acts)
+    assert act_token != token0
+    assert app.state.ext_views.views[0].token == act_token
+    assert app.state.ext_action_tokens.contains(act_token)
+    assert app.state.ext_views.views[0].status is .Loading
+    assert app.state.ext_views.views[0].body is .Some { .. }
+    match acts[0] {
+        .SendExtRequest { ext_id, req, .. } => {
+            assert ext_id == "alpha"
+            match req {
+                .Action { command, action, item } => {
+                    assert command == "search"
+                    assert action == "open"
+                    match item {
+                        .Some(id) => assert id == "a"
+                        .None => assert false
+                    }
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+    let reply_acts = reduce_ext(mut app, .ExtReplied { token: act_token, reply: ExtReply { view: .None, effects: [] } })
+    assert reply_acts.is_empty()
+    assert app.state.ext_views.views[0].status is .Ready
+    assert !app.state.ext_action_tokens.contains(act_token)
+
+    // Cmd+Enter runs the second action, which has its own effects, without a request.
+    let local_acts = reduce_ext(mut app, .ActivateSecondary)
+    assert local_acts.is_empty()
+    assert app.state.ext_views.views[0].token == act_token
+    let .Some(toast) = app.state.ext_views.views[0].toast else { assert false; return }
+    assert toast.message == "copied"
+    assert toast.tone is .Success
+    assert app.state.ext_views.views[0].status is .Ready
+
+    // An action with an empty effects list also stays local.
+    let noop_acts = reduce_ext(mut app, .RunAction(2u64))
+    assert noop_acts.is_empty()
+    assert app.state.ext_views.views[0].token == act_token
+    assert app.state.ext_views.views[0].toast is .None
+
+    // Move to item b and run its action through the action menu.
+    let _ = reduce_ext(mut app, .MoveNext)
+    assert app.state.ext_views.views[0].selected == 1u64
+    let _ = reduce_ext(mut app, .OpenActionMenu)
+    let menu_acts = reduce_ext(mut app, .ActivateSelected)
+    assert menu_acts.len() == 1u64
+    match menu_acts[0] {
+        .SendExtRequest { req, .. } => match req {
+            .Action { action, item, .. } => {
+                assert action == "go-b"
+                match item {
+                    .Some(id) => assert id == "b"
+                    .None => assert false
+                }
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+    assert app.state.ext_views.views[0].menu is .None
+
+    // Cmd+1..9 runs the first action of that visible row, not the selected one.
+    let row_acts = reduce_ext(mut app, .ActivateIndex(0u64))
+    assert row_acts.len() == 1u64
+    match row_acts[0] {
+        .SendExtRequest { req, .. } => match req {
+            .Action { action, item, .. } => {
+                assert action == "open"
+                match item {
+                    .Some(id) => assert id == "a"
+                    .None => assert false
+                }
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+    assert reduce_ext(mut app, .ActivateIndex(5u64)).is_empty()
+
+    // Detail views use their own action list.
+    let app2 = ext_test_app()
+    let _ = reduce_ext(mut app2, .QueryChanged("detail"))
+    let open_detail = reduce_ext(mut app2, .ActivateSelected)
+    let detail_token = first_request_token(open_detail)
+    let _ = reduce_ext(mut app2, .ExtReplied {
+        token: detail_token
+        reply: reply_detail([
+            ext_act("d1", "Detail One", .None)
+            ext_act("d2", "Detail Two", .None)
+        ], [])
+    })
+    let d1_acts = reduce_ext(mut app2, .ActivateSelected)
+    assert d1_acts.len() == 1u64
+    match d1_acts[0] {
+        .SendExtRequest { req, .. } => match req {
+            .Action { action, item, .. } => {
+                assert action == "d1"
+                assert item is .None
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+    let d2_acts = reduce_ext(mut app2, .ActivateSecondary)
+    assert d2_acts.len() == 1u64
+    match d2_acts[0] {
+        .SendExtRequest { req, .. } => match req {
+            .Action { action, item, .. } => {
+                assert action == "d2"
+                assert item is .None
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+    let log_acts = reduce_ext(mut app2, .OpenLog)
+    assert log_acts.len() == 1u64
+    assert log_acts[0] is .OpenLog { ext_id: "alpha" }
+}
+
+test "extension query filters, selection preservation and late query replies" {
+    let app = ext_test_app()
+    let _ = reduce_ext(mut app, .QueryChanged("issue"))
+    let open_acts = reduce_ext(mut app, .ActivateSelected)
+    let token = first_request_token(open_acts)
+    assert app.state.ext_views.views[0].filter is .Extension
+    let _ = reduce_ext(mut app, .ExtReplied {
+        token
+        reply: reply_list([
+            ext_item("i0", "Zero", [])
+            ext_item("i1", "One", [])
+            ext_item("i2", "Two", [])
+        ], [])
+    })
+    let _ = reduce_ext(mut app, .MoveNext)
+    assert app.state.ext_views.views[0].selected == 1u64
+
+    let q1_acts = reduce_ext(mut app, .QueryChanged("x"))
+    assert q1_acts.len() == 1u64
+    assert app.state.ext_views.views[0].query == "x"
+    assert app.state.ext_views.views[0].status is .Loading
+    assert app.state.ext_views.views[0].body is .Some { .. }
+    let q1_token = first_request_token(q1_acts)
+    assert q1_token != token
+    assert q1_token == app.state.ext_views.views[0].token
+    match q1_acts[0] {
+        .ScheduleExtQuery { ext_id, command_id, text, .. } => {
+            assert ext_id == "alpha"
+            assert command_id == "issues"
+            assert text == "x"
+        }
+        _ => assert false
+    }
+
+    // The selected item id moves to its new row when it still exists.
+    let _ = reduce_ext(mut app, .ExtReplied {
+        token: q1_token
+        reply: reply_list([
+            ext_item("i3", "Three", [])
+            ext_item("i2", "Two", [])
+            ext_item("i1", "One", [])
+        ], [])
+    })
+    assert app.state.ext_views.views[0].selected == 2u64
+
+    // When the item is gone, the old index clamps to the last row.
+    let q2_acts = reduce_ext(mut app, .QueryChanged("xy"))
+    let q2_token = first_request_token(q2_acts)
+    let _ = reduce_ext(mut app, .ExtReplied {
+        token: q2_token
+        reply: reply_list([ext_item("i0", "Zero", [])], [])
+    })
+    assert app.state.ext_views.views[0].selected == 0u64
+    // A late reply to the earlier query token is dropped.
+    let late = reduce_ext(mut app, .ExtReplied {
+        token: q1_token
+        reply: reply_list([ext_item("late", "Late", [])], [.Copy { text: "late" }])
+    })
+    assert late.is_empty()
+    assert app.state.ext_views.views[0].body is .Some { .. }
+    assert app.state.mode is .Extension
+
+    // Clamp from a middle index.
+    let q3_acts = reduce_ext(mut app, .QueryChanged("z"))
+    let q3_token = first_request_token(q3_acts)
+    let _ = reduce_ext(mut app, .ExtReplied {
+        token: q3_token
+        reply: reply_list([
+            ext_item("a", "A", [])
+            ext_item("b", "B", [])
+            ext_item("c", "C", [])
+        ], [])
+    })
+    let _ = reduce_ext(mut app, .MoveNext)
+    let _ = reduce_ext(mut app, .MoveNext)
+    assert app.state.ext_views.views[0].selected == 2u64
+    let q4_acts = reduce_ext(mut app, .QueryChanged("zz"))
+    let q4_token = first_request_token(q4_acts)
+    let _ = reduce_ext(mut app, .ExtReplied {
+        token: q4_token
+        reply: reply_list([ext_item("a", "A", []), ext_item("b9", "B9", [])], [])
+    })
+    assert app.state.ext_views.views[0].selected == 1u64
+
+    // Heme-filtered views update locally without sending a query request.
+    let app2 = ext_test_app()
+    let heme_token = open_ready_pr(mut app2)
+    let local_acts = reduce_ext(mut app2, .QueryChanged("abc"))
+    assert local_acts.is_empty()
+    assert app2.state.ext_views.views[0].query == "abc"
+    assert app2.state.ext_views.views[0].token == heme_token
+    assert app2.state.ext_views.views[0].status is .Ready
+
+    // Escape clearing an extension-filtered query sends an empty query with a fresh token.
+    let app3 = ext_test_app()
+    let _ = reduce_ext(mut app3, .QueryChanged("issue"))
+    let open3 = reduce_ext(mut app3, .ActivateSelected)
+    let token3 = first_request_token(open3)
+    let _ = reduce_ext(mut app3, .ExtReplied { token: token3, reply: reply_list([ext_item("i0", "Zero", [])], []) })
+    let qa = reduce_ext(mut app3, .QueryChanged("a"))
+    let qt = first_request_token(qa)
+    let esc = reduce_ext(mut app3, .EscapePressed)
+    assert esc.len() == 1u64
+    let esc_token = first_request_token(esc)
+    assert esc_token != qt
+    assert app3.state.ext_views.views[0].query.is_empty()
+    assert app3.state.ext_views.views[0].selected == 0u64
+    match esc[0] {
+        .ScheduleExtQuery { text, .. } => assert text.is_empty()
+        _ => assert false
+    }
+}
+
+test "extension failures keep the last body, retry with a fresh token and drop late replies" {
+    let app = ext_test_app()
+    let _ = open_ready_pr(mut app)
+    let _ = reduce_ext(mut app, .ActivateSelected)
+    let action_acts = app.pending_actions
+    let _ = action_acts
+    let token_a = app.state.ext_views.views[0].token
+    assert app.state.ext_action_tokens.contains(token_a)
+    assert app.state.ext_views.views[0].status is .Loading
+
+    let fail_acts = reduce_ext(mut app, .ExtFailed { token: token_a, reason: "action failed", log_tail: "stderr" })
+    assert fail_acts.is_empty()
+    assert app.state.ext_views.views[0].status is .Failed { message: "action failed", log_tail: "stderr" }
+    assert app.state.ext_views.views[0].body is .Some { .. }
+    assert !app.state.ext_action_tokens.contains(token_a)
+    let rotated = app.state.ext_views.views[0].token
+    assert rotated != token_a
+
+    // A late reply to the failed action token cannot apply.
+    let late = reduce_ext(mut app, .ExtReplied {
+        token: token_a
+        reply: reply_effects([.Toast { message: "late", tone: .Error }])
+    })
+    assert late.is_empty()
+    assert app.state.ext_views.views[0].status is .Failed { .. }
+    assert app.state.ext_views.views[0].toast is .None
+
+    // Enter on Failed retries the same action request with a fresh token.
+    let retry_acts = reduce_ext(mut app, .ActivateSelected)
+    assert retry_acts.len() == 1u64
+    let retry_token = first_request_token(retry_acts)
+    assert retry_token != rotated
+    assert retry_token != token_a
+    assert app.state.ext_views.views[0].token == retry_token
+    assert app.state.ext_views.views[0].status is .Loading
+    assert app.state.ext_views.views[0].body is .Some { .. }
+    assert app.state.ext_action_tokens.contains(retry_token)
+    match retry_acts[0] {
+        .SendExtRequest { req, .. } => match req {
+            .Action { action, item, .. } => {
+                assert action == "open"
+                match item {
+                    .Some(id) => assert id == "a"
+                    .None => assert false
+                }
+            }
+            _ => assert false
+        }
+        _ => assert false
+    }
+    // Duplicate late failure for the old token is ignored.
+    let _ = reduce_ext(mut app, .ExtFailed { token: token_a, reason: "late", log_tail: "" })
+    assert app.state.ext_views.views[0].status is .Loading
+    let ok = reduce_ext(mut app, .ExtReplied {
+        token: retry_token
+        reply: reply_list([ext_item("a", "Alpha", [])], [])
+    })
+    assert ok.is_empty()
+    assert app.state.ext_views.views[0].status is .Ready
+
+    // Failure before any view body: Enter retries the open request.
+    let app2 = ext_test_app()
+    let _ = reduce_ext(mut app2, .QueryChanged("pr"))
+    let open_acts = reduce_ext(mut app2, .ActivateSelected)
+    let open_token = first_request_token(open_acts)
+    let _ = reduce_ext(mut app2, .ExtFailed { token: open_token, reason: "crash", log_tail: "tail" })
+    assert app2.state.ext_views.views[0].status is .Failed { message: "crash", log_tail: "tail" }
+    assert app2.state.ext_views.views[0].body is .None
+    assert reduce_ext(mut app2, .Retry).is_empty() == false
+    let retry2 = reduce_ext(mut app2, .Retry)
+    // First Retry already moved to Loading, so a second Retry is a no-op.
+    assert retry2.is_empty()
+    let app3 = ext_test_app()
+    let _ = reduce_ext(mut app3, .QueryChanged("pr"))
+    let open3 = reduce_ext(mut app3, .ActivateSelected)
+    let open3_token = first_request_token(open3)
+    let _ = reduce_ext(mut app3, .ExtFailed { token: open3_token, reason: "crash", log_tail: "tail" })
+    let enter_retry = reduce_ext(mut app3, .ActivateSelected)
+    assert enter_retry.len() == 1u64
+    let new_token = first_request_token(enter_retry)
+    assert new_token != open3_token
+    assert app3.state.ext_views.views[0].status is .Loading
+    match enter_retry[0] {
+        .SendExtRequest { ext_id, req, .. } => {
+            assert ext_id == "alpha"
+            match req {
+                .Open { command, query } => {
+                    assert command == "search"
+                    assert query == "pr"
+                }
+                _ => assert false
+            }
+        }
+        _ => assert false
+    }
+}
+
+test "extension effects hide, restore focus, validate targets and drop panel effects after hiding" {
+    let app = ext_test_app()
+    let token = open_ready_pr(mut app)
+    let acts = reduce_ext(mut app, .ExtReplied {
+        token
+        reply: reply_effects([
+            .Copy { text: "hello" }
+            .Toast { message: "after", tone: .Info }
+            .Push { view: std.Box.new(ext_detail_data([])) }
+            .Pop
+            .Open { target: "https://example.com" }
+            .Reveal { path: "/tmp/report.pdf" }
+            .Close
+        ])
+    })
+    assert acts.len() == 4u64
+    match acts[0] {
+        .CopyText { text } => assert text == "hello"
+        _ => assert false
+    }
+    assert acts[1] is .HidePanel { restore_pid: 42 }
+    match acts[2] {
+        .OpenTarget { target, app: app_name } => {
+            assert target == "https://example.com"
+            assert app_name.is_empty()
+        }
+        _ => assert false
+    }
+    match acts[3] {
+        .RevealPath { path } => assert path == "/tmp/report.pdf"
+        _ => assert false
+    }
+    assert !app.state.visible
+    assert app.state.mode is .Search
+    assert app.state.ext_views.views.is_empty()
+    assert app.state.ext_note is .None
+
+    // Invalid targets never reach the platform.
+    let app2 = ext_test_app()
+    let t2 = open_ready_pr(mut app2)
+    let bad = reduce_ext(mut app2, .ExtReplied {
+        token: t2
+        reply: reply_effects([
+            .Open { target: "javascript:alert(1)" }
+            .Reveal { path: "relative/file.pdf" }
+        ])
+    })
+    assert bad.is_empty()
+    assert app2.state.visible
+    assert app2.state.mode is .Extension
+    assert app2.state.ext_views.views.len() == 1u64
+    let ok_open = reduce_ext(mut app2, .ExtReplied {
+        token: t2
+        reply: reply_effects([.Open { target: "https://example.com" }])
+    })
+    assert ok_open.len() == 2u64
+    match ok_open[0] {
+        .OpenTarget { target, .. } => assert target == "https://example.com"
+        _ => assert false
+    }
+    assert ok_open[1] is .HidePanel { restore_pid: 0 }
+    assert !app2.state.visible
+
+    // Reveal hides without restoring focus.
+    let app3 = ext_test_app()
+    let t3 = open_ready_pr(mut app3)
+    let rev = reduce_ext(mut app3, .ExtReplied {
+        token: t3
+        reply: reply_effects([.Reveal { path: "/tmp/report.pdf" }])
+    })
+    assert rev.len() == 2u64
+    assert rev[0] is .RevealPath { path: "/tmp/report.pdf" }
+    assert rev[1] is .HidePanel { restore_pid: 0 }
+    assert !app3.state.visible
+
+    // Copy alone hides and restores the previous app.
+    let app4 = ext_test_app()
+    let t4 = open_ready_pr(mut app4)
+    let cp = reduce_ext(mut app4, .ExtReplied {
+        token: t4
+        reply: reply_effects([.Copy { text: "hi" }])
+    })
+    assert cp.len() == 2u64
+    assert cp[0] is .CopyText { text: "hi" }
+    assert cp[1] is .HidePanel { restore_pid: 42 }
+    assert !app4.state.visible
+
+    // Toast keeps the panel open and shows on the top view.
+    let app5 = ext_test_app()
+    let t5 = open_ready_pr(mut app5)
+    let toast_acts = reduce_ext(mut app5, .ExtReplied {
+        token: t5
+        reply: reply_effects([.Toast { message: "kept", tone: .Info }])
+    })
+    assert toast_acts.is_empty()
+    assert app5.state.visible
+    assert app5.state.ext_views.views[0].toast is .Some(ExtToast { message: "kept", tone: .Info })
+
+    // Close hides and restores the previous app.
+    let app6 = ext_test_app()
+    let t6 = open_ready_pr(mut app6)
+    let close_acts = reduce_ext(mut app6, .ExtReplied { token: t6, reply: reply_effects([.Close]) })
+    assert close_acts.len() == 1u64
+    assert close_acts[0] is .HidePanel { restore_pid: 42 }
+    assert !app6.state.visible
+    assert app6.state.ext_views.views.is_empty()
+}
+
+test "push and toast apply in order and pop on the root returns to search" {
+    let app = ext_test_app()
+    let root_token = open_ready_pr(mut app)
+    let push_acts = reduce_ext(mut app, .ExtReplied {
+        token: root_token
+        reply: reply_effects([
+            .Toast { message: "root", tone: .Info }
+            .Push { view: std.Box.new(ext_detail_data([ext_act("back", "Back", .Some([.Pop]))])) }
+        ])
+    })
+    assert push_acts.is_empty()
+    assert app.state.ext_views.views.len() == 2u64
+    let .Some(root_toast) = app.state.ext_views.views[0].toast else { assert false; return }
+    assert root_toast.message == "root"
+    assert app.state.ext_views.views[1].toast is .None
+    let child_token = app.state.ext_views.views[1].token
+    let child_acts = reduce_ext(mut app, .ExtReplied {
+        token: child_token
+        reply: reply_effects([
+            .Toast { message: "child", tone: .Success }
+            .Pop
+        ])
+    })
+    assert child_acts.is_empty()
+    assert app.state.ext_views.views.len() == 1u64
+    assert app.state.ext_views.views[0].token == root_token
+    assert app.state.mode is .Extension
+    let root_toast2 = app.state.ext_views.views[0].toast
+    assert root_toast2 is .Some(_)
+
+    // Pop on the first view returns to search and resizes.
+    let app2 = ext_test_app()
+    let t2 = open_ready_pr(mut app2)
+    let pop_root = reduce_ext(mut app2, .ExtReplied { token: t2, reply: reply_effects([.Pop]) })
+    assert pop_root.len() == 2u64
+    assert pop_root[0] is .ResizePanel { .. }
+    assert pop_root[1] is .FocusSearch
+    assert app2.state.mode is .Search
+    assert app2.state.ext_views.views.is_empty()
+    assert app2.state.visible
+    assert pop_root.len() == 2u64
+}
+
+test "stale action replies still apply copy, open and reveal but drop view and panel effects" {
+    let app = ext_test_app()
+    let _ = open_ready_pr(mut app)
+    let _ = reduce_ext(mut app, .ActivateSelected)
+    let action_token = app.state.ext_views.views[0].token
+    assert app.state.ext_action_tokens.contains(action_token)
+    let blur_acts = app.state.on_blur()
+    assert blur_acts.len() == 1u64
+    assert blur_acts[0] is .HidePanel { restore_pid: 0 }
+    assert !app.state.visible
+    assert app.state.ext_views.views.is_empty()
+    assert app.state.ext_action_tokens.contains(action_token)
+    let late = reduce_ext(mut app, .ExtReplied {
+        token: action_token
+        reply: ExtReply {
+            view: .Some(ext_list_data(ext_items_abc()))
+            effects: [
+                .Copy { text: "late" }
+                .Toast { message: "dropped", tone: .Error }
+                .Push { view: std.Box.new(ext_detail_data([])) }
+                .Pop
+                .Close
+                .Open { target: "https://example.com" }
+                .Reveal { path: "/tmp/late.pdf" }
+            ]
+        }
+    })
+    assert late.len() == 3u64
+    assert late[0] is .CopyText { text: "late" }
+    match late[1] {
+        .OpenTarget { target, .. } => assert target == "https://example.com"
+        _ => assert false
+    }
+    assert late[2] is .RevealPath { path: "/tmp/late.pdf" }
+    assert app.state.ext_views.views.is_empty()
+    assert app.state.ext_note is .None
+    assert !app.state.ext_action_tokens.contains(action_token)
+
+    // Escaping back to search while the panel is still visible uses the same rule.
+    let app2 = ext_test_app()
+    let _ = open_ready_pr(mut app2)
+    let _ = reduce_ext(mut app2, .ActivateSelected)
+    let token2 = app2.state.ext_views.views[0].token
+    let _ = reduce_ext(mut app2, .EscapePressed)
+    let esc_root = reduce_ext(mut app2, .EscapePressed)
+    assert esc_root.len() == 2u64
+    assert app2.state.mode is .Search
+    assert app2.state.visible
+    assert app2.state.ext_views.views.is_empty()
+    assert app2.state.ext_action_tokens.contains(token2)
+    let late2 = reduce_ext(mut app2, .ExtReplied {
+        token: token2
+        reply: reply_effects([
+            .Copy { text: "late" }
+            .Toast { message: "dropped", tone: .Error }
+            .Push { view: std.Box.new(ext_detail_data([])) }
+            .Pop
+            .Close
+            .Open { target: "https://example.com" }
+        ])
+    })
+    // Copy hides and restores the previous app; open still runs after the hide.
+    assert late2.len() == 3u64
+    assert late2[0] is .CopyText { text: "late" }
+    assert late2[1] is .HidePanel { restore_pid: 42 }
+    match late2[2] {
+        .OpenTarget { target, .. } => assert target == "https://example.com"
+        _ => assert false
+    }
+    assert !app2.state.visible
+
+    // A late reply to open/query of a closed view is dropped completely.
+    let app3 = ext_test_app()
+    let token3 = open_ready_pr(mut app3)
+    let _ = reduce_ext(mut app3, .EscapePressed)
+    let _ = reduce_ext(mut app3, .EscapePressed)
+    assert app3.state.mode is .Search
+    assert app3.state.visible
+    let dropped = reduce_ext(mut app3, .ExtReplied {
+        token: token3
+        reply: reply_list(ext_items_abc(), [.Copy { text: "no" }, .Open { target: "https://example.com" }])
+    })
+    assert dropped.is_empty()
+    assert app3.state.visible
+    assert app3.state.ext_note is .None
+    assert app3.state.ext_views.views.is_empty()
+}
+
+test "hiding the panel clears the extension stack and panel height never jumps" {
+    let app = ext_test_app()
+    app.state.config.max_results = 2u64
+    let full_height = SEARCH_BAR_H_PT + 1.0 + 8.0 + 2.0 * ROW_H_PT + 8.0 + 1.0 + FOOTER_H_PT
+    let _ = reduce_ext(mut app, .QueryChanged("s"))
+    assert app.state.results.len() == 2u64
+    assert compute_panel_height(app.state) == full_height
+
+    let _ = open_ready_pr(mut app)
+    assert app.state.mode is .Extension
+    assert compute_panel_height(app.state) == full_height
+    assert app.state.visible
+    let blur_acts = app.state.on_blur()
+    assert blur_acts.len() == 1u64
+    assert blur_acts[0] is .HidePanel { restore_pid: 0 }
+    assert !app.state.visible
+    assert app.state.mode is .Search
+    assert app.state.ext_views.views.is_empty()
+    assert app.state.query.is_empty()
+    assert app.state.results.is_empty()
+    assert compute_panel_height(app.state) == SEARCH_BAR_H_PT
+
+    let running: Set<str> = Set.new()
+    let summon_acts = app.state.on_summon(77, true, move running, app.index, mut app.ranker, app.frecency, app.now_s)
+    assert summon_acts.len() == 4u64
+    assert app.state.mode is .Search
+    assert app.state.ext_views.views.is_empty()
+    assert app.state.ext_note is .None
+
+    // Settings from an extension view clears the stack; Escape returns to plain search.
+    let app2 = ext_test_app()
+    let _ = open_ready_pr(mut app2)
+    let _ = reduce_ext(mut app2, .ToggleSettings)
+    assert app2.state.mode is .Settings { .. }
+    assert app2.state.ext_views.views.is_empty()
+    let back = reduce_ext(mut app2, .EscapePressed)
+    assert app2.state.mode is .Search
+    assert app2.state.ext_views.views.is_empty()
+    assert back.len() == 2u64
+
+    // Summon clears a no-view search note.
+    let app3 = ext_test_app()
+    let _ = reduce_ext(mut app3, .QueryChanged("run"))
+    let open3 = reduce_ext(mut app3, .ActivateSelected)
+    let t3 = first_request_token(open3)
+    let _ = reduce_ext(mut app3, .ExtReplied {
+        token: t3
+        reply: reply_effects([.Toast { message: "note", tone: .Info }])
+    })
+    assert app3.state.ext_note is .Some(_)
+    let empty: Set<str> = Set.new()
+    let _ = app3.state.on_summon(5, true, move empty, app3.index, mut app3.ranker, app3.frecency, app3.now_s)
+    assert app3.state.ext_note is .None
+}
+
+test "extension view routes backspace, Cmd+Enter, Cmd+K, and search Cmd+Enter still reveals" {
+    let app = ext_test_app()
+    let _ = open_ready_pr(mut app)
+    let _ = reduce_ext(mut app, .QueryChanged(""))
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    w.input_with(mut app, ui.Input.Focus { id: search_field_id() }, draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+
+    w.input_with(mut app, ui.Input.Key { key: .Char { ch: 107u32 }, mods: ui.Mods { cmd: true } }, draw_launcher, on_launcher_msg)
+    assert app.state.ext_views.views[0].menu is .Some(_)
+    w.input_with(mut app, ui.Input.Key { key: .Escape }, draw_launcher, on_launcher_msg)
+    assert app.state.ext_views.views[0].menu is .None
+    assert app.state.mode is .Extension
+
+    w.input_with(mut app, ui.Input.Key { key: .Enter, mods: ui.Mods { cmd: true } }, draw_launcher, on_launcher_msg)
+    let .Some(toast) = app.state.ext_views.views[0].toast else { assert false; return }
+    assert toast.message == "copied"
+    // Backspace in an empty query goes back to search.
+    w.input_with(mut app, ui.Input.Key { key: .Backspace }, draw_launcher, on_launcher_msg)
+    assert app.state.mode is .Search
+    assert app.state.ext_views.views.is_empty()
+}
+
+test "extension backspace edits a non-empty query and search Cmd+Enter keeps Reveal" {
+    let app = ext_test_app()
+    let _ = open_ready_pr(mut app)
+    let _ = reduce_ext(mut app, .QueryChanged("ab"))
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    w.input_with(mut app, ui.Input.Focus { id: search_field_id() }, draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    w.input_with(mut app, ui.Input.Key { key: .Backspace }, draw_launcher, on_launcher_msg)
+    assert app.state.mode is .Extension
+    assert app.state.ext_views.views[0].query == "a"
+    assert app.state.ext_views.views[0].selected == 1u64 || app.state.ext_views.views[0].selected == 0u64
+
+    let app2 = ext_test_app()
+    let _ = reduce_ext(mut app2, .QueryChanged("saf"))
+    assert app2.state.results.len() >= 1u64
+    assert app2.index.apps[app2.state.results[0].app_idx].name == "Safari"
+    let h2 = compute_panel_height(app2.state)
+    let w2 = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h2)
+    let shell2 = ui.FakeShell {}
+    let _ = w2.step_outline_with(app2, mut shell2, outline, draw_launcher)
+    w2.input_with(mut app2, ui.Input.Focus { id: search_field_id() }, draw_launcher, on_launcher_msg)
+    let _ = w2.step_outline_with(app2, mut shell2, outline, draw_launcher)
+    w2.input_with(mut app2, ui.Input.Key { key: .Enter, mods: ui.Mods { cmd: true } }, draw_launcher, on_launcher_msg)
+    assert !app2.state.visible
+    let revealed = false
+    for act in app2.pending_actions {
+        if act is .RevealApp { path, .. } {
+            if path.ends_with("Safari.app") { revealed = true }
+        }
+    }
+    assert revealed
+}

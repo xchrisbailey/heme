@@ -577,6 +577,7 @@ pub fn draw_launcher(app: LauncherApp, mut v: ui.View<LauncherMsg>) {
             .Settings { recording_hotkey, status_note } => {
                 draw_settings_mode(app, pal, recording_hotkey, status_note, mut v)
             }
+            .Extension => draw_extension_mode(app, pal, mut v)
         }
     }
 }

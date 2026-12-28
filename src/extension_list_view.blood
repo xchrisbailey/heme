@@ -1,0 +1,150 @@
+namespace heme
+
+pub fn draw_ext_icon(
+    mut v: ui.View<LauncherMsg>,
+    key: str,
+    icon: ExtIcon,
+    box_size: ui.Size,
+    symbol_color: ui.Color,
+) {
+    let kind: ui.IconKind = .File
+    let tint: ui.IconTint = .Native { alpha: 1.0 }
+    let pt_size: f32 = 0.0
+    let text = match icon {
+        .Symbol(name) => {
+            kind = .Symbol
+            tint = .Color { color: symbol_color }
+            pt_size = 20.0
+            name
+        }
+        .File(path) => path
+        .Emoji(glyph) => {
+            kind = .Emoji
+            glyph
+        }
+    }
+    let spec = ui.IconSpec { kind, pt_size, tint }
+    v.icon(key, text, box_size, spec)
+}
+
+priv fn ext_current_title(app: LauncherApp) -> str {
+    let n = app.state.ext_views.views.len()
+    if n == 0u64 { return "" }
+    app.state.ext_views.views[n - 1u64].title.clone()
+}
+
+priv fn ext_current_query(app: LauncherApp) -> str {
+    let n = app.state.ext_views.views.len()
+    if n == 0u64 { return "" }
+    app.state.ext_views.views[n - 1u64].query.clone()
+}
+
+priv fn ext_current_placeholder(app: LauncherApp) -> str {
+    let n = app.state.ext_views.views.len()
+    if n == 0u64 { return "Search…" }
+    let p = app.state.ext_views.views[n - 1u64].placeholder
+    if p.is_empty() { "Search…" } else { p.clone() }
+}
+
+priv fn attach_extension_shortcuts(mut v: ui.View<LauncherMsg>, on_field: bool) {
+    let no_mods = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    let ctrl = ui.Mods { ctrl: true }
+    let shift = ui.Mods { shift: true }
+    if on_field {
+        v.on_key(.Down, no_mods, .MoveNext)
+        v.on_key(.Up, no_mods, .MovePrev)
+        v.on_key(.Tab, no_mods, .MoveNext)
+        v.on_key(.Tab, shift, .MovePrev)
+        v.on_key(.Char { ch: 110u32 }, ctrl, .MoveNext)
+        v.on_key(.Char { ch: 112u32 }, ctrl, .MovePrev)
+        v.on_key(.Enter, no_mods, .ActivateSelected)
+        v.on_key(.Enter, cmd, .ActivateSecondary)
+        v.on_key(.Escape, no_mods, .EscapePressed)
+        v.on_key(.Char { ch: 107u32 }, cmd, .OpenActionMenu)
+        v.on_key(.Char { ch: 44u32 }, cmd, .ToggleSettings)
+        v.on_key(.Char { ch: 113u32 }, cmd, .QuitRequested)
+        v.on_key(.Char { ch: 49u32 }, cmd, .ActivateIndex(0u64))
+        v.on_key(.Char { ch: 50u32 }, cmd, .ActivateIndex(1u64))
+        v.on_key(.Char { ch: 51u32 }, cmd, .ActivateIndex(2u64))
+        v.on_key(.Char { ch: 52u32 }, cmd, .ActivateIndex(3u64))
+        v.on_key(.Char { ch: 53u32 }, cmd, .ActivateIndex(4u64))
+        v.on_key(.Char { ch: 54u32 }, cmd, .ActivateIndex(5u64))
+        v.on_key(.Char { ch: 55u32 }, cmd, .ActivateIndex(6u64))
+        v.on_key(.Char { ch: 56u32 }, cmd, .ActivateIndex(7u64))
+        v.on_key(.Char { ch: 57u32 }, cmd, .ActivateIndex(8u64))
+    } else {
+        v.key(.Down, no_mods, .MoveNext)
+        v.key(.Up, no_mods, .MovePrev)
+        v.key(.Tab, no_mods, .MoveNext)
+        v.key(.Tab, shift, .MovePrev)
+        v.key(.Char { ch: 110u32 }, ctrl, .MoveNext)
+        v.key(.Char { ch: 112u32 }, ctrl, .MovePrev)
+        v.key(.Enter, no_mods, .ActivateSelected)
+        v.key(.Enter, cmd, .ActivateSecondary)
+        v.key(.Escape, no_mods, .EscapePressed)
+        v.key(.Char { ch: 107u32 }, cmd, .OpenActionMenu)
+        v.key(.Char { ch: 44u32 }, cmd, .ToggleSettings)
+        v.key(.Char { ch: 113u32 }, cmd, .QuitRequested)
+        v.key(.Char { ch: 49u32 }, cmd, .ActivateIndex(0u64))
+        v.key(.Char { ch: 50u32 }, cmd, .ActivateIndex(1u64))
+        v.key(.Char { ch: 51u32 }, cmd, .ActivateIndex(2u64))
+        v.key(.Char { ch: 52u32 }, cmd, .ActivateIndex(3u64))
+        v.key(.Char { ch: 53u32 }, cmd, .ActivateIndex(4u64))
+        v.key(.Char { ch: 54u32 }, cmd, .ActivateIndex(5u64))
+        v.key(.Char { ch: 55u32 }, cmd, .ActivateIndex(6u64))
+        v.key(.Char { ch: 56u32 }, cmd, .ActivateIndex(7u64))
+        v.key(.Char { ch: 57u32 }, cmd, .ActivateIndex(8u64))
+    }
+}
+
+pub fn draw_extension_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<LauncherMsg>) {
+    attach_extension_shortcuts(mut v, false)
+    let field_font = ui.Font.sized(20.0, ui.FACE_REGULAR)
+    let field_style = v.style(ui.Style {
+        bg: .Some(pal.field_bg)
+        color: .Some(pal.text_primary)
+        font: field_font
+        border_w: 0.0
+        pad: ui.Insets.zero()
+    })
+    let title_style = v.style(ui.Style {
+        color: .Some(pal.text_primary)
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+        text_trim: .Cap
+    })
+    let query = ext_current_query(app)
+    let placeholder = ext_current_placeholder(app)
+    let title = ext_current_title(app)
+    let query_empty = query.is_empty()
+    v.row("search_bar", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: SEARCH_BAR_H_PT }
+        align: .Center
+        gap: 12.0
+        pad: ui.Insets.xy(16.0, 0.0)
+    }) { mut v =>
+        v.text_box("ext_title", title, .Hug, .Hug, title_style)
+        v.field(
+            "query",
+            placeholder,
+            query,
+            ui.FieldSpec {
+                w: .Fill
+                h: .Fixed { pt: 34.0 }
+                font: .Some(field_font)
+                style: field_style
+            },
+            { move next => LauncherMsg.QueryChanged(move next) },
+        )
+        attach_extension_shortcuts(mut v, true)
+        v.on_input(|move ev| {
+            if query_empty && ev.mods.cmd == false && ev.mods.ctrl == false && ev.mods.opt == false {
+                if ev.kind is .Key { key: .Backspace, .. } {
+                    return .Send(.Back)
+                }
+            }
+            .Pass
+        })
+    }
+}

@@ -89,6 +89,7 @@ priv fn execute_actions(
                 sh.set_visible(true)
             }
             .HidePanel { restore_pid } => {
+                app.state.clear_extension_on_hide()
                 if restore_pid > 0 {
                     let _ = sh.hide_to_app(restore_pid)
                 } else {
@@ -169,6 +170,31 @@ priv fn execute_actions(
             }
             .Quit => {
                 keep_running = false
+            }
+            .SendExtRequest { .. } => {}
+            .ScheduleExtQuery { .. } => {}
+            .CopyText { text } => {
+                let _ = sh.clipboard_write(text)
+            }
+            .OpenTarget { target, app: target_app } => {
+                if is_valid_open_target(target) {
+                    let _ = MacPlatform.open_target(target, target_app)
+                }
+            }
+            .RevealPath { path } => {
+                if is_valid_local_path(path) {
+                    let _ = MacPlatform.reveal_in_finder(path)
+                }
+            }
+            .OpenLog { ext_id } => {
+                let home = std.sys.Env.var("HOME") ?? ""
+                let paths = extension_paths(home, ext_id)
+                let exists = std.sys.Fs.exists(paths.log) catch {
+                    std.sys.IoError { .. } => false
+                }
+                if exists && is_valid_open_target(paths.log) {
+                    let _ = MacPlatform.open_target(paths.log, "")
+                }
             }
         }
     }
@@ -463,6 +489,7 @@ priv fn run_launcher() -> u8 needs {
                     if app.state.visible {
                         let prev_pid = app.state.prev_app_pid
                         app.state.visible = false
+                        app.state.clear_extension_on_hide()
                         if prev_pid > 0 {
                             let _ = sh.hide_to_app(prev_pid)
                         } else {
@@ -493,7 +520,7 @@ priv fn run_launcher() -> u8 needs {
                         break
                     }
                 } else if ev.kind == ui.engine.EV_FOCUS {
-                    if app.state.visible && (app.state.mode is .Search) && w.focused() != search_field_id() {
+                    if app.state.visible && ((app.state.mode is .Search) || (app.state.mode is .Extension)) && w.focused() != search_field_id() {
                         focus_search_field(mut app, mut sh, mut w)
                     }
                 } else if ev.kind == ui.engine.EV_KEY && (app.state.mode is .Settings { recording_hotkey: true, .. }) {

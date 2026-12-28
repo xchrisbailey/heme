@@ -15,6 +15,9 @@ pub enum EntryKind {
         pub ext_id: str
         pub command_id: str
         pub icon: ExtIcon
+        pub keyword: str
+        pub view: ViewKind
+        pub filter: FilterMode
     }
 }
 
