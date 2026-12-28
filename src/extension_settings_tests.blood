@@ -559,8 +559,8 @@ test "extensions settings page renders rows, trust text, counts, icons, switches
     assert xst_text(w, xst_row(2u64).child("xs_main").child("xs_rt")) == ""
     assert xst_text(w, xst_row(2u64).child("xs_main").child("xs_txt").child("err")) == broken_msg
     assert !xst_realized(w, xst_row(2u64).child("xs_main").child("xs_txt").child("desc"))
-    assert xst_icon_kind(w, xst_row(0u64).child("xs_main").child("ic")) is .Some(.File)
-    assert xst_icon_kind(w, xst_row(1u64).child("xs_main").child("ic")) is .Some(.Symbol)
+    assert xst_icon_kind(w, xst_row(0u64).child("xs_main").child("ic_box").child("ic")) is .Some(.File)
+    assert xst_icon_kind(w, xst_row(1u64).child("xs_main").child("ic_box").child("ic")) is .Some(.Symbol)
     // VoiceOver roles, labels and on/off state; broken switch is disabled.
     let .Some(n0) = w.a11y.node(xst_row_action(0u64)) else { assert false; return }
     assert n0.role is .Switch
