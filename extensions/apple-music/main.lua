@@ -17,7 +17,7 @@ function run(argv) {
   if (verb === "playpause") music.playpause();
   else if (verb === "next") music.nextTrack();
   else if (verb === "previous") music.previousTrack();
-  else if (verb === "favorite") { const t = music.currentTrack; t.favorited = !t.favorited(); return reply({ running: true, favorited: t.favorited(), name: t.name() }); }
+  else if (verb === "favorite") { const t = music.currentTrack; if (attempt(() => t.name(), null) === null) return reply({ running: true, nothing: true }); t.favorited = !t.favorited(); return reply({ running: true, favorited: t.favorited(), name: t.name() }); }
   else if (verb === "shuffle") music.shuffleEnabled = !music.shuffleEnabled();
   else if (verb === "volume") music.soundVolume = Math.max(0, Math.min(100, music.soundVolume() + Number(arg)));
   else if (verb === "song") music.play(byId(songs().tracks, arg));
@@ -102,7 +102,7 @@ local function player_view(state)
     id = "current",
     title = current and current.name or (playing and "Playing" or "Nothing playing"),
     subtitle = current and describe(current) or "Type to search your library",
-    accessory = (playing and "Playing" or "Paused") .. " · Volume " .. tostring(state.volume),
+    accessory = (playing and "Playing" or "Paused") .. (state.volume and " · Volume " .. state.volume or ""),
     icon = playing and "pause.circle" or "play.circle",
     actions = controls,
   }
@@ -120,14 +120,16 @@ local function search_view(text)
   if not state then return page end
   if not state.running then return closed_view() end
   local items = {}
-  for i, song in ipairs(state.songs or {}) do
-    items[i] = {
+  for _, song in ipairs(state.songs or {}) do
+    song.name = song.name or "Untitled"
+    -- Without an id there is nothing to play.
+    if song.id then items[#items + 1] = {
       id = "song|" .. song.id, title = song.name, subtitle = describe(song), accessory = song.time, icon = "music.note",
       actions = {
         { id = "play", title = "Play Song" },
         { id = "copy", title = "Copy Title and Artist", effects = { { type = "copy", text = song.name .. " – " .. (song.artist or "") } } },
       },
-    }
+    } end
   end
   return list(items, "Nothing in your library matches")
 end
@@ -143,8 +145,9 @@ local function quick(command)
   local state, page = music(command)
   if not state then return page end
   if not state.running then return { effects = { toast("Music is not running") } } end
+  if state.nothing then return { effects = { toast("Nothing is playing") } } end
   if command == "favorite" then
-    return { effects = { toast((state.favorited and "Added to Favorites: " or "Removed from Favorites: ") .. state.name, "success") } }
+    return { effects = { toast((state.favorited and "Added to Favorites: " or "Removed from Favorites: ") .. (state.name or "this track"), "success") } }
   end
   return { effects = { { type = "close" } } }
 end
@@ -170,6 +173,7 @@ function action(command, name, item)
     local state, page = music("favorite")
     if not state then return page end
     local reply = show("")
+    if state.nothing then return reply end
     reply.effects = { toast(state.favorited and "Added to Favorites" or "Removed from Favorites", "success") }
     return reply
   end

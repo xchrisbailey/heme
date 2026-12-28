@@ -496,18 +496,23 @@ test "atuin combines repeats, hides agents and treats SQL characters as text thr
         defer { tmp.close_quiet() }
         let home = tmp.path()
         std.sys.Fs.make_dir_all("${home}/.local/share/atuin")?
-        assert bt_sqlite("${home}/.local/share/atuin/history.db", "create table history(id text, timestamp integer, duration integer, exit integer, command text, cwd text, deleted_at integer, author_kind integer); insert into history values('1',1700000000000000000,1500000000,0,'git push','${home}/a',null,null),('2',1700000100000000000,20000000,1,'git push','${home}/b',null,null),('3',1700000050000000000,5000000,0,'echo 100%','/tmp',null,null),('4',1700000200000000000,1,0,'agent run','/tmp',null,2),('5',1700000300000000000,1,0,'secret','/tmp',1,null);")
+        assert bt_sqlite("${home}/.local/share/atuin/history.db", "create table history(id text, timestamp integer, duration integer, exit integer, command text, cwd text, deleted_at integer, author_kind integer); insert into history values('1',1700000000000000000,1500000000,0,'git push','${home}/a',null,null),('2',1700000100000000000,20000000,1,'git push','${home}/b',null,null),('3',1700000050000000000,5000000,0,'echo 100%','/tmp',null,null),('4',1700000200000000000,1,0,'agent run','/tmp',null,2),('5',1700000300000000000,1,0,'secret','/tmp',1,null); with recursive n(i) as (select 1 union all select i + 1 from n where i < 250) insert into history select 'long' || i, 1600000000000000000 + i, 1, 0, 'long' || i || hex(zeroblob(15000)), '/tmp', null, null from n;")
         let answers = bt_pipe("atuin", home, [
             "\"method\":\"open\",\"params\":{\"command\":\"history\",\"query\":\"\"}"
             "\"method\":\"query\",\"params\":{\"command\":\"history\",\"text\":\"PUSH git\"}"
             "\"method\":\"query\",\"params\":{\"command\":\"history\",\"text\":\"0%\"}"
             "\"method\":\"query\",\"params\":{\"command\":\"history\",\"text\":\"x' or 1=1 --\"}"
             "\"method\":\"open\",\"params\":{\"command\":\"failed\",\"query\":\"\"}"
-            "\"method\":\"action\",\"params\":{\"command\":\"history\",\"action\":\"folder\",\"item\":\"1|/tmp\"}"
+            "\"method\":\"action\",\"params\":{\"command\":\"history\",\"action\":\"folder\",\"item\":\"3|/tmp\"}"
+            "\"method\":\"query\",\"params\":{\"command\":\"history\",\"text\":\"LONG\"}"
         ])?
-        assert answers.len() == 7u64
+        assert answers.len() == 8u64
+        // Too long for the list to carry, so Return asks for it.
+        let long = bt_ok(answers, 7u64)
+        assert long[0].actions[0].id == "copy" && long[0].actions[0].effects.is_none()
         let all = bt_ok(answers, 1u64)
-        assert all.len() == 2u64
+        assert all.len() == 200u64
+        assert all[1].title == "echo 100%"
         assert all[0].title == "git push"
         assert all[0].subtitle == "~/b · Failed (1) · 20 ms · 2 runs"
         assert bt_ok(answers, 2u64).len() == 1u64
@@ -517,6 +522,63 @@ test "atuin combines repeats, hides agents and treats SQL characters as text thr
         match answers[6u64] {
             .Ok(ExtReply { effects, .. }) => assert effects[0] is .Push { .. }
             .Err(_) => assert false
+        }
+    }
+}
+
+test "atuin reads a database from before it recorded deletions and agents through heme --extension-host" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-atuin-old-")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        std.sys.Fs.make_dir_all("${home}/.local/share/atuin")?
+        assert bt_sqlite("${home}/.local/share/atuin/history.db", "create table history(id text, timestamp integer, duration integer, exit integer, command text, cwd text); insert into history values('a1',1700000000000000000,1,0,'ls','/tmp');")
+        let answers = bt_pipe("atuin", home, [
+            "\"method\":\"open\",\"params\":{\"command\":\"history\",\"query\":\"\"}"
+            "\"method\":\"action\",\"params\":{\"command\":\"history\",\"action\":\"copy\",\"item\":\"a1|/tmp\"}"
+        ])?
+        assert bt_ok(answers, 1u64)[0].title == "ls"
+        match answers[2u64] {
+            .Ok(ExtReply { effects, .. }) => match effects[0] { .Copy { text } => assert text == "ls", _ => assert false }
+            .Err(_) => assert false
+        }
+    }
+}
+
+test "obsidian finds an old note in a large vault through heme --extension-host" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-obsidian-big-")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        std.sys.Fs.make_dir_all("${home}/Library/Application Support/obsidian")?
+        std.sys.write_text("${home}/Library/Application Support/obsidian/obsidian.json", "{\"vaults\":{\"abc\":{\"path\":\"${home}/V [x]\"}}}")?
+        assert run_tool("/bin/sh", ["-c", "mkdir -p \"$$1/V [x]/Deep folder\" && cd \"$$1/V [x]\" && seq -f 'Note %.0f.md' 6000 | tr '\\n' '\\0' | xargs -0 touch && touch -t 202001010000 'Deep folder/Old 100* one.md'", "sh", home.clone()], 20_000u64).ok
+        let answers = bt_pipe("obsidian", home, [
+            "\"method\":\"open\",\"params\":{\"command\":\"notes\",\"query\":\"\"}"
+            "\"method\":\"query\",\"params\":{\"command\":\"notes\",\"text\":\"one deep 100*\"}"
+            "\"method\":\"submit\",\"params\":{\"command\":\"new\",\"form\":\"new\",\"values\":{\"name\":\"../out\",\"content\":\"\",\"vault\":\"abc\"}}"
+        ])?
+        assert bt_ok(answers, 1u64).len() == 200u64
+        let old = bt_ok(answers, 2u64)
+        assert old.len() == 1u64
+        assert old[0].title == "Old 100* one"
+        assert answers[3u64] is .Ok(ExtReply { view: .Some(.Form { .. }), .. })
+    }
+}
+
+test "the scripts shipped for Music and the lock screen are valid JavaScript" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-jxa-")?
+        defer { tmp.close_quiet() }
+        // Compiling checks the syntax without running anything or reaching an app.
+        for (id, open, close) in [("apple-music", "local SCRIPT = [[\n", "\n]]"), ("system", "local LOCK = [==[\n", "\n]==]")] {
+            let lua = std.sys.Fs.read_text("${bt_root()}/extensions/${id}/main.lua")?
+            let start = std.text.find(lua, open)? + open.len()
+            let end = std.text.find_from(lua, close, start)?
+            std.sys.write_text("${tmp.path()}/${id}.js", lua[start..end].clone())?
+            let run = run_tool("/usr/bin/osacompile", ["-l", "JavaScript", "-o", "${tmp.path()}/${id}.scpt", "${tmp.path()}/${id}.js"], 10_000u64)
+            assert run.stderr == ""
+            assert run.ok
         }
     }
 }
@@ -576,7 +638,8 @@ test "system asks before emptying the trash and only ejects disks through heme -
             "\"method\":\"open\",\"params\":{\"command\":\"trash\",\"query\":\"\"}"
             "\"method\":\"open\",\"params\":{\"command\":\"dark\",\"query\":\"\"}"
             "\"method\":\"open\",\"params\":{\"command\":\"eject\",\"query\":\"\"}"
-            "\"method\":\"action\",\"params\":{\"command\":\"eject\",\"action\":\"eject\",\"item\":\"/dev/disk0\"}"
+            "\"method\":\"action\",\"params\":{\"command\":\"eject\",\"action\":\"eject\",\"item\":\"disk0\"}"
+            "\"method\":\"action\",\"params\":{\"command\":\"trash\",\"action\":\"empty\",\"item\":\"x\"}"
             "\"method\":\"action\",\"params\":{\"command\":\"eject\",\"action\":\"eject\",\"item\":\"disk7\"}"
         ])?
         match answers[1u64] {
@@ -596,7 +659,8 @@ test "system asks before emptying the trash and only ejects disks through heme -
         assert disks[0].title == "CAMERA"
         assert disks[0].accessory == "64 GB"
         let calls = std.sys.Fs.read_text("${home}/calls")?
-        assert !calls.contains("empty trash")
+        // Only the last request, which chose it, may empty the Trash.
+        assert std.text.split(calls, "osascript end ignoring").len() == 2u64
         assert calls.contains("diskutil eject disk7")
         assert !calls.contains("disk0")
     }
@@ -607,7 +671,7 @@ test "apple music shows what plays, searches, plays by id and explains permissio
         let tmp = std.r#test.TempDir.with_prefix("heme-music-")?
         defer { tmp.close_quiet() }
         let home = tmp.path()
-        assert bt_fake_tool(home, "osascript", "printf '%s\\n' \"verb $$5 $$6\" >> \"$$HOME/calls\"\ncase \"$$5\" in\n search) echo '{\"running\":true,\"songs\":[{\"id\":\"AB12\",\"name\":\"Song\",\"artist\":\"Band\",\"album\":\"\",\"time\":\"3:01\"}]}' ;;\n next) echo '{\"running\":false}' ;;\n favorite) echo 'Error: Not authorized (-1743)' >&2; exit 1 ;;\n *) echo '{\"running\":true,\"state\":\"playing\",\"volume\":40,\"shuffle\":false,\"current\":{\"id\":\"1\",\"name\":\"Now\",\"artist\":\"Band\",\"album\":\"LP\",\"favorited\":true},\"playlists\":[{\"id\":\"CD34\",\"name\":\"Focus\"}]}' ;;\nesac\n")?
+        assert bt_fake_tool(home, "osascript", "printf '%s\\n' \"verb $$5 $$6\" >> \"$$HOME/calls\"\ncase \"$$5\" in\n search) echo '{\"running\":true,\"songs\":[{\"name\":\"No id\"},{\"id\":\"AB12\",\"name\":\"Song\",\"artist\":\"Band\",\"album\":\"\",\"time\":\"3:01\"}]}' ;;\n next) echo '{\"running\":false}' ;;\n favorite) echo 'Error: Not authorized (-1743)' >&2; exit 1 ;;\n *) echo '{\"running\":true,\"state\":\"playing\",\"volume\":40,\"shuffle\":false,\"current\":{\"id\":\"1\",\"name\":\"Now\",\"artist\":\"Band\",\"album\":\"LP\",\"favorited\":true},\"playlists\":[{\"id\":\"CD34\",\"name\":\"Focus\"}]}' ;;\nesac\n")?
         let answers = bt_pipe("apple-music", home, [
             "\"method\":\"open\",\"params\":{\"command\":\"player\",\"query\":\"\"}"
             "\"method\":\"query\",\"params\":{\"command\":\"player\",\"text\":\"so'ng \\\\ $(x)\"}"

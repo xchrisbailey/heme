@@ -26,7 +26,7 @@ These ship inside Heme and are off until you turn them on in **Settings → Exte
 - **Open Ports:** shows ports that your own programs listen on. Seeing other users' and system programs needs administrator rights, which Heme does not ask for.
 - **Apple Music:** searches and plays your own library and playlists. The Apple Music catalog is not available to scripts. Opening the list never starts Music; Play or Pause does.
 - **Atuin:** reads the history database and never changes it. Return copies a command and never runs it. Passwords typed into past commands show up in search, just as they do in Atuin. Settings, under `[extensions.atuin]`: `db_path`, `terminal` (default `"Terminal"`) and `show_agents = true` to include commands run by coding agents.
-- **Obsidian:** Open Daily Note needs Obsidian's Daily notes plugin to be on.
+- **Obsidian:** note search matches names and folders and shows the 200 most recently changed matches. Open Daily Note needs Obsidian's Daily notes plugin to be on.
 - **System:** locking uses a macOS call that Apple does not document, so a future macOS version could break it.
 
 To change one, copy its folder from `Heme.app/Contents/Resources/extensions/` into your extensions folder. A folder with the same id there replaces the built-in extension and has to be turned on itself. This works for the ones written in Lua; Kill Process, Google Chrome and Homebrew are compiled into Heme (`runtime = "builtin"`, which only shipped extensions can use).

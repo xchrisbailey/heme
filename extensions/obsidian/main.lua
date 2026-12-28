@@ -1,14 +1,14 @@
 -- Obsidian vaults are folders of Markdown files, so notes are read from disk and Obsidian does not have
 -- to be running. Opening and creating go through obsidian:// links.
 
-local MAX_NOTES = 4000
+local MAX_NOTES = 200
 local MAX_MATCHES = 100
 
 local function encode(text)
   return (text:gsub("[^%w%-_%.~]", function(c) return string.format("%%%02X", c:byte()) end))
 end
 
-local function basename(path) return path:match("([^/]+)/*$") or path end
+local function basename(path) return path:match("^.*/([^/]*)$") or path end
 
 local function vaults()
   local text = heme.read_file((heme.env("HOME") or "") .. "/Library/Application Support/obsidian/obsidian.json")
@@ -16,7 +16,8 @@ local function vaults()
   local found = {}
   for id, vault in pairs(type(config) == "table" and config.vaults or {}) do
     if type(vault.path) == "string" and vault.path:sub(1, 1) == "/" then
-      found[#found + 1] = { id = id, path = vault.path:gsub("/+$", ""), name = basename(vault.path), used = vault.ts or 0 }
+      found[#found + 1] = { id = id, path = vault.path:gsub("/+$", ""), used = vault.ts or 0 }
+      found[#found].name = basename(found[#found].path)
     end
   end
   table.sort(found, function(a, b) return a.used > b.used end)
@@ -69,15 +70,26 @@ local function check_access(run, vault)
   end
 end
 
-local function notes()
+-- `find` reads * ? [ ] and \ in a name as a pattern.
+local function literal(text) return (text:gsub("[%*%?%[%]\\]", "\\%0")) end
+
+-- Newest first and cut before Lua sees it, because a vault can hold tens of thousands of notes.
+local NEWEST = [==[
+root=$1; limit=$2; shift 2
+/usr/bin/find "$root/" -name '.?*' -prune -o -type f -name '*.md' "$@" -exec /usr/bin/stat -f '%m %N' {} + | /usr/bin/sort -rn | /usr/bin/head -n "$limit"
+]==]
+
+-- Every word has to appear in the note's name or in a folder above it inside the vault.
+local function notes(text)
   local all, found = {}, vaults()
   if #found == 0 then return no_vaults() end
   for _, vault in ipairs(found) do
-    local run, err = heme.run({
-      cmd = "/usr/bin/find",
-      args = { vault.path .. "/", "-name", ".?*", "-prune", "-o", "-type", "f", "-name", "*.md", "-exec", "/usr/bin/stat", "-f", "%m %N", "{}", "+" },
-      timeout = 8,
-    })
+    local args = { "-c", NEWEST, "sh", vault.path, tostring(MAX_NOTES) }
+    for word in text:gmatch("%S+") do
+      args[#args + 1] = "-ipath"
+      args[#args + 1] = literal(vault.path) .. "/*" .. literal(word) .. "*"
+    end
+    local run, err = heme.run({ cmd = "/bin/sh", args = args, timeout = 8 })
     if not run then error("Could not list the notes in " .. vault.name .. ": " .. err) end
     check_access(run, vault)
     for line in run.stdout:gmatch("[^\n]+") do
@@ -156,16 +168,22 @@ function open(command, text)
     if #found == 0 then return no_vaults() end
     return { effects = { { type = "open", target = "obsidian://daily?vault=" .. encode(found[1].id) }, { type = "close" } } }
   end
-  return notes()
+  return notes(text or "")
 end
 
-function query(command, text) return contents(text:match("^%s*(.-)%s*$")) end
+function query(command, text)
+  if command == "notes" then return notes(text) end
+  return contents(text:match("^%s*(.-)%s*$"))
+end
 
 function submit(command, form, values)
   local name = (values.name or ""):match("^%s*(.-)%s*$")
   -- Obsidian refuses these in file names, or uses them in links.
   if name == "" or name:find('[\\:*?"<>|#^%[%]]') then
     return new_form(values, 'Use a name without \\ : * ? " < > | # ^ [ ]')
+  end
+  if ("/" .. name .. "/"):find("/%.*/") then
+    return new_form(values, "Write folders as Folder/Note name")
   end
   local url = "obsidian://new?vault=" .. encode(values.vault) .. "&file=" .. encode(name)
   if (values.content or "") ~= "" then url = url .. "&content=" .. encode(values.content) end

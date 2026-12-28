@@ -3,6 +3,8 @@
 
 local LIMIT = 200
 local TITLE_LIMIT = 200
+-- A pasted script can be megabytes long, and one reply holds 4 MiB. Longer commands are read when copied.
+local COMMAND_LIMIT = 4000
 
 local function database()
   local set = heme.settings.db_path or heme.env("ATUIN_DB_PATH")
@@ -29,34 +31,49 @@ local function setup_page()
   } }
 end
 
--- SQLite fills in the other columns from the row that has max(timestamp), so each command shows its
--- latest run. Every word has to appear somewhere in the command.
--- Atuin also records what coding agents run, marked with author_kind 2. Those would bury the user's own
--- commands, so they are left out unless `show_agents` is set.
-local history
-function history(words, failed, cwd, any_author)
-  local sql = "select command, cwd, exit, duration / 1000000 as ms, max(timestamp) / 1000000000 as at, count(*) as runs"
-    .. " from history where deleted_at is null"
-  if not any_author and not heme.settings.show_agents then sql = sql .. " and coalesce(author_kind, 0) <> 2" end
-  if failed then sql = sql .. " and exit > 0 and exit <> 130" end
-  if cwd then sql = sql .. " and cwd = " .. quote(cwd) end
-  for word in words:gmatch("%S+") do sql = sql .. " and command like " .. like(word) end
-  sql = sql .. " group by command order by at desc limit " .. LIMIT
+-- Runs one query. Returns nil when there is no database.
+local function read(sql)
   -- The database is in WAL mode, so `-readonly` still sees the newest commands.
   local run, err = heme.run({
     cmd = "/usr/bin/sqlite3",
     args = { "-init", "/dev/null", "-readonly", "-json", "-cmd", ".timeout 2000", database(), sql },
-    timeout = 8,
+    timeout = 4,
   })
   if not run then error("Could not read Atuin's history: " .. err) end
   if run.status ~= 0 then
     if run.stderr:find("unable to open", 1, true) then return nil end
-    -- Older versions of Atuin do not record who ran a command.
-    if run.stderr:find("author_kind", 1, true) and not any_author then return history(words, failed, cwd, true) end
     error("Could not read Atuin's history: " .. run.stderr)
   end
   if run.stdout:match("^%s*$") then return {} end
   return heme.json_decode(run.stdout) or error("Atuin's history could not be read")
+end
+
+-- Older versions of Atuin have fewer columns.
+local known
+local function columns()
+  if known then return known end
+  local rows = read("pragma table_info(history)")
+  if not rows or #rows == 0 then return nil end
+  known = {}
+  for _, row in ipairs(rows) do known[row.name] = true end
+  return known
+end
+
+-- SQLite fills in the other columns from the row that has max(timestamp), so each command shows its
+-- latest run. Every word has to appear somewhere in the command.
+local function history(words, failed, cwd)
+  local has = columns()
+  if not has then return nil end
+  local sql = "select id, substr(command, 1, " .. COMMAND_LIMIT .. ") as command, length(command) as size, cwd, exit,"
+    .. " duration / 1000000 as ms, max(timestamp) / 1000000000 as at, count(*) as runs from history where 1"
+  if has.deleted_at then sql = sql .. " and deleted_at is null" end
+  -- Atuin also records what coding agents run, marked with author_kind 2. Those would bury the user's own
+  -- commands, so they are left out unless `show_agents` is set.
+  if has.author_kind and not heme.settings.show_agents then sql = sql .. " and coalesce(author_kind, 0) <> 2" end
+  if failed then sql = sql .. " and exit > 0 and exit <> 130" end
+  if cwd then sql = sql .. " and cwd = " .. quote(cwd) end
+  for word in words:gmatch("%S+") do sql = sql .. " and history.command like " .. like(word) end
+  return read(sql .. " group by history.command order by at desc limit " .. LIMIT)
 end
 
 local function age(at)
@@ -98,14 +115,13 @@ local function view(rows, in_folder)
     facts[#facts + 1] = took(row.ms)
     if row.runs > 1 then facts[#facts + 1] = row.runs .. " runs" end
     local actions = {
-      { id = "copy", title = "Copy Command", effects = { { type = "copy", text = row.command }, { type = "close" } } },
+      { id = "copy", title = "Copy Command", effects = row.size <= COMMAND_LIMIT and { { type = "copy", text = row.command }, { type = "close" } } or nil },
       { id = "terminal", title = "Open Folder in Terminal" },
       { id = "copy_folder", title = "Copy Folder Path", effects = { { type = "copy", text = row.cwd } } },
     }
     if not in_folder then actions[#actions + 1] = { id = "folder", title = "Show Commands from This Folder" } end
     items[i] = {
-      -- The id carries the folder, which is all an action needs. The number keeps ids unique.
-      id = i .. "|" .. row.cwd,
+      id = row.id .. "|" .. row.cwd,
       title = one_line(row.command),
       subtitle = table.concat(facts, " · "),
       accessory = age(row.at),
@@ -126,8 +142,13 @@ function open(command, text) return show(command, text or "") end
 function query(command, text) return show(command, text) end
 
 function action(command, name, item)
-  local cwd = (item or ""):match("^%d+|(/.*)$")
-  if not cwd then error("That command has no folder") end
+  local id, cwd = (item or ""):match("^([^|]+)|(.*)$")
+  if name == "copy" and id then
+    local rows = read("select command from history where id = " .. quote(id))
+    if not rows or not rows[1] then error("That command is no longer in the history") end
+    return { effects = { { type = "copy", text = rows[1].command }, { type = "close" } } }
+  end
+  if not cwd or cwd:sub(1, 1) ~= "/" then error("That command has no folder") end
   if name == "folder" then
     return { effects = { { type = "push", view = view(history("", command == "failed", cwd) or {}, short_home(cwd)) } } }
   end

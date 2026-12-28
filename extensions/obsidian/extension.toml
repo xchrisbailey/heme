@@ -10,6 +10,7 @@ entry = "main.lua"
 id = "notes"
 title = "Search Obsidian Notes"
 keyword = "notes"
+filter = "extension"
 
 [[commands]]
 id = "contents"

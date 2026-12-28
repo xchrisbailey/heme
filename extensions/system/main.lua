@@ -12,20 +12,9 @@ function run() {
 
 local DARK = 'tell application "System Events" to tell appearance preferences to set dark mode to not dark mode'
 local COUNT_TRASH = 'tell application "Finder" to count items of trash'
--- The page already asked, so Finder's own question is held back and then put back as the user had it.
-local EMPTY_TRASH = [==[
-tell application "Finder"
-  set asked to warns before emptying of trash
-  set warns before emptying of trash to false
-  try
-    empty trash
-  on error message number code
-    set warns before emptying of trash to asked
-    error message number code
-  end try
-  set warns before emptying of trash to asked
-end tell
-]==]
+-- Finder does the work and shows its own progress, so there is nothing to wait for. If the user has its
+-- "Show warning before emptying the Trash" setting on, Finder asks once more.
+local EMPTY_TRASH = 'ignoring application responses\ntell application "Finder" to empty trash\nend ignoring'
 
 local function toast(message, tone)
   return { type = "toast", message = message, tone = tone or "info" }
@@ -127,11 +116,14 @@ end
 
 function action(command, name, item)
   if command == "trash" and name == "empty" then
-    local done, page = script("empty the Trash", "Finder", EMPTY_TRASH, 55)
-    if not done then return page end
-    return { view = { type = "detail", markdown = "# The Trash is empty" }, effects = { toast("Trash emptied", "success") } }
+    local done, page = script("empty the Trash", "Finder", EMPTY_TRASH)
+    return done and { effects = { { type = "close" } } } or page
   end
-  if command == "eject" and name == "eject" and (item or ""):match("^disk%d+$") then
+  if command == "eject" and name == "eject" then
+    -- Disks come and go, so only something the list would show right now may be ejected.
+    local listed = false
+    for _, disk in ipairs(disks_view().items) do listed = listed or disk.id == item end
+    if not listed then return { view = disks_view(), effects = { toast("That disk is already gone") } } end
     local result = run("eject the disk", "diskutil", { "eject", item }, 50)
     local note = result.status == 0 and toast("Ejected. It is safe to unplug", "success")
       or toast("Could not eject it. An app may still be using it", "error")
