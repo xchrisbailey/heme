@@ -1,0 +1,68 @@
+namespace heme
+
+priv fn channel_close(got: u8, want: u8) -> bool {
+    let diff = if got > want { got - want } else { want - got }
+    diff <= 2u8
+}
+
+priv fn pixel_close(px: [u8], off: u64, r: u8, g: u8, b: u8, a: u8) -> bool {
+    channel_close(px[off], r)
+        && channel_close(px[off + 1u64], g)
+        && channel_close(px[off + 2u64], b)
+        && channel_close(px[off + 3u64], a)
+}
+
+test "theme_art decode of a missing path gives None" {
+    provide { HemeMacSys, MacPlatformLive } {
+        assert MacPlatform.decode_image("/nonexistent/heme-theme-missing.png").is_none()
+    }
+}
+
+test "theme_art decode of a PNG gives dimensions and straight-alpha pixels" {
+    provide { std.sys.Host, HemeMacSys, MacPlatformLive } {
+        let td = std.r#test.TempDir.with_prefix("heme-art-decode")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = td.join("pixels.png")?
+        let bytes: Vec<u8> = [
+            137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8,
+            72u8, 68u8, 82u8, 0u8, 0u8, 0u8, 3u8, 0u8, 0u8, 0u8, 2u8, 8u8, 6u8, 0u8, 0u8,
+            0u8, 157u8, 116u8, 102u8, 26u8, 0u8, 0u8, 0u8, 29u8, 73u8, 68u8, 65u8, 84u8,
+            120u8, 218u8, 99u8, 248u8, 207u8, 192u8, 240u8, 31u8, 8u8, 27u8, 64u8, 20u8,
+            3u8, 151u8, 136u8, 220u8, 255u8, 19u8, 41u8, 70u8, 14u8, 255u8, 129u8, 0u8,
+            0u8, 123u8, 157u8, 11u8, 82u8, 168u8, 88u8, 245u8, 40u8, 0u8, 0u8, 0u8, 0u8,
+            73u8, 69u8, 78u8, 68u8, 174u8, 66u8, 96u8, 130u8
+        ]
+        std.sys.Fs.write(path, bytes)?
+
+        let .Some(img) = MacPlatform.decode_image(path) else {
+            assert false
+            return
+        }
+        assert img.w == 3u64
+        assert img.h == 2u64
+        assert img.rgba.len() == 24u64
+        let px = img.rgba.view_of()
+        assert pixel_close(px, 0u64, 255u8, 0u8, 0u8, 255u8)
+        assert pixel_close(px, 4u64, 0u8, 255u8, 0u8, 128u8)
+        assert pixel_close(px, 8u64, 0u8, 0u8, 0u8, 0u8)
+        assert pixel_close(px, 12u64, 10u8, 20u8, 30u8, 255u8)
+        assert pixel_close(px, 16u64, 200u8, 100u8, 50u8, 64u8)
+        assert pixel_close(px, 20u64, 255u8, 255u8, 255u8, 255u8)
+    }
+}
+
+test "theme_art load from a missing directory gives all-none art" {
+    let empty = std.sys.EnvMap.empty()
+    let env_map = empty.set("HEME_THEME_DIR", "/nonexistent/heme-theme-dir") catch {
+        std.Malformed { .. } => std.sys.EnvMap.empty()
+    }
+    provide { std.sys.Env.Fixed(move env_map), ui.WindowHost, HemeMacSys, MacPlatformLive } {
+        let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+        let art = load_theme_art(mut sh, .PixelDungeon)
+        assert art.id is .PixelDungeon
+        assert art.backdrop.is_none()
+        assert art.hero.is_none()
+        assert art.footer.is_none()
+        assert art.row.is_none()
+    }
+}
