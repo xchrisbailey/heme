@@ -1906,6 +1906,11 @@ test "open extensions folder returns a reason when the folder cannot be created"
         let result = open_extensions_folder("${blocker}/extensions")
         let .Some(reason) = result else { assert false; return }
         assert reason.contains("could not create")
+        let app = xst_app(xst_scan([], []), ExtensionStore.new(), "/cfg/extensions")
+        let _ = xst_open_page(mut app)
+        assert !apply_open_extensions_folder(mut app.state, "${blocker}/extensions")
+        assert app.state.ext_settings.note.contains("Could not open extensions folder")
+        assert app.state.ext_settings.note.contains("could not create")
     }
 }
 

@@ -255,13 +255,8 @@ pub fn execute_extension_action(
         }
         .OpenExtensionsFolder => {
             let root = extension_root_for(app.state)
-            if open_extensions_folder(root) is .Some(reason) {
-                app.state.set_extension_note("Could not open extensions folder: ${reason}")
-                w.invalidate()
-            } else {
-                app.state.clear_extension_note()
-                w.invalidate()
-            }
+            let _ = apply_open_extensions_folder(mut app.state, root)
+            w.invalidate()
             .None
         }
         other => .Some(move other)
