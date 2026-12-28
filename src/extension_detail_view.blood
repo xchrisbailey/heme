@@ -1,0 +1,340 @@
+namespace heme
+
+pub const EXT_DETAIL_BODY_H_PT: f32 = SETTINGS_H_PT - SEARCH_BAR_H_PT - 1.0 - 1.0 - FOOTER_H_PT
+pub const EXT_DETAIL_PAD_X_PT: f32 = 18.0
+pub const EXT_DETAIL_PAD_Y_PT: f32 = 10.0
+pub const EXT_DETAIL_VIEWPORT_H_PT: f32 = EXT_DETAIL_BODY_H_PT - 2.0 * EXT_DETAIL_PAD_Y_PT
+pub const EXT_DETAIL_CONTENT_W_PT: f32 = PANEL_WIDTH_PT - 2.0 * EXT_DETAIL_PAD_X_PT
+pub const EXT_DETAIL_STEP_PT: f32 = 40.0
+pub const EXT_DETAIL_PAGE_PT: f32 = EXT_DETAIL_VIEWPORT_H_PT - 19.0
+pub const EXT_DETAIL_LINK_MENU_MAX: u64 = 20u64
+pub const EXT_DETAIL_JUMP: f32 = 1_000_000.0
+
+pub struct ExtDetailCache {
+    pub epoch: u64
+    pub width: f32
+    pub scale: f32
+    pub probe: u32
+    pub layout: MarkdownLayout
+    pub layout_builds: u64
+    pub built: bool
+    pub scroll: f32
+}
+
+pub fn ExtDetailCache.new() -> ExtDetailCache {
+    ExtDetailCache {
+        epoch: 0u64
+        width: 0.0
+        scale: 0.0
+        probe: 0u32
+        layout: MarkdownLayout.empty()
+        layout_builds: 0u64
+        built: false
+        scroll: 0.0
+    }
+}
+
+pub fn ext_detail_link_count(view: ExtensionView) -> u64 {
+    if view.detail_doc is .Some(doc) {
+        let n = doc.links.len()
+        if n > EXT_DETAIL_LINK_MENU_MAX { EXT_DETAIL_LINK_MENU_MAX } else { n }
+    } else {
+        0u64
+    }
+}
+
+pub fn ext_detail_reply_action_count(view: ExtensionView) -> u64 {
+    match view.body {
+        .Some(.Detail { actions, .. }) => actions.len()
+        _ => 0u64
+    }
+}
+
+pub fn ext_detail_link_action_at(view: ExtensionView, link_ix: u64) -> Option<ExtAction> {
+    if view.detail_doc is .Some(doc) {
+        if link_ix < doc.links.len() {
+            let link = doc.links[link_ix]
+            let shown = if link.title.is_empty() { link.url.clone() } else { link.title.clone() }
+            let effects: Vec<ExtEffect> = [.Open { target: link.url.clone() }]
+            return Option<ExtAction>.Some { value: ExtAction {
+                id: ""
+                title: "Open ${shown}"
+                effects: .Some(move effects)
+            } }
+        }
+    }
+    Option<ExtAction>.None
+}
+
+pub fn ext_detail_build_doc(markdown: str, metadata: [ExtMeta], actions: [ExtAction]) -> (MarkdownDoc, str) {
+    let doc = MarkdownDoc.parse(markdown)
+    for i in 0..metadata.len() {
+        doc.blocks.push(MarkdownBlock {
+            quote_depth: 0u16
+            list_depth: 0u16
+            body: .Metadata { label: metadata[i].label.clone(), value: metadata[i].value.clone() }
+        })
+    }
+    let hint = ext_detail_hint_for(doc.links.view_of(), actions)
+    (doc, hint)
+}
+
+priv fn ext_detail_hint_for(links: [MarkdownLink], actions: [ExtAction]) -> str {
+    if actions.len() > 0u64 {
+        return "↵ ${actions[0u64].title}   ⌘K Actions"
+    }
+    let n = if links.len() > EXT_DETAIL_LINK_MENU_MAX { EXT_DETAIL_LINK_MENU_MAX } else { links.len() }
+    if n == 1u64 {
+        let link = links[0u64]
+        let shown = if link.title.is_empty() { link.url.clone() } else { link.title.clone() }
+        return "↵ Open ${shown}   ⌘K Actions"
+    }
+    if n > 1u64 { return "↵ Links   ⌘K Actions" }
+    ""
+}
+
+pub fn attach_detail_shortcuts(mut v: ui.View<LauncherMsg>) {
+    let no = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    let shift = ui.Mods { shift: true }
+    v.key(.Up, no, .MovePrev)
+    v.key(.Down, no, .MoveNext)
+    v.key(.PageUp, no, .ExtScroll { dy: -EXT_DETAIL_PAGE_PT })
+    v.key(.PageDown, no, .ExtScroll { dy: EXT_DETAIL_PAGE_PT })
+    v.key(.Space, no, .ExtScroll { dy: EXT_DETAIL_PAGE_PT })
+    v.key(.Space, shift, .ExtScroll { dy: -EXT_DETAIL_PAGE_PT })
+    v.key(.Home, no, .ExtScroll { dy: -EXT_DETAIL_JUMP })
+    v.key(.End, no, .ExtScroll { dy: EXT_DETAIL_JUMP })
+    v.key(.Up, cmd, .ExtScroll { dy: -EXT_DETAIL_JUMP })
+    v.key(.Down, cmd, .ExtScroll { dy: EXT_DETAIL_JUMP })
+    v.key(.Enter, no, .ActivateSelected)
+    v.key(.Escape, no, .EscapePressed)
+    v.key(.Char { ch: 107u32 }, cmd, .OpenActionMenu)
+    v.key(.Char { ch: 114u32 }, cmd, .Retry)
+    v.key(.Char { ch: 44u32 }, cmd, .ToggleSettings)
+    v.key(.Char { ch: 113u32 }, cmd, .QuitRequested)
+}
+
+pub fn draw_ext_detail_header(
+    view: ExtensionView,
+    pal: HemePalette,
+    mut v: ui.View<LauncherMsg>,
+) {
+    let title_st = v.style(ui.Style {
+        color: .Some(pal.text_primary)
+        font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD)
+        text_trim: .Cap
+    })
+    v.row("search_bar", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: SEARCH_BAR_H_PT }
+        align: .Center
+        gap: 12.0
+        pad: ui.Insets.xy(16.0, 0.0)
+    }) { mut v =>
+        v.text_box("ext_title", view.title, .Fill, .Hug, title_st)
+    }
+}
+
+priv fn ext_detail_max_scroll(layout: MarkdownLayout) -> f32 {
+    if layout.total_height > EXT_DETAIL_VIEWPORT_H_PT {
+        layout.total_height - EXT_DETAIL_VIEWPORT_H_PT
+    } else {
+        0.0
+    }
+}
+
+priv fn ext_detail_clamp_scroll(cache: ExtDetailCache) -> f32 {
+    let max_s = ext_detail_max_scroll(cache.layout)
+    if cache.scroll < 0.0 {
+        0.0
+    } else if cache.scroll > max_s {
+        max_s
+    } else {
+        cache.scroll
+    }
+}
+
+pub fn ext_detail_scroll_of(view: ExtensionView) -> f32 {
+    if view.detail_cache == 0u64 { return 0.0 }
+    std.hot.with_box<ExtDetailCache, f32>(view.detail_cache, |cache| ext_detail_clamp_scroll(cache))
+}
+
+pub fn ext_detail_layout_builds(view: ExtensionView) -> u64 {
+    if view.detail_cache == 0u64 { return 0u64 }
+    std.hot.with_box<ExtDetailCache, u64>(view.detail_cache, |cache| cache.layout_builds)
+}
+
+pub fn ext_detail_scroll_by(view: ExtensionView, dy: f32) {
+    if view.detail_cache == 0u64 || !std.f32.is_finite(dy) { return }
+    std.hot.with_box_mut<ExtDetailCache, ()>(view.detail_cache, |mut cache| {
+        let max_s = ext_detail_max_scroll(cache.layout)
+        let next = cache.scroll + dy
+        cache.scroll = if next < 0.0 { 0.0 } else if next > max_s { max_s } else { next }
+    })
+}
+
+pub fn ext_detail_release_cache(view: ExtensionView) {
+    if view.detail_cache != 0u64 {
+        std.hot.box_drop<ExtDetailCache>(view.detail_cache)
+    }
+}
+
+pub fn ext_detail_reset_scroll(view: ExtensionView) {
+    if view.detail_cache == 0u64 { return }
+    std.hot.with_box_mut<ExtDetailCache, ()>(view.detail_cache, |mut cache| { cache.scroll = 0.0 })
+}
+
+priv fn ext_detail_build_layout(
+    mut cache: ExtDetailCache,
+    view: ExtensionView,
+    width: f32,
+    scale: f32,
+    mut v: ui.View<LauncherMsg>,
+) {
+    if view.detail_doc is .Some(doc) {
+        let probe = v.measure_text("Heme measurement probe 0123456789", ui.Font.sized(13.0, ui.FACE_MEDIUM)).to_bits()
+        let changed = !cache.built || cache.epoch != view.detail_epoch
+            || !(cache.width == width) || !(cache.scale == scale) || cache.probe != probe
+        if changed {
+            cache.layout = MarkdownLayout.wrap(doc, width, scale, mut v)
+            cache.epoch = view.detail_epoch
+            cache.width = width
+            cache.scale = scale
+            cache.probe = probe
+            cache.built = true
+            cache.layout_builds = cache.layout_builds + 1u64
+        }
+        cache.scroll = ext_detail_clamp_scroll(cache)
+    }
+}
+
+pub fn ext_detail_ensure_layout(
+    view: ExtensionView,
+    width: f32,
+    scale: f32,
+    mut v: ui.View<LauncherMsg>,
+) {
+    if view.detail_cache == 0u64 { return }
+    std.hot.with_box_mut<ExtDetailCache, ()>(view.detail_cache, |mut cache| {
+        ext_detail_build_layout(mut cache, view, width, scale, mut v)
+    })
+}
+
+priv fn ext_detail_draw_cache(
+    view: ExtensionView,
+    pal: HemePalette,
+    width: f32,
+    scale: f32,
+    mut v: ui.View<LauncherMsg>,
+) {
+    if view.detail_cache == 0u64 { return }
+    std.hot.with_box_mut<ExtDetailCache, ()>(view.detail_cache, |mut cache| {
+        ext_detail_build_layout(mut cache, view, width, scale, mut v)
+        let layout = cache.layout
+        let max_s = ext_detail_max_scroll(layout)
+        if max_s > 0.0 && layout.total_height > 0.0 {
+            let ratio = EXT_DETAIL_VIEWPORT_H_PT / layout.total_height
+            let raw_thumb = EXT_DETAIL_VIEWPORT_H_PT * ratio
+            let thumb_h = if raw_thumb < 24.0 { 24.0 } else if raw_thumb > EXT_DETAIL_VIEWPORT_H_PT { EXT_DETAIL_VIEWPORT_H_PT } else { raw_thumb }
+            let track = EXT_DETAIL_VIEWPORT_H_PT - thumb_h
+            let thumb_y = if max_s > 0.0 { cache.scroll / max_s * track } else { 0.0 }
+            let _ = v.paint_rect(ui.PaintRect {
+                // Painted relative to the unpadded page, so the thumb sits in the right margin, beside the text.
+                at: ui.Rect.new(width + 2.0 * EXT_DETAIL_PAD_X_PT - 7.0, EXT_DETAIL_PAD_Y_PT + thumb_y, 3.0, thumb_h),
+                fill: pal.panel_border,
+                radius: 1.5,
+            })
+        }
+        draw_markdown(mut v, layout, pal, cache.scroll, EXT_DETAIL_VIEWPORT_H_PT)
+        let hit_style = v.style(ui.Style {
+            bg: .Some(ui.Color.clear())
+            hover_bg: .Some(pal.row_hover_bg)
+            radius: 3.0
+        })
+        let actions_off = ext_detail_reply_action_count(view)
+        let scroll = cache.scroll
+        v.stack("link_hits", ui.Box { w: .Fill, h: .Fixed { pt: EXT_DETAIL_VIEWPORT_H_PT } }, |mut v| {
+            let li = ext_detail_visible_line(layout, scroll)
+            let hit_ix: u64 = 0u64
+            let bottom = scroll + EXT_DETAIL_VIEWPORT_H_PT
+            while li < layout.lines.len() {
+                let line = layout.lines[li]
+                if line.y >= bottom { break }
+                for k in 0..line.run_len {
+                    let run = layout.runs[line.run_start + k]
+                    if run.link is .Some(link_ix) {
+                        let ry = run.y - scroll
+                        if ry + run.h > 0.0 && ry < EXT_DETAIL_VIEWPORT_H_PT {
+                            let msg_index = actions_off + link_ix
+                            v.col_ix(hit_ix, ui.Box {
+                                w: .Fill
+                                h: .Fill
+                                pad: ui.Insets { left: run.x, top: ry, right: 0.0, bottom: 0.0, specified: true }
+                            }) { mut v =>
+                                v.rect("lnk", ui.Box {
+                                    w: .Fixed { pt: run.w }
+                                    h: .Fixed { pt: run.h }
+                                    style: hit_style
+                                })
+                                v.on_click(.RunAction(msg_index))
+                                v.describe_click_label("Open link")
+                            }
+                            hit_ix += 1u64
+                        }
+                    }
+                }
+                li += 1u64
+            }
+        })
+    })
+}
+
+pub fn draw_ext_detail_page(
+    view: ExtensionView,
+    pal: HemePalette,
+    mut v: ui.View<LauncherMsg>,
+) {
+    let vp = v.vp()
+    let width = if vp.w - 2.0 * EXT_DETAIL_PAD_X_PT > 80.0 { vp.w - 2.0 * EXT_DETAIL_PAD_X_PT } else { 80.0 }
+    v.stack("detail_page", ui.Box {
+        w: .Fill
+        h: .Fill
+        pad: ui.Insets.xy(EXT_DETAIL_PAD_X_PT, EXT_DETAIL_PAD_Y_PT)
+    }) { mut v =>
+        ext_detail_draw_cache(view, pal, width, 1.0, mut v)
+    }
+}
+
+priv fn ext_detail_visible_line(layout: MarkdownLayout, scroll_y: f32) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = layout.lines.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let ln = layout.lines[mid]
+        if ln.y + ln.height <= scroll_y { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn draw_ext_detail_body(
+    app: LauncherApp,
+    view: ExtensionView,
+    pal: HemePalette,
+    styles: HemeListStyles,
+    mut v: ui.View<LauncherMsg>,
+) {
+    v.col("ext_detail", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: EXT_DETAIL_BODY_H_PT }
+    }) { mut v =>
+        let has_detail = view.body is .Some(.Detail { .. })
+        if has_detail {
+            draw_ext_detail_page(view, pal, mut v)
+        } else if view.status is .Failed { message, log_tail } {
+            draw_ext_failure(app, message, log_tail, styles, EXT_DETAIL_BODY_H_PT, mut v)
+        } else if view.status is .Loading && view.show_spinner {
+            draw_ext_loading(pal, styles, EXT_DETAIL_BODY_H_PT, mut v)
+        }
+    }
+}

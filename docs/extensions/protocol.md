@@ -106,6 +106,8 @@ An unknown view, field, effect or tone type is an error. Decoding errors name th
 | Limit | Value |
 |---|---|
 | One message | 4 MiB |
+| Markdown document | 512 KiB; cut at a line end with a "Document cut at 512 KB" notice |
+| Markdown table columns | 32; wider tables are shown as plain text |
 | Items in a list | 5,000 |
 | Live extension processes | 4 |
 | `initialize` timeout | 5 s |
