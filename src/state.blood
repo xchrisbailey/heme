@@ -206,6 +206,10 @@ pub fn compute_panel_height(state: LauncherState) -> f32 {
         return SETTINGS_H_PT
     }
     if state.mode is .Extension {
+        let n = state.ext_views.views.len()
+        if n > 0u64 && state.ext_views.views[n - 1u64].view_kind is .Detail {
+            return SETTINGS_H_PT
+        }
         let rows = state.config.max_results
         return SEARCH_BAR_H_PT + 1.0 + 8.0 + rows.to_f32() * ROW_H_PT + 8.0 + 1.0 + FOOTER_H_PT
     }

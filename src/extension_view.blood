@@ -40,6 +40,11 @@ pub struct ExtensionView {
     pub chip_title: str
     pub ext_dir: str
     pub home: str
+    pub view_kind: ViewKind
+    pub detail_doc: Option<MarkdownDoc>
+    pub detail_epoch: u64
+    pub detail_parse_count: u64
+    pub detail_cache: u64
     pub placeholder: str
     pub filter: FilterMode
     pub status: ViewStatus
@@ -141,6 +146,11 @@ pub fn ExtensionView.new(
         chip_title: ext_chip_title(ident.title)
         ext_dir: ident.ext_dir.clone()
         home: ""
+        view_kind: .List
+        detail_doc: .None
+        detail_epoch: 0u64
+        detail_parse_count: 0u64
+        detail_cache: 0u64
         placeholder: ""
         filter
         status: .Loading
@@ -346,13 +356,34 @@ priv fn resolve_selection(view: ExtensionView, prev_selected: u64, prev_id: Opti
 pub fn ExtensionView.set_body(mut view: ExtensionView, move data: ExtViewData) {
     let prev_selected = view.selected
     let prev_id = selected_item_id(view)
+    let was_detail = view.body is .Some(.Detail { .. })
     view.body = .Some(move data)
     view.filter_index.rebuild([])
     view.row_hints.clear()
     view.row_labels.clear()
     view.row_icons.clear()
     match view.body {
+        .Some(.Detail { markdown, metadata, actions }) => {
+            let (doc, hint) = ext_detail_build_doc(markdown, metadata, actions)
+            view.detail_doc = .Some(move doc)
+            view.detail_epoch = view.detail_epoch + 1u64
+            view.detail_parse_count = view.detail_parse_count + 1u64
+            view.row_hints.push(hint)
+            view.view_kind = .Detail
+            if view.detail_cache == 0u64 {
+                view.detail_cache = std.hot.box_new<ExtDetailCache>(ExtDetailCache.new())
+            } else if !was_detail {
+                ext_detail_reset_scroll(view)
+            }
+        }
         .Some(.List { items, placeholder, .. }) => {
+            view.view_kind = .List
+            if was_detail {
+                view.detail_doc = .None
+                view.detail_epoch = view.detail_epoch + 1u64
+                ext_detail_release_cache(view)
+                view.detail_cache = 0u64
+            }
             view.filter_index.rebuild(items)
             view.placeholder = if placeholder.is_empty() { "Search…" } else { placeholder.clone() }
             for i in 0..items.len() {
@@ -391,7 +422,7 @@ pub fn target_action_count(view: ExtensionView) -> u64 {
             .Some(item_ix) => items[item_ix].actions.len()
             .None => 0u64
         }
-        .Some(.Detail { actions, .. }) => actions.len()
+        .Some(.Detail { actions, .. }) => actions.len() + ext_detail_link_count(view)
         _ => 0u64
     }
 }
@@ -411,7 +442,7 @@ pub fn target_action_at(view: ExtensionView, index: u64) -> Option<ExtAction> {
             if index < actions.len() {
                 return .Some(actions[index].clone())
             }
-            .None
+            ext_detail_link_action_at(view, index - actions.len())
         }
         _ => .None
     }
@@ -434,6 +465,9 @@ priv fn row_action_at(view: ExtensionView, row_ix: u64, action_ix: u64) -> Optio
 }
 
 priv fn LauncherState.clear_extension_tracking(mut state: LauncherState) {
+    for i in 0..state.ext_views.views.len() {
+        ext_detail_release_cache(state.ext_views.views[i])
+    }
     state.ext_views.views.clear()
     state.ext_noview_pending.clear()
     state.ext_noview_failed = .None
@@ -496,6 +530,7 @@ pub fn LauncherState.start_extension_command(
     state.results.clear()
     let view = ExtensionView.new(token, ident, filter, query, spec)
     view.home = state.home.clone()
+    view.view_kind = view_kind
     state.ext_views.views.push(move view)
     state.mode = .Extension
     [.SendExtRequest { token, ext_id: ident.ext_id.clone(), req: wire }]
@@ -668,6 +703,8 @@ pub fn LauncherState.reduce_ext_move(mut state: LauncherState, forward: bool) ->
             }
             state.ext_views.views[ix].menu = .Some(ActionMenu { selected: next })
         }
+    } else if state.ext_views.views[ix].body is .Some(.Detail { .. }) {
+        ext_detail_scroll_by(state.ext_views.views[ix], if forward { EXT_DETAIL_STEP_PT } else { -EXT_DETAIL_STEP_PT })
     } else {
         let len = state.ext_views.views[ix].visible.len()
         if len > 0u64 {
@@ -729,6 +766,7 @@ pub fn LauncherState.reduce_ext_back(mut state: LauncherState) -> Vec<LauncherAc
         return []
     }
     if n > 1u64 {
+        ext_detail_release_cache(state.ext_views.views[n - 1u64])
         state.ext_views.views.truncate(n - 1u64)
         return []
     }
@@ -785,6 +823,7 @@ priv fn LauncherState.pop_view_effect(mut state: LauncherState, mut out: Vec<Lau
     let toast = state.ext_views.views[n - 1u64].toast.clone()
     let ext_id = state.ext_views.views[n - 1u64].ext_id.clone()
     if n > 1u64 {
+        ext_detail_release_cache(state.ext_views.views[n - 1u64])
         state.ext_views.views.truncate(n - 1u64)
     } else {
         state.reset_to_search()
@@ -877,6 +916,11 @@ priv fn LauncherState.apply_effects(
                         chip_title: ext_chip_title(title)
                         ext_dir: state.ext_views.views[parent_ix].ext_dir.clone()
                         home: state.ext_views.views[parent_ix].home.clone()
+                        view_kind: .Detail
+                        detail_doc: .None
+                        detail_epoch: 0u64
+                        detail_parse_count: 0u64
+                        detail_cache: 0u64
                         placeholder: ""
                         // `query` names only the command, so its reply would replace a pushed list with root results.
                         filter: .Heme
@@ -899,6 +943,12 @@ priv fn LauncherState.apply_effects(
                         row_labels: []
                         row_icons: []
                     }
+                    let pushed_kind: ViewKind = match data {
+                        .List { .. } => .List
+                        .Detail { .. } => .Detail
+                        .Form { .. } => .Form
+                    }
+                    pushed.view_kind = pushed_kind
                     pushed.set_body(move data)
                     state.ext_views.views.push(move pushed)
                 }
@@ -1107,6 +1157,19 @@ pub fn LauncherState.reduce_ext_activate_selected(mut state: LauncherState) -> V
         }
         return []
     }
+    if state.ext_views.views[ix].body is .Some(.Detail { .. }) {
+        let reply_actions = ext_detail_reply_action_count(state.ext_views.views[ix])
+        if reply_actions == 0u64 {
+            let links = ext_detail_link_count(state.ext_views.views[ix])
+            if links == 1u64 {
+                return state.run_target_action(0u64)
+            }
+            if links > 1u64 {
+                state.ext_views.views[ix].menu = .Some(ActionMenu { selected: 0u64 })
+            }
+            return []
+        }
+    }
     state.run_target_action(0u64)
 }
 
@@ -1240,6 +1303,10 @@ pub fn LauncherState.reduce_ext_scroll(mut state: LauncherState, dy: f32) -> Vec
     if n == 0u64 { return [] }
     let ix = n - 1u64
     if state.ext_views.views[ix].menu is .Some(_) { return [] }
+    if state.ext_views.views[ix].body is .Some(.Detail { .. }) {
+        ext_detail_scroll_by(state.ext_views.views[ix], dy)
+        return []
+    }
     let page = ext_page_size(state)
     let count = state.ext_views.views[ix].visible.len()
     let max_first = if count > page { count - page } else { 0u64 }
