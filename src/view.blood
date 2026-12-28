@@ -217,23 +217,7 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
                     }) { mut v =>
                         match entry.kind {
                             .App { path, .. } => v.icon("ic", path, icon_size, icon_spec)
-                            .Command { icon, .. } => {
-                                match icon {
-                                    .Symbol(name) => v.icon("ic", name, icon_size, ui.IconSpec {
-                                        kind: .Symbol
-                                        pt_size: 20.0
-                                        tint: .Native { alpha: 1.0 }
-                                    })
-                                    .File(path) => v.icon("ic", path, icon_size, ui.IconSpec {
-                                        kind: .File
-                                        tint: .Native { alpha: 1.0 }
-                                    })
-                                    .Emoji(glyph) => v.icon("ic", glyph, icon_size, ui.IconSpec {
-                                        kind: .Emoji
-                                        tint: .Native { alpha: 1.0 }
-                                    })
-                                }
-                            }
+                            .Command { icon, .. } => draw_ext_icon(mut v, "ic", icon, icon_size, pal.text_primary)
                         }
                         v.text_box(
                             "nm",
@@ -268,16 +252,12 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
             justify: .SpaceBetween
             pad: ui.Insets.xy(16.0, 0.0)
         }) { mut v =>
-            let hint = if app.state.selected < app.state.results.len() {
+            let is_command = false
+            if app.state.selected < app.state.results.len() {
                 let selected_entry = app.index.apps[app.state.results[app.state.selected].app_idx]
-                if selected_entry.kind is .Command { .. } {
-                    "↵ Open"
-                } else {
-                    "↵ Open   ⌘↵ Reveal"
-                }
-            } else {
-                "↵ Open   ⌘↵ Reveal"
+                is_command = selected_entry.kind is .Command { .. }
             }
+            let hint = if is_command { "↵ Open" } else { "↵ Open   ⌘↵ Reveal" }
             v.text("hints", hint, footer_hint_style)
             v.text("settings_btn", "⌘, Settings", footer_btn_style)
             v.on_click(.ToggleSettings)

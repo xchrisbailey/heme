@@ -257,20 +257,6 @@ priv fn scan_dir(
     }
 }
 
-pub fn AppEntry.app_path(entry: AppEntry) -> Option<str> {
-    match entry.kind {
-        .App { path, .. } => .Some(path.clone())
-        .Command { .. } => .None
-    }
-}
-
-pub fn AppEntry.app_mtime_ns(entry: AppEntry) -> Option<i64> {
-    match entry.kind {
-        .App { mtime_ns, .. } => .Some(mtime_ns)
-        .Command { .. } => .None
-    }
-}
-
 pub fn AppIndex.scan_roots(
     roots: [ScanRoot],
     finder_path: Option<str>,
@@ -299,12 +285,15 @@ pub fn AppIndex.scan_roots(
 
     apps.sort_by { a, b =>
         let cmp = compare_str_asc(a.name_lower, b.name_lower)
-        if cmp is .Equal {
-            let a_path = a.app_path() ?? ""
-            let b_path = b.app_path() ?? ""
-            compare_str_asc(a_path, b_path)
-        } else {
-            cmp
+        match cmp {
+            .Equal => match a.kind {
+                .App { path: a_path, .. } => match b.kind {
+                    .App { path: b_path, .. } => compare_str_asc(a_path, b_path)
+                    .Command { .. } => .Equal
+                }
+                .Command { .. } => .Equal
+            }
+            _ => cmp
         }
     }
 
@@ -330,28 +319,26 @@ pub fn AppIndex.diff(old: AppIndex, next: AppIndex) -> IndexDiff {
     let modified: Vec<str> = []
     for i in 0..next.apps.len() {
         let cur = next.apps[i]
-        if cur.kind is .App { .. } {
-            let path = cur.app_path() ?? ""
-            let mtime_ns = cur.app_mtime_ns() ?? 0i64
+        if cur.kind is .App { path: cur_path, mtime_ns: cur_mtime, .. } {
             next_ids.insert(cur.id.clone())
             if old_by_id.get_view(cur.id) is .Some(old_i) {
                 let prev = old.apps[old_i]
-                let prev_path = prev.app_path() ?? ""
-                let prev_mtime_ns = prev.app_mtime_ns() ?? 0i64
-                if prev_mtime_ns != mtime_ns || prev_path != path {
-                    modified.push(path.clone())
+                if prev.kind is .App { path: prev_path, mtime_ns: prev_mtime, .. } {
+                    if prev_mtime != cur_mtime || prev_path != cur_path {
+                        modified.push(cur_path.clone())
+                    }
                 }
             } else {
-                added.push(path.clone())
+                added.push(cur_path.clone())
             }
         }
     }
     let removed: Vec<str> = []
     for i in 0..old.apps.len() {
         let entry = old.apps[i]
-        if entry.kind is .App { .. } {
+        if entry.kind is .App { path, .. } {
             if !next_ids.contains(entry.id) {
-                removed.push(entry.app_path() ?? "")
+                removed.push(path.clone())
             }
         }
     }

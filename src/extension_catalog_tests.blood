@@ -75,6 +75,17 @@ priv fn icon_kind_for(w: ui.Scene<LauncherMsg>, id: ui.Id) -> Option<ui.IconKind
     .None
 }
 
+priv fn icon_tint_for(w: ui.Scene<LauncherMsg>, id: ui.Id) -> Option<ui.IconTint> {
+    let .Some(node) = w.slab.v.decl.find(id) else { return .None }
+    let decl = w.slab.v.decl
+    for i in 0..decl.icons.len() {
+        if decl.icons[i].node == node {
+            return .Some(decl.icons[i].spec.tint)
+        }
+    }
+    .None
+}
+
 test "catalog adds commands from enabled extensions after apps in stable order" {
     let apps = sample_apps()
     let (scan, store) = demo_scan_and_store()
@@ -322,6 +333,7 @@ test "headless UI renders command rows with manifest icons, labels, hints, and N
     assert decl_text(w, row0.child("dir")) == "Emoji Ext"
     assert decl_text(w, root.child("footer").child("hints")) == "↵ Open"
     assert icon_kind_for(w, row0.child("ic")) is .Some(.Emoji)
+    assert icon_tint_for(w, row0.child("ic")) is .Some(.Native { .. })
 
     // App rows keep the full reveal hint and file icon.
     let _ = app.state.reduce(.QueryChanged("saf"), app.index, mut app.ranker, mut app.frecency, app.now_s)
@@ -344,6 +356,7 @@ test "headless UI renders command rows with manifest icons, labels, hints, and N
     let sym_row = root.child("results").index(0u64)
     assert decl_text(w, sym_row.child("dir")) == "Symbol Ext"
     assert icon_kind_for(w, sym_row.child("ic")) is .Some(.Symbol)
+    assert icon_tint_for(w, sym_row.child("ic")) is .Some(.Color { .. })
 
     let _ = app.state.reduce(.QueryChanged("file"), app.index, mut app.ranker, mut app.frecency, app.now_s)
     let h4 = compute_panel_height(app.state)
@@ -353,6 +366,7 @@ test "headless UI renders command rows with manifest icons, labels, hints, and N
     let file_row = root.child("results").index(0u64)
     assert decl_text(w, file_row.child("dir")) == "File Ext"
     assert icon_kind_for(w, file_row.child("ic")) is .Some(.File)
+    assert icon_tint_for(w, file_row.child("ic")) is .Some(.Native { .. })
 
     // Empty state wording changed to No results.
     let _ = app.state.reduce(.QueryChanged("zzzznotfound"), app.index, mut app.ranker, mut app.frecency, app.now_s)

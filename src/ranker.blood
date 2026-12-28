@@ -1,5 +1,6 @@
 namespace heme
 
+// Must exceed any fuzzy score plus the 180-point frecency boost so exact keyword matches rank first.
 pub const EXACT_KEYWORD_BONUS: i64 = 1_000_000i64
 
 pub struct RankedResult {
