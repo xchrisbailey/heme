@@ -1566,6 +1566,8 @@ test "deleted and broken extension with a real open view keeps the view readable
             assert app.state.ext_settings.rows[0u64].enabled
             assert app.state.ext_settings.count_label == "1 on"
             assert xst_has_catalog_command(app, "demo")
+            assert !app.state.ext_views.views[0u64].unavailable
+            assert app.state.ext_views.views[0u64].notice == EXT_SETTINGS_CHANGED_NOTICE
             host.submit(79u64, "demo", .Open { command: "search", query: "" })
             let repaired = xst_host_take(mut host, 1u64, 3_000u64)
             assert xst_reply_markdown(repaired, 0u64) == "reply:v2"

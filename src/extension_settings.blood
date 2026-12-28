@@ -569,9 +569,11 @@ pub fn LauncherState.reduce_ext_settings_toggle(
     let row_dir = state.ext_settings.rows[ix].dir.clone()
     if !state.ext_settings.set_enabled(row_id, new_on) { return [] }
     state.ext_settings.tab_stop = 0u64
-    if !new_on {
-        for i in 0..state.ext_views.views.len() {
-            if state.ext_views.views[i].ext_id == row_id {
+    for i in 0..state.ext_views.views.len() {
+        if state.ext_views.views[i].ext_id == row_id {
+            if new_on {
+                state.ext_views.views[i].unavailable = false
+            } else {
                 state.ext_views.views[i].unavailable = true
                 state.ext_views.views[i].notice = ""
             }
@@ -617,6 +619,7 @@ pub fn LauncherState.apply_reload_plan(mut state: LauncherState, plan: ReloadPla
                 match notice.kind {
                     .Changed => {
                         state.ext_views.views[j].notice = EXT_SETTINGS_CHANGED_NOTICE.clone()
+                        state.ext_views.views[j].unavailable = false
                     }
                     .Unavailable => {
                         state.ext_views.views[j].unavailable = true
