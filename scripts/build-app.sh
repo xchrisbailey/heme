@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-0.2.0}"
+VERSION="${VERSION:-0.2.1}"
 BUILD_VERSION="${BUILD_VERSION:-$VERSION}"
 BUNDLE_ID="${BUNDLE_ID:-com.xchrisbailey.heme}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
@@ -160,6 +160,12 @@ PYEOF
     done
     iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/Heme.icns"
 fi
+
+for icon_name in MenuBarIconTemplate.png MenuBarIconTemplate@2x.png; do
+    if [[ -f "$ROOT/packaging/$icon_name" ]]; then
+        cp "$ROOT/packaging/$icon_name" "$RESOURCES_DIR/$icon_name"
+    fi
+done
 
 echo "==> Signing $APP_DIR (identity: $SIGN_IDENTITY)"
 SIGN_ARGS=(--force --options runtime)

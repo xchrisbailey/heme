@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="packaging/icon-1024.png" width="128" height="128" alt="Heme" />
+</p>
+
 # Heme
 
 A dead-fast, native-feeling macOS application launcher written in [Blood](https://blood-lang.org/) (`0.0.25`) using Blood's GPU-accelerated `pkg/ui` library.
