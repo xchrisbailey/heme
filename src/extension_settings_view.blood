@@ -155,18 +155,24 @@ priv fn xs_draw_row(
             align: .Center
             gap: 10.0
             pad: ui.Insets.xy(10.0, 0.0)
-            style: if broken { styles.broken_visual } else { styles.main_hover }
+            style: styles.main_hover
         }) { mut v =>
             v.on_click(LauncherMsg.SelectExtensionRow { row: row_abs })
             v.decorative()
-            draw_ext_icon(
-                mut v,
-                "ic",
-                st.rows[row_abs].icon,
-                ui.Size { w: 28.0, h: 28.0 },
-                styles.symbol,
-                app.ext_images,
-            )
+            v.col("ic_box", ui.Box {
+                w: .Hug
+                h: .Hug
+                style: if broken { styles.broken_visual } else { ui.StyleId.none() }
+            }) { mut v =>
+                draw_ext_icon(
+                    mut v,
+                    "ic",
+                    st.rows[row_abs].icon,
+                    ui.Size { w: 28.0, h: 28.0 },
+                    styles.symbol,
+                    app.ext_images,
+                )
+            }
             v.col("xs_txt", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
                 v.text_box(
                     "nm",
@@ -250,7 +256,6 @@ pub fn draw_extensions_settings_row(
             h: .Fill
             align: .Center
             gap: 10.0
-            pad: ui.Insets.xy(10.0, 0.0)
         }) { mut v =>
             v.decorative()
             v.col("extensions_lbls", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
@@ -313,7 +318,9 @@ pub fn draw_extension_settings_mode(
         gap: 6.0
         pad: ui.Insets.xy(12.0, 8.0)
     }) { mut v =>
-        v.text_box("xs_trust", EXT_SETTINGS_TRUST, .Fill, .Hug, styles.trust)
+        v.row("xs_trust_box", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(6.0, 0.0) }) { mut v =>
+            v.text_box("xs_trust", EXT_SETTINGS_TRUST, .Fill, .Hug, styles.trust)
+        }
         let n = app.state.ext_settings.rows.len()
         if n == 0u64 {
             v.col("xs_empty", ui.Box {
@@ -323,18 +330,10 @@ pub fn draw_extension_settings_mode(
                 justify: .Center
                 gap: 10.0
             }) { mut v =>
-                v.text("xs_empty_title", "No extensions found", styles.path)
+                v.text("xs_empty_title", "No extensions found", styles.name)
                 let root = app.state.ext_settings.root
                 let shown_path = if root.is_empty() { "~/.config/heme/extensions" } else { root }
-                v.text_box("xs_path", shown_path, .Fill, .Hug, styles.path)
-                ui.kit.button(
-                    mut v,
-                    "xs_empty_open",
-                    "Open Extensions Folder",
-                    ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
-                    theme,
-                    .OpenExtensionsFolder,
-                )
+                v.text("xs_path", shown_path, styles.path)
             }
         } else {
             v.col("xs_list", ui.Box {

@@ -356,6 +356,7 @@ pub fn open_extensions_folder(root: str) -> Option<str> needs { std.sys.Fs, MacP
     }
     .None
 }
+
 pub fn apply_open_extensions_folder(mut state: LauncherState, root: str) -> bool needs { std.sys.Fs, MacPlatform } {
     match open_extensions_folder(root) {
         .Some(reason) => {
