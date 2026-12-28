@@ -1,0 +1,606 @@
+namespace heme
+
+priv fn icon_text(icon: ExtIcon) -> str {
+    match icon {
+        .Symbol(s) => "symbol:${s}"
+        .File(p) => "file:${p}"
+        .Emoji(e) => "emoji:${e}"
+    }
+}
+
+priv fn manifest_error_message(text: str, folder: str, dir: str) -> str {
+    let found: Option<str> = try {
+        let _ = parse_manifest(text, folder, dir)?
+        .None
+    } catch {
+        ManifestError { message, .. } => .Some(message)
+    }
+    found ?? ""
+}
+
+priv fn write_bytes(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let parent_opt: Option<str> = try { .Some(std.path.parent_in(flavor, path)?) } catch {
+        std.NotFound { .. } => .None
+    }
+    if parent_opt is .Some(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    std.sys.Fs.write_atomic(path, data)?
+}
+
+priv fn write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    write_bytes(path, bytes.view_of())?
+}
+
+priv fn chmod_exec(path: str) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("/bin/chmod")
+    c.args.push("+x")
+    c.args.push(path.clone())
+    try {
+        let _ = std.sys.Process.run(c)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+test "manifest parses valid lua manifest and applies defaults" {
+    let raw = """
+api = 1
+id = "demo"
+name = "Demo Extension"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "search"
+title = "Search Demo"
+"""
+    let m = parse_manifest(raw, "demo", "/cfg/extensions/demo")?
+    assert m.id == "demo"
+    assert m.name == "Demo Extension"
+    assert m.description == ""
+    assert icon_text(m.icon) == "symbol:puzzlepiece.extension"
+    assert m.runtime is .Lua
+    assert m.engine is .Auto
+    assert m.entry == "main.lua"
+    assert m.args.is_empty()
+    assert m.build == ""
+    assert m.dir == "/cfg/extensions/demo"
+    assert m.commands.len() == 1u64
+    let cmd = m.commands[0]
+    assert cmd.id == "search"
+    assert cmd.title == "Search Demo"
+    assert cmd.subtitle == ""
+    assert cmd.keyword == ""
+    assert icon_text(cmd.icon) == "symbol:puzzlepiece.extension"
+    assert cmd.view is .List
+    assert cmd.filter is .Heme
+}
+
+test "manifest parses valid typescript and exec manifests" {
+    let ts = """
+api = 1
+id = "ts-demo"
+name = "TS Demo"
+description = "Runs TypeScript"
+icon = "bolt"
+runtime = "typescript"
+engine = "bun"
+entry = "src/main.ts"
+
+[[commands]]
+id = "open"
+title = "Open TS"
+subtitle = "Does things"
+keyword = "tsd"
+icon = "icons/bolt.png"
+view = "detail"
+filter = "extension"
+"""
+    let m = parse_manifest(ts, "ts-demo", "/cfg/extensions/ts-demo")?
+    assert m.runtime is .TypeScript
+    assert m.engine is .Bun
+    assert m.description == "Runs TypeScript"
+    assert icon_text(m.icon) == "symbol:bolt"
+    let cmd = m.commands[0]
+    assert cmd.subtitle == "Does things"
+    assert cmd.keyword == "tsd"
+    assert icon_text(cmd.icon) == "file:/cfg/extensions/ts-demo/icons/bolt.png"
+    assert cmd.view is .Detail
+    assert cmd.filter is .Extension
+
+    let ex = """
+api = 1
+id = "exec-demo"
+name = "Exec Demo"
+icon = "bolt.png"
+runtime = "exec"
+entry = "bin/tool"
+args = ["--json", "run"]
+build = "cargo build --release"
+engine = 99
+
+[[commands]]
+id = "go"
+title = "Go"
+view = "none"
+"""
+    let x = parse_manifest(ex, "exec-demo", "/cfg/extensions/exec-demo")?
+    assert x.runtime is .Exec
+    assert x.engine is .Auto
+    assert x.args.len() == 2u64
+    assert x.args[0] == "--json"
+    assert x.args[1] == "run"
+    assert x.build == "cargo build --release"
+    assert icon_text(x.icon) == "file:/cfg/extensions/exec-demo/bolt.png"
+    assert x.commands[0].view is .NoView
+}
+
+test "manifest ignores args on non-exec runtimes and unknown keys" {
+    let lua = """
+api = 1
+id = "demo"
+name = "Demo"
+runtime = "lua"
+entry = "main.lua"
+args = "not even a list"
+engine = 42
+future_key = ["a", "b"]
+
+[[commands]]
+id = "search"
+title = "Search"
+future_command_key = true
+"""
+    let m = parse_manifest(lua, "demo", "/cfg/extensions/demo")?
+    assert m.args.is_empty()
+    assert m.engine is .Auto
+    assert m.runtime is .Lua
+    assert m.commands.len() == 1u64
+
+    let ts = """
+api = 1
+id = "demo"
+name = "Demo"
+runtime = "typescript"
+entry = "main.ts"
+args = 12
+
+[[commands]]
+id = "search"
+title = "Search"
+"""
+    let t = parse_manifest(ts, "demo", "/cfg/extensions/demo")?
+    assert t.args.is_empty()
+    assert t.runtime is .TypeScript
+}
+
+test "manifest parses icon kinds and command icon inheritance" {
+    let emoji = """
+api = 1
+id = "demo"
+name = "Demo"
+icon = "🚀"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "one"
+title = "One"
+
+[[commands]]
+id = "two"
+title = "Two"
+icon = "arrow.triangle.pull"
+"""
+    let m = parse_manifest(emoji, "demo", "/cfg/extensions/demo")?
+    assert icon_text(m.icon) == "emoji:🚀"
+    assert icon_text(m.commands[0].icon) == "emoji:🚀"
+    assert icon_text(m.commands[1].icon) == "symbol:arrow.triangle.pull"
+
+    let file_icon = """
+api = 1
+id = "demo"
+name = "Demo"
+icon = "assets/icon.svg"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "one"
+title = "One"
+"""
+    let f = parse_manifest(file_icon, "demo", "/cfg/extensions/demo")?
+    assert icon_text(f.icon) == "file:/cfg/extensions/demo/assets/icon.svg"
+}
+
+test "manifest rejects id folder mismatch and bad ids" {
+    let raw = """
+api = 1
+id = "demo"
+name = "Demo"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "search"
+title = "Search"
+"""
+    let mismatch = manifest_error_message(raw, "other", "/cfg/extensions/other")
+    assert mismatch.contains("must match")
+    assert mismatch.contains("other")
+
+    let empty_id = manifest_error_message(std.text.replace(raw, "id = \"demo\"", "id = \"\""), "demo", "/cfg/extensions/demo")
+    assert empty_id.contains("id must not be empty")
+
+    let bad_id = manifest_error_message(std.text.replace(raw, "id = \"demo\"", "id = \"Bad_ID\""), "Bad_ID", "/cfg/extensions/Bad_ID")
+    assert bad_id.contains("lowercase letters")
+
+    let long_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let long_raw = std.text.replace(raw, "id = \"demo\"", "id = \"${long_id}\"")
+    let too_long = manifest_error_message(long_raw, long_id, "/cfg/extensions/x")
+    assert too_long.contains("64")
+}
+
+test "manifest rejects newer api and wrong api types" {
+    let base = """
+api = 1
+id = "demo"
+name = "Demo"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "search"
+title = "Search"
+"""
+    let newer = std.text.replace(base, "api = 1", "api = 2")
+    let msg = manifest_error_message(newer, "demo", "/cfg/extensions/demo")
+    assert msg.contains("newer Heme")
+    assert msg.contains("api")
+
+    let wrong = std.text.replace(base, "api = 1", "api = \"1\"")
+    let type_msg = manifest_error_message(wrong, "demo", "/cfg/extensions/demo")
+    assert type_msg.contains("api must be a number")
+}
+
+test "manifest rejects path escapes for entry and file icons" {
+    let base = """
+api = 1
+id = "demo"
+name = "Demo"
+runtime = "lua"
+entry = "ENTRY"
+icon = "ICON"
+
+[[commands]]
+id = "search"
+title = "Search"
+"""
+    let cases = ["../evil.lua", "sub/../../evil.lua", "/etc/passwd", ""]
+    for bad in cases {
+        let raw = std.text.replace(base, "ENTRY", bad)
+        let msg = manifest_error_message(raw, "demo", "/cfg/extensions/demo")
+        assert !msg.is_empty()
+        assert msg.contains("entry")
+    }
+    let icon_bad = std.text.replace(base, "ICON", "../evil.png")
+    let icon_msg = manifest_error_message(icon_bad, "demo", "/cfg/extensions/demo")
+    assert icon_msg.contains("icon")
+    let icon_abs = std.text.replace(base, "ICON", "/tmp/evil.svg")
+    let abs_msg = manifest_error_message(icon_abs, "demo", "/cfg/extensions/demo")
+    assert abs_msg.contains("icon")
+}
+
+test "manifest rejects missing required keys and wrong types with key names" {
+    let base = """
+api = 1
+id = "demo"
+name = "Demo"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "search"
+title = "Search"
+"""
+    let bad_title = std.text.replace(base, "title = \"Search\"", "title = 42")
+    assert manifest_error_message(bad_title, "demo", "/cfg/extensions/demo").contains("commands[0].title must be text")
+
+    let bad_name = std.text.replace(base, "name = \"Demo\"", "name = true")
+    assert manifest_error_message(bad_name, "demo", "/cfg/extensions/demo").contains("name must be text")
+
+    let bad_runtime = std.text.replace(base, "runtime = \"lua\"", "runtime = \"ruby\"")
+    assert manifest_error_message(bad_runtime, "demo", "/cfg/extensions/demo").contains("runtime")
+
+    let no_commands = """
+api = 1
+id = "demo"
+name = "Demo"
+runtime = "lua"
+entry = "main.lua"
+"""
+    assert manifest_error_message(no_commands, "demo", "/cfg/extensions/demo").contains("at least one")
+
+    let no_name = std.text.replace(base, "name = \"Demo\"", "name = \"   \"")
+    assert manifest_error_message(no_name, "demo", "/cfg/extensions/demo").contains("name must not be empty")
+
+    let no_title = std.text.replace(base, "title = \"Search\"", "title = \"\"")
+    assert manifest_error_message(no_title, "demo", "/cfg/extensions/demo").contains("commands[0].title must not be empty")
+}
+
+test "manifest rejects duplicate command ids, duplicate keywords and spaces in keywords" {
+    let base = """
+api = 1
+id = "demo"
+name = "Demo"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "one"
+title = "One"
+keyword = "pr"
+
+[[commands]]
+id = "two"
+title = "Two"
+keyword = "gh"
+"""
+    let dup_id = std.text.replace(base, "id = \"two\"", "id = \"one\"")
+    let dup_msg = manifest_error_message(dup_id, "demo", "/cfg/extensions/demo")
+    assert dup_msg.contains("commands[1].id")
+    assert dup_msg.contains("unique")
+
+    let dup_keyword = std.text.replace(base, "keyword = \"gh\"", "keyword = \"pr\"")
+    let kw_msg = manifest_error_message(dup_keyword, "demo", "/cfg/extensions/demo")
+    assert kw_msg.contains("commands[1].keyword")
+    assert kw_msg.contains("unique")
+
+    let spaced_keyword = std.text.replace(base, "keyword = \"gh\"", "keyword = \"two words\"")
+    assert manifest_error_message(spaced_keyword, "demo", "/cfg/extensions/demo").contains("spaces")
+}
+
+test "manifest rejects bad command fields and engine on typescript" {
+    let ts = """
+api = 1
+id = "demo"
+name = "Demo"
+runtime = "typescript"
+entry = "main.ts"
+engine = "bun"
+
+[[commands]]
+id = "one"
+title = "One"
+"""
+    let bad_engine = std.text.replace(ts, "engine = \"bun\"", "engine = \"quickjs\"")
+    assert manifest_error_message(bad_engine, "demo", "/cfg/extensions/demo").contains("engine")
+
+    let bad_engine_type = std.text.replace(ts, "engine = \"bun\"", "engine = 7")
+    assert manifest_error_message(bad_engine_type, "demo", "/cfg/extensions/demo").contains("engine must be text")
+
+    let bad_view = std.text.replace(ts, "title = \"One\"", "title = \"One\"\nview = \"grid\"")
+    assert manifest_error_message(bad_view, "demo", "/cfg/extensions/demo").contains("view")
+
+    let bad_filter = std.text.replace(ts, "title = \"One\"", "title = \"One\"\nfilter = \"remote\"")
+    assert manifest_error_message(bad_filter, "demo", "/cfg/extensions/demo").contains("filter")
+
+    let exec_raw = """
+api = 1
+id = "demo"
+name = "Demo"
+runtime = "exec"
+entry = "bin/tool"
+args = ["ok", 3]
+
+[[commands]]
+id = "one"
+title = "One"
+"""
+    assert manifest_error_message(exec_raw, "demo", "/cfg/extensions/demo").contains("args[1] must be text")
+}
+
+test "extensions_root and config_dir honour XDG_CONFIG_HOME" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_CONFIG_HOME", "/tmp/xdg")
+        assert config_dir() == "/tmp/xdg/heme"
+        assert config_path() == "/tmp/xdg/heme/config.toml"
+        assert extensions_root() == "/tmp/xdg/heme/extensions"
+
+        std.sys.Env.Test.unset("XDG_CONFIG_HOME")
+        std.sys.Env.Test.set("HOME", "/Users/tester")
+        assert config_dir() == "/Users/tester/.config/heme"
+        assert config_path() == "/Users/tester/.config/heme/config.toml"
+        assert extensions_root() == "/Users/tester/.config/heme/extensions"
+    }
+}
+
+test "scan skips dot folders and plain files and reports folder without manifest" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-scan-")?
+        defer { tmp.close_quiet() }
+        let root = "${tmp.path()}/extensions"
+        std.sys.Fs.make_dir_all(root)?
+
+        write_file("${root}/home.txt", "not a folder")?
+        write_file("${root}/.hidden/extension.toml", """
+api = 1
+id = ".hidden"
+name = "Hidden"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "a"
+title = "A"
+"""
+)?
+        let empty_dir = "${root}/empty"
+        std.sys.Fs.make_dir_all(empty_dir)?
+
+        let scan = scan_extensions(root)
+        assert scan.loaded.is_empty()
+        assert scan.failed.len() == 1u64
+        assert scan.failed[0].id == "empty"
+        assert scan.failed[0].message.contains("extension.toml")
+    }
+}
+
+test "scan loads a symlinked extension folder and ignores missing root" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-link-")?
+        defer { tmp.close_quiet() }
+        let root = "${tmp.path()}/extensions"
+        std.sys.Fs.make_dir_all(root)?
+        let real = "${tmp.path()}/real/demo"
+        write_file("${real}/extension.toml", """
+api = 1
+id = "demo"
+name = "Linked Demo"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "search"
+title = "Search"
+"""
+)?
+        write_file("${real}/main.lua", "return {}")?
+        std.sys.Fs.symlink(real, "${root}/demo")?
+
+        let scan = scan_extensions(root)
+        assert scan.loaded.len() == 1u64
+        assert scan.loaded[0].id == "demo"
+        assert scan.failed.is_empty()
+
+        let missing = scan_extensions("${tmp.path()}/does-not-exist")
+        assert missing.loaded.is_empty()
+        assert missing.failed.is_empty()
+    }
+}
+
+test "scan reports missing entry and non-executable exec binary with build text" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-entry-")?
+        defer { tmp.close_quiet() }
+        let root = "${tmp.path()}/extensions"
+        std.sys.Fs.make_dir_all(root)?
+
+        write_file("${root}/missing/extension.toml", """
+api = 1
+id = "missing"
+name = "Missing"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "a"
+title = "A"
+"""
+)?
+
+        write_file("${root}/tool/extension.toml", """
+api = 1
+id = "tool"
+name = "Tool"
+runtime = "exec"
+entry = "bin/tool"
+build = "make release"
+
+[[commands]]
+id = "a"
+title = "A"
+"""
+)?
+        write_file("${root}/tool/bin/tool", "#!/bin/sh\necho hi\n")?
+
+        let scan = scan_extensions(root)
+        assert scan.loaded.is_empty()
+        assert scan.failed.len() == 2u64
+        assert scan.failed[0].id == "missing"
+        assert scan.failed[0].message.contains("not found")
+        assert scan.failed[1].id == "tool"
+        assert scan.failed[1].message.contains("not executable")
+        assert scan.failed[1].message.contains("make release")
+
+        assert chmod_exec("${root}/tool/bin/tool")
+        let scan2 = scan_extensions(root)
+        assert scan2.failed.len() == 1u64
+        assert scan2.loaded.len() == 1u64
+        assert scan2.loaded[0].id == "tool"
+        assert scan2.loaded[0].runtime is .Exec
+    }
+}
+
+test "scan keeps good extensions beside broken ones and sorts by id" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-mixed-")?
+        defer { tmp.close_quiet() }
+        let root = "${tmp.path()}/extensions"
+        std.sys.Fs.make_dir_all(root)?
+
+        write_file("${root}/zeta/extension.toml", """
+api = 1
+id = "zeta"
+name = "Zeta"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "a"
+title = "A"
+"""
+)?
+        write_file("${root}/zeta/main.lua", "return {}")?
+
+        write_file("${root}/alpha/extension.toml", """
+api = 1
+id = "alpha"
+name = "Alpha"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "a"
+title = "A"
+"""
+)?
+        write_file("${root}/alpha/main.lua", "return {}")?
+
+        write_file("${root}/bad-toml/extension.toml", "api = [broken")?
+
+        write_file("${root}/broken/extension.toml", """
+api = 2
+id = "broken"
+name = "Broken"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "a"
+title = "A"
+"""
+)?
+
+        write_bytes("${root}/bad-utf8/extension.toml", [255u8, 254u8])?
+
+        let scan = scan_extensions(root)
+        assert scan.loaded.len() == 2u64
+        assert scan.loaded[0].id == "alpha"
+        assert scan.loaded[1].id == "zeta"
+
+        assert scan.failed.len() == 3u64
+        assert scan.failed[0].id == "bad-toml"
+        assert scan.failed[0].message.contains("TOML")
+        assert scan.failed[1].id == "bad-utf8"
+        assert scan.failed[1].message.contains("UTF-8")
+        assert scan.failed[2].id == "broken"
+        assert scan.failed[2].message.contains("newer Heme")
+    }
+}
+
