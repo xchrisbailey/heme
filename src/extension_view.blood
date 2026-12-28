@@ -1,28 +1,996 @@
 namespace heme
 
-pub fn draw_ext_icon(
-    mut v: ui.View<LauncherMsg>,
-    key: str,
-    icon: ExtIcon,
-    box_size: ui.Size,
-    symbol_color: ui.Color,
-) {
-    let kind: ui.IconKind = .File
-    let tint: ui.IconTint = .Native { alpha: 1.0 }
-    let pt_size: f32 = 0.0
-    let text = match icon {
-        .Symbol(name) => {
-            kind = .Symbol
-            tint = .Color { color: symbol_color }
-            pt_size = 20.0
-            name
+@derive(Eq)
+pub enum ViewStatus {
+    Loading
+    Ready
+    Failed { message: str, log_tail: str }
+}
+
+@derive(Eq)
+pub struct ExtToast {
+    pub message: str
+    pub tone: ExtTone
+}
+
+@derive(Copy, Eq)
+pub struct ActionMenu {
+    pub selected: u64
+}
+
+pub enum ExtRequestSpec {
+    Open { pub query: str }
+    Query { pub text: str }
+    Action { pub action: str, pub item: Option<str> }
+    Submit { pub form: str, pub values: Vec<ExtFormValue> }
+}
+
+pub struct ExtensionView {
+    pub token: u64
+    pub ext_id: str
+    pub command_id: str
+    pub title: str
+    pub placeholder: str
+    pub filter: FilterMode
+    pub status: ViewStatus
+    pub body: Option<ExtViewData>
+    pub query: str
+    pub selected: u64
+    pub visible: Vec<u64>
+    pub menu: Option<ActionMenu>
+    pub pending: Option<ExtRequestSpec>
+    pub toast: Option<ExtToast>
+}
+
+pub struct ViewStack {
+    pub views: Vec<ExtensionView>
+    pub next_token: u64
+}
+
+pub struct ExtNoViewPending {
+    pub token: u64
+    pub ext_id: str
+    pub command_id: str
+    pub title: str
+    pub req: ExtRequestSpec
+}
+
+@derive(Eq)
+pub struct ExtNotice {
+    pub message: str
+    pub tone: ExtTone
+    pub log_tail: str
+    pub ext_id: str
+    pub retryable: bool
+}
+
+@derive(Copy, Eq)
+priv enum EffectContext {
+    TopView
+    NoView
+    Detached
+}
+
+pub fn ViewStack.new() -> ViewStack {
+    ViewStack { views: [], next_token: 1u64 }
+}
+
+pub fn ViewStack.alloc_token(mut stack: ViewStack) -> u64 {
+    let token = stack.next_token
+    stack.next_token = stack.next_token + 1u64
+    token
+}
+
+pub fn ExtRequestSpec.build(spec: ExtRequestSpec, command_id: str) -> ExtRequest {
+    match spec {
+        .Open { query } => .Open { command: command_id.clone(), query: query.clone() }
+        .Query { text } => .Query { command: command_id.clone(), text: text.clone() }
+        .Action { action, item } => {
+            let item_opt: Option<str> = match item {
+                .Some(value) => .Some(value.clone())
+                .None => .None
+            }
+            .Action { command: command_id.clone(), action: action.clone(), item: item_opt }
         }
-        .File(path) => path
-        .Emoji(glyph) => {
-            kind = .Emoji
-            glyph
+        .Submit { form, values } => .Submit {
+            command: command_id.clone()
+            form: form.clone()
+            values: values.clone()
         }
     }
-    let spec = ui.IconSpec { kind, pt_size, tint }
-    v.icon(key, text, box_size, spec)
+}
+
+pub fn ExtRequestSpec.is_action(spec: ExtRequestSpec) -> bool {
+    spec is .Action { .. } || spec is .Submit { .. }
+}
+
+pub fn ExtensionView.new(
+    token: u64,
+    ext_id: str,
+    command_id: str,
+    title: str,
+    filter: FilterMode,
+    query: str,
+    move pending: ExtRequestSpec,
+) -> ExtensionView {
+    ExtensionView {
+        token
+        ext_id: ext_id.clone()
+        command_id: command_id.clone()
+        title: title.clone()
+        placeholder: ""
+        filter
+        status: .Loading
+        body: .None
+        query: query.clone()
+        selected: 0u64
+        visible: []
+        menu: .None
+        pending: .Some(pending)
+        toast: .None
+    }
+}
+
+/// Maps a visible row to its index in the current list body.
+pub fn visible_item_index(view: ExtensionView, row_ix: u64) -> Option<u64> {
+    match view.body {
+        .Some(.List { items, .. }) => {
+            if row_ix < view.visible.len() {
+                let item_ix = view.visible[row_ix]
+                if item_ix < items.len() {
+                    return .Some(item_ix)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn selected_item_index(view: ExtensionView) -> Option<u64> {
+    visible_item_index(view, view.selected)
+}
+
+pub fn selected_item_id(view: ExtensionView) -> Option<str> {
+    match selected_item_index(view) {
+        .Some(item_ix) => match view.body {
+            .Some(.List { items, .. }) => .Some(items[item_ix].id.clone())
+            _ => .None
+        }
+        .None => .None
+    }
+}
+
+pub fn ExtensionView.rebuild_visible(mut view: ExtensionView) {
+    view.visible.clear()
+    match view.body {
+        .Some(.List { items, .. }) => {
+            for i in 0..items.len() {
+                view.visible.push(i)
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn resolve_selection(view: ExtensionView, prev_selected: u64, prev_id: Option<str>) -> u64 {
+    match view.body {
+        .Some(.List { items, .. }) => {
+            if prev_id is .Some(value) {
+                for pos in 0..view.visible.len() {
+                    let item_ix = view.visible[pos]
+                    if item_ix < items.len() && items[item_ix].id == value {
+                        return pos
+                    }
+                }
+            }
+            let n = view.visible.len()
+            if n == 0u64 {
+                0u64
+            } else if prev_selected >= n {
+                n - 1u64
+            } else {
+                prev_selected
+            }
+        }
+        _ => 0u64
+    }
+}
+
+pub fn ExtensionView.set_body(mut view: ExtensionView, move data: ExtViewData) {
+    let prev_selected = view.selected
+    let prev_id = selected_item_id(view)
+    view.body = .Some(move data)
+    view.rebuild_visible()
+    view.selected = resolve_selection(view, prev_selected, prev_id)
+    view.menu = .None
+    match view.body {
+        .Some(.List { placeholder, .. }) => view.placeholder = placeholder.clone()
+        _ => ()
+    }
+}
+
+pub fn target_action_count(view: ExtensionView) -> u64 {
+    match view.body {
+        .Some(.List { items, .. }) => match selected_item_index(view) {
+            .Some(item_ix) => items[item_ix].actions.len()
+            .None => 0u64
+        }
+        .Some(.Detail { actions, .. }) => actions.len()
+        _ => 0u64
+    }
+}
+
+pub fn target_action_at(view: ExtensionView, index: u64) -> Option<ExtAction> {
+    match view.body {
+        .Some(.List { items, .. }) => match selected_item_index(view) {
+            .Some(item_ix) => {
+                if index < items[item_ix].actions.len() {
+                    return .Some(items[item_ix].actions[index].clone())
+                }
+                .None
+            }
+            .None => .None
+        }
+        .Some(.Detail { actions, .. }) => {
+            if index < actions.len() {
+                return .Some(actions[index].clone())
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn row_action_at(view: ExtensionView, row_ix: u64, action_ix: u64) -> Option<(Option<str>, ExtAction)> {
+    match view.body {
+        .Some(.List { items, .. }) => match visible_item_index(view, row_ix) {
+            .Some(item_ix) => {
+                let item = items[item_ix]
+                if action_ix < item.actions.len() {
+                    return .Some((.Some(item.id.clone()), item.actions[action_ix].clone()))
+                }
+                .None
+            }
+            .None => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn LauncherState.clear_extension_tracking(mut state: LauncherState) {
+    state.ext_views.views.clear()
+    state.ext_noview_pending.clear()
+    state.ext_noview_failed = .None
+    state.ext_note = .None
+}
+
+priv fn LauncherState.reset_search_fields(mut state: LauncherState) {
+    state.mode = .Search
+    state.query = ""
+    state.selected = 0u64
+    state.results.clear()
+}
+
+priv fn LauncherState.reset_to_search(mut state: LauncherState) {
+    state.clear_extension_tracking()
+    state.reset_search_fields()
+}
+
+pub fn LauncherState.clear_extension_on_hide(mut state: LauncherState) {
+    state.clear_extension_tracking()
+    if state.mode is .Extension {
+        state.reset_search_fields()
+    }
+}
+
+pub fn LauncherState.return_search_from_extension(mut state: LauncherState) -> Vec<LauncherAction> {
+    state.reset_to_search()
+    [
+        .ResizePanel { height_pt: compute_panel_height(state) }
+        .FocusSearch
+    ]
+}
+
+pub fn LauncherState.start_extension_command(
+    mut state: LauncherState,
+    ext_id: str,
+    command_id: str,
+    title: str,
+    view_kind: ViewKind,
+    filter: FilterMode,
+    query: str,
+) -> Vec<LauncherAction> {
+    let token = state.ext_views.alloc_token()
+    let spec = ExtRequestSpec.Open { query: query.clone() }
+    let wire = spec.build(command_id)
+    state.ext_note = .None
+    if view_kind is .NoView {
+        let _ = state.ext_action_tokens.insert(token)
+        state.ext_noview_pending.push(ExtNoViewPending {
+            token
+            ext_id: ext_id.clone()
+            command_id: command_id.clone()
+            title: title.clone()
+            req: spec
+        })
+        return [.SendExtRequest { token, ext_id: ext_id.clone(), req: wire }]
+    }
+    state.query = ""
+    state.selected = 0u64
+    state.results.clear()
+    let view = ExtensionView.new(token, ext_id, command_id, title, filter, query, spec)
+    state.ext_views.views.push(move view)
+    state.mode = .Extension
+    [.SendExtRequest { token, ext_id: ext_id.clone(), req: wire }]
+}
+
+priv fn fold_ascii(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+pub fn text_eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if fold_ascii(a.byte(i)) != fold_ascii(b.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn keyword_in_index(index: AppIndex, word: str) -> bool {
+    if word.is_empty() { return false }
+    for i in 0..index.apps.len() {
+        if index.apps[i].kind is .Command { keyword, view, .. } {
+            if !(view is .NoView) && !keyword.is_empty() && text_eq_ignore_ascii_case(keyword, word) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn LauncherState.try_keyword_open(
+    mut state: LauncherState,
+    old_query: str,
+    new_query: str,
+    index: AppIndex,
+    mut ranker: Ranker,
+    mut frecency: FrecencyStore,
+    now_s: u64,
+) -> Option<Vec<LauncherAction>> {
+    // Only the edit that moves past a keyword into its space opens the command.
+    if old_query.contains(" ") {
+        return .None
+    }
+    if !old_query.is_empty() && !std.text.matches_at(new_query, 0u64, old_query) {
+        return .None
+    }
+    let space_ix_opt = std.text.find_byte_from(new_query, 0u64, |b| b == 32u8)
+    let .Some(space_ix) = space_ix_opt else { return .None }
+    if space_ix == 0u64 {
+        return .None
+    }
+    let word = std.text.Builder.new()
+    word.push_str_range(new_query, 0u64, space_ix)
+    let word = word.finish()
+    if !keyword_in_index(index, word) {
+        return .None
+    }
+    let limit = if state.config.max_results == 0u64 { 1u64 } else { state.config.max_results }
+    let ranked = ranker.rank(word, index, frecency, state.running_bundle_ids, now_s, limit)
+    let chosen_opt: Option<u64> = .None
+    for i in 0..ranked.len() {
+        let app_ix = ranked[i].app_idx
+        if index.apps[app_ix].kind is .Command { keyword, view, .. } {
+            if !(view is .NoView) && text_eq_ignore_ascii_case(keyword, word) {
+                chosen_opt = .Some(app_ix)
+                break
+            }
+        }
+    }
+    let app_ix: u64 = match chosen_opt {
+        .Some(ix) => ix
+        .None => {
+            // Ranking limit may have cut every matching command; fall back to catalog order.
+            let found: Option<u64> = .None
+            for i in 0..index.apps.len() {
+                if index.apps[i].kind is .Command { keyword, view, .. } {
+                    if !(view is .NoView) && text_eq_ignore_ascii_case(keyword, word) {
+                        found = .Some(i)
+                        break
+                    }
+                }
+            }
+            match found {
+                .Some(ix) => ix
+                .None => return .None
+            }
+        }
+    }
+    let entry = index.apps[app_ix]
+    let ext_id: str = ""
+    let command_id: str = ""
+    let view_kind: ViewKind = .List
+    let filter_mode: FilterMode = .Heme
+    match entry.kind {
+        .Command { ext_id: cmd_ext_id, command_id: cmd_id, view, filter, .. } => {
+            ext_id = cmd_ext_id.clone()
+            command_id = cmd_id.clone()
+            view_kind = view
+            filter_mode = filter
+        }
+        .App { .. } => return .None
+    }
+    let rest_len = new_query.len() - space_ix - 1u64
+    let rest = if rest_len == 0u64 {
+        ""
+    } else {
+        let b = std.text.Builder.new()
+        b.push_str_range(new_query, space_ix + 1u64, rest_len)
+        b.finish()
+    }
+    frecency.record_launch(entry.id, now_s)
+    let actions = state.start_extension_command(
+        ext_id,
+        command_id,
+        entry.name,
+        view_kind,
+        filter_mode,
+        rest,
+    )
+    actions.push(.SaveFrecency)
+    actions.push(.ResizePanel { height_pt: compute_panel_height(state) })
+    .Some(move actions)
+}
+
+pub fn LauncherState.reduce_ext_query(mut state: LauncherState, move q: str) -> Vec<LauncherAction> {
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return [] }
+    let ix = n - 1u64
+    if state.ext_views.views[ix].query == q {
+        return []
+    }
+    let filter = state.ext_views.views[ix].filter
+    state.ext_views.views[ix].query = q.clone()
+    state.ext_views.views[ix].menu = .None
+    state.ext_views.views[ix].toast = .None
+    if filter is .Extension {
+        let token = state.ext_views.alloc_token()
+        let ext_id = state.ext_views.views[ix].ext_id.clone()
+        let command_id = state.ext_views.views[ix].command_id.clone()
+        state.ext_views.views[ix].token = token
+        state.ext_views.views[ix].status = .Loading
+        state.ext_views.views[ix].pending = .Some(.Query { text: q.clone() })
+        return [.ScheduleExtQuery { token, ext_id, command_id, text: q }]
+    }
+    []
+}
+
+pub fn LauncherState.reduce_ext_move(mut state: LauncherState, forward: bool) -> Vec<LauncherAction> {
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return [] }
+    let ix = n - 1u64
+    if state.ext_views.views[ix].menu is .Some(menu) {
+        let len = target_action_count(state.ext_views.views[ix])
+        if len > 0u64 {
+            let next = if forward {
+                (menu.selected + 1u64) % len
+            } else if menu.selected == 0u64 {
+                len - 1u64
+            } else {
+                menu.selected - 1u64
+            }
+            state.ext_views.views[ix].menu = .Some(ActionMenu { selected: next })
+        }
+    } else {
+        let len = state.ext_views.views[ix].visible.len()
+        if len > 0u64 {
+            let cur = state.ext_views.views[ix].selected
+            let next = if forward {
+                (cur + 1u64) % len
+            } else if cur == 0u64 {
+                len - 1u64
+            } else {
+                cur - 1u64
+            }
+            state.ext_views.views[ix].selected = next
+        }
+    }
+    []
+}
+
+pub fn LauncherState.reduce_ext_escape(mut state: LauncherState) -> Vec<LauncherAction> {
+    let n = state.ext_views.views.len()
+    if n == 0u64 {
+        state.mode = .Search
+        return []
+    }
+    let ix = n - 1u64
+    if state.ext_views.views[ix].menu is .Some(_) {
+        state.ext_views.views[ix].menu = .None
+        return []
+    }
+    if !state.ext_views.views[ix].query.is_empty() {
+        let filter = state.ext_views.views[ix].filter
+        state.ext_views.views[ix].query = ""
+        state.ext_views.views[ix].selected = 0u64
+        state.ext_views.views[ix].toast = .None
+        if filter is .Extension {
+            let token = state.ext_views.alloc_token()
+            let ext_id = state.ext_views.views[ix].ext_id.clone()
+            let command_id = state.ext_views.views[ix].command_id.clone()
+            state.ext_views.views[ix].token = token
+            state.ext_views.views[ix].status = .Loading
+            state.ext_views.views[ix].pending = .Some(.Query { text: "" })
+            return [.ScheduleExtQuery { token, ext_id, command_id, text: "" }]
+        }
+        return []
+    }
+    state.reduce_ext_back()
+}
+
+pub fn LauncherState.reduce_ext_back(mut state: LauncherState) -> Vec<LauncherAction> {
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return [] }
+    let ix = n - 1u64
+    if state.ext_views.views[ix].menu is .Some(_) {
+        state.ext_views.views[ix].menu = .None
+        return []
+    }
+    if n > 1u64 {
+        state.ext_views.views.truncate(n - 1u64)
+        return []
+    }
+    state.return_search_from_extension()
+}
+
+pub fn LauncherState.reduce_ext_open_menu(mut state: LauncherState) -> Vec<LauncherAction> {
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return [] }
+    let ix = n - 1u64
+    let count = target_action_count(state.ext_views.views[ix])
+    if count == 0u64 { return [] }
+    state.ext_views.views[ix].menu = .Some(ActionMenu { selected: 0 })
+    []
+}
+
+priv fn find_view_token(state: LauncherState, token: u64) -> Option<u64> {
+    for i in 0..state.ext_views.views.len() {
+        if state.ext_views.views[i].token == token {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn find_noview_pending(state: LauncherState, token: u64) -> Option<u64> {
+    for i in 0..state.ext_noview_pending.len() {
+        if state.ext_noview_pending[i].token == token {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn LauncherState.hide_for_effect(
+    mut state: LauncherState,
+    restore_pid: i32,
+    already_hidden: bool,
+    mut out: Vec<LauncherAction>,
+) -> bool {
+    if already_hidden { return true }
+    if state.visible {
+        out.push(.HidePanel { restore_pid })
+    }
+    state.visible = false
+    state.reset_to_search()
+    true
+}
+
+priv fn LauncherState.pop_view_effect(mut state: LauncherState, mut out: Vec<LauncherAction>) {
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return }
+    // A form that saves replies with a toast and then a pop; the message must outlive its view.
+    let toast = state.ext_views.views[n - 1u64].toast.clone()
+    let ext_id = state.ext_views.views[n - 1u64].ext_id.clone()
+    if n > 1u64 {
+        state.ext_views.views.truncate(n - 1u64)
+    } else {
+        state.reset_to_search()
+        out.push(.ResizePanel { height_pt: compute_panel_height(state) })
+        out.push(.FocusSearch)
+    }
+    if toast is .Some(t) {
+        state.show_ext_toast(t.message, t.tone, ext_id)
+    }
+}
+
+priv fn LauncherState.show_ext_toast(
+    mut state: LauncherState,
+    message: str,
+    tone: ExtTone,
+    ext_id: str,
+) {
+    if !state.visible { return }
+    let n = state.ext_views.views.len()
+    if state.mode is .Extension && n > 0u64 {
+        state.ext_views.views[n - 1u64].toast = .Some(ExtToast { message: message.clone(), tone })
+    } else {
+        state.ext_note = .Some(ExtNotice {
+            message: message.clone()
+            tone
+            log_tail: ""
+            ext_id: ext_id.clone()
+            retryable: false
+        })
+    }
+}
+
+priv fn LauncherState.apply_effects(
+    mut state: LauncherState,
+    move effects: Vec<ExtEffect>,
+    ctx: EffectContext,
+    ext_id: str,
+    mut out: Vec<LauncherAction>,
+) {
+    let hidden = false
+    let allow_hide = ctx is .TopView || ctx is .NoView
+    let allow_panel = ctx is .TopView
+    for effect in move effects {
+        match move effect {
+            .Open { target } => {
+                if is_valid_open_target(target) {
+                    out.push(.OpenTarget { target })
+                    if allow_hide {
+                        hidden = state.hide_for_effect(0, hidden, mut out)
+                    }
+                }
+            }
+            .Reveal { path } => {
+                if is_valid_local_path(path) {
+                    out.push(.RevealPath { path })
+                    if allow_hide {
+                        hidden = state.hide_for_effect(0, hidden, mut out)
+                    }
+                }
+            }
+            .Copy { text } => {
+                out.push(.CopyText { text })
+                if allow_hide {
+                    hidden = state.hide_for_effect(state.prev_app_pid, hidden, mut out)
+                }
+            }
+            .Toast { message, tone } => {
+                if !hidden {
+                    state.show_ext_toast(message, tone, ext_id)
+                }
+            }
+            .Push { view } => {
+                if allow_panel && !hidden && state.mode is .Extension && state.ext_views.views.len() > 0u64 {
+                    let boxed = view
+                    let data = std.Box.take(mut boxed)
+                    let n = state.ext_views.views.len()
+                    let parent_ix = n - 1u64
+                    let parent_ext_id = state.ext_views.views[parent_ix].ext_id.clone()
+                    let command_id = state.ext_views.views[parent_ix].command_id.clone()
+                    let title = state.ext_views.views[parent_ix].title.clone()
+                    let token = state.ext_views.alloc_token()
+                    let placeholder = match data {
+                        .List { placeholder, .. } => placeholder.clone()
+                        _ => ""
+                    }
+                    let pushed = ExtensionView {
+                        token
+                        ext_id: parent_ext_id
+                        command_id
+                        title
+                        placeholder
+                        // `query` names only the command, so its reply would replace a pushed list with root results.
+                        filter: .Heme
+                        status: .Ready
+                        body: .Some(move data)
+                        query: ""
+                        selected: 0u64
+                        visible: []
+                        menu: .None
+                        pending: .None
+                        toast: .None
+                    }
+                    pushed.rebuild_visible()
+                    state.ext_views.views.push(move pushed)
+                }
+            }
+            .Pop => {
+                if allow_panel && !hidden {
+                    state.pop_view_effect(mut out)
+                }
+            }
+            .Close => {
+                if allow_hide && !hidden {
+                    hidden = state.hide_for_effect(state.prev_app_pid, hidden, mut out)
+                }
+            }
+        }
+    }
+}
+
+pub fn LauncherState.reduce_ext_replied(
+    mut state: LauncherState,
+    token: u64,
+    move reply: ExtReply,
+) -> Vec<LauncherAction> {
+    let reply_view = reply.view
+    let reply_effects = reply.effects
+    let out: Vec<LauncherAction> = []
+    let view_ix = find_view_token(state, token)
+    if view_ix is .Some(ix) {
+        let _ = state.ext_action_tokens.remove(token)
+        match move reply_view {
+            .Some(data) => {
+                state.ext_views.views[ix].status = .Ready
+                state.ext_views.views[ix].toast = .None
+                state.ext_views.views[ix].set_body(move data)
+            }
+            .None => {
+                state.ext_views.views[ix].status = .Ready
+                state.ext_views.views[ix].menu = .None
+                state.ext_views.views[ix].toast = .None
+            }
+        }
+        let ext_id = state.ext_views.views[ix].ext_id.clone()
+        let ctx: EffectContext = if ix == state.ext_views.views.len() - 1u64 { .TopView } else { .Detached }
+        state.apply_effects(reply_effects, ctx, ext_id, mut out)
+        return move out
+    }
+    let nv_ix = find_noview_pending(state, token)
+    if nv_ix is .Some(ix) {
+        let rec_opt: Option<ExtNoViewPending> = try {
+            .Some(state.ext_noview_pending.remove(ix)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        let .Some(rec) = rec_opt else { return [] }
+        let _ = state.ext_action_tokens.remove(token)
+        let returned_view = reply_view is .Some(_)
+        state.apply_effects(reply_effects, .NoView, rec.ext_id, mut out)
+        if returned_view && state.visible {
+            state.ext_note = .Some(ExtNotice {
+                message: "Extension '${rec.ext_id}' returned a view for a command with no view"
+                tone: .Error
+                log_tail: ""
+                ext_id: rec.ext_id.clone()
+                retryable: false
+            })
+        }
+        return move out
+    }
+    if state.ext_action_tokens.remove(token) {
+        state.apply_effects(reply_effects, .Detached, "", mut out)
+        return move out
+    }
+    []
+}
+
+pub fn LauncherState.reduce_ext_failed(
+    mut state: LauncherState,
+    token: u64,
+    move reason: str,
+    move log_tail: str,
+) -> Vec<LauncherAction> {
+    let was_action = state.ext_action_tokens.remove(token)
+    let view_ix = find_view_token(state, token)
+    if view_ix is .Some(ix) {
+        state.ext_views.views[ix].status = .Failed {
+            message: reason.clone()
+            log_tail: log_tail.clone()
+        }
+        state.ext_views.views[ix].menu = .None
+        // Rotate so a late reply to the failed request can never match this view again.
+        let fresh = state.ext_views.alloc_token()
+        state.ext_views.views[ix].token = fresh
+        return []
+    }
+    let nv_ix = find_noview_pending(state, token)
+    if nv_ix is .Some(ix) {
+        let rec_opt: Option<ExtNoViewPending> = try {
+            .Some(state.ext_noview_pending.remove(ix)?)
+        } catch {
+            std.NotFound { .. } => .None
+        }
+        let .Some(rec) = rec_opt else { return [] }
+        let ext_id = rec.ext_id.clone()
+        state.ext_note = .Some(ExtNotice {
+            message: reason
+            tone: .Error
+            log_tail
+            ext_id
+            retryable: true
+        })
+        state.ext_noview_failed = .Some(rec)
+        return []
+    }
+    if was_action && state.visible {
+        let n = state.ext_views.views.len()
+        if state.mode is .Extension && n > 0u64 {
+            state.ext_views.views[n - 1u64].toast = .Some(ExtToast { message: reason, tone: .Error })
+        } else {
+            state.ext_note = .Some(ExtNotice {
+                message: reason
+                tone: .Error
+                log_tail
+                ext_id: ""
+                retryable: false
+            })
+        }
+    }
+    []
+}
+
+priv fn LauncherState.launch_view_action(
+    mut state: LauncherState,
+    move action: ExtAction,
+    item_id: Option<str>,
+) -> Vec<LauncherAction> {
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return [] }
+    let ix = n - 1u64
+    let ext_id = state.ext_views.views[ix].ext_id.clone()
+    state.ext_views.views[ix].menu = .None
+    state.ext_views.views[ix].toast = .None
+    match action.effects {
+        .Some(effects) => {
+            let out: Vec<LauncherAction> = []
+            state.apply_effects(effects, .TopView, ext_id, mut out)
+            move out
+        }
+        .None => {
+            let token = state.ext_views.alloc_token()
+            let command_id = state.ext_views.views[ix].command_id.clone()
+            let spec = ExtRequestSpec.Action { action: action.id.clone(), item: item_id.clone() }
+            let req = spec.build(command_id)
+            state.ext_views.views[ix].token = token
+            state.ext_views.views[ix].status = .Loading
+            state.ext_views.views[ix].pending = .Some(spec)
+            let _ = state.ext_action_tokens.insert(token)
+            [.SendExtRequest { token, ext_id, req }]
+        }
+    }
+}
+
+priv fn LauncherState.run_target_action(mut state: LauncherState, action_index: u64) -> Vec<LauncherAction> {
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return [] }
+    let ix = n - 1u64
+    let item_id = selected_item_id(state.ext_views.views[ix])
+    match target_action_at(state.ext_views.views[ix], action_index) {
+        .Some(action) => state.launch_view_action(move action, item_id)
+        .None => []
+    }
+}
+
+pub fn LauncherState.reduce_ext_activate_selected(mut state: LauncherState) -> Vec<LauncherAction> {
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return [] }
+    let ix = n - 1u64
+    if state.ext_views.views[ix].menu is .Some(menu) {
+        state.ext_views.views[ix].menu = .None
+        return state.run_target_action(menu.selected)
+    }
+    if state.ext_views.views[ix].body is .None {
+        if state.ext_views.views[ix].status is .Failed { .. } {
+            return state.retry_ext_view()
+        }
+        return []
+    }
+    state.run_target_action(0u64)
+}
+
+pub fn LauncherState.reduce_ext_activate_secondary(mut state: LauncherState) -> Vec<LauncherAction> {
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return [] }
+    let ix = n - 1u64
+    if state.ext_views.views[ix].body is .None {
+        return []
+    }
+    state.ext_views.views[ix].menu = .None
+    state.run_target_action(1u64)
+}
+
+pub fn LauncherState.reduce_ext_run_action(mut state: LauncherState, action_index: u64) -> Vec<LauncherAction> {
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return [] }
+    let ix = n - 1u64
+    if state.ext_views.views[ix].body is .None {
+        return []
+    }
+    if state.ext_views.views[ix].menu is .Some(_) {
+        state.ext_views.views[ix].menu = .None
+    }
+    state.run_target_action(action_index)
+}
+
+pub fn LauncherState.reduce_ext_activate_index(mut state: LauncherState, row_ix: u64) -> Vec<LauncherAction> {
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return [] }
+    let ix = n - 1u64
+    let picked = row_action_at(state.ext_views.views[ix], row_ix, 0u64)
+    match picked {
+        .Some(entry) => {
+            let (item_id, action) = entry
+            state.ext_views.views[ix].menu = .None
+            state.launch_view_action(action, item_id)
+        }
+        .None => []
+    }
+}
+
+priv fn LauncherState.retry_ext_view(mut state: LauncherState) -> Vec<LauncherAction> {
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return [] }
+    let ix = n - 1u64
+    if !(state.ext_views.views[ix].status is .Failed { .. }) {
+        return []
+    }
+    let spec_opt: Option<ExtRequestSpec> = match state.ext_views.views[ix].pending {
+        .Some(spec) => .Some(spec.clone())
+        .None => .Some(.Open { query: state.ext_views.views[ix].query.clone() })
+    }
+    let .Some(spec) = spec_opt else { return [] }
+    let token = state.ext_views.alloc_token()
+    let ext_id = state.ext_views.views[ix].ext_id.clone()
+    let command_id = state.ext_views.views[ix].command_id.clone()
+    let req = spec.build(command_id)
+    let is_action = spec.is_action()
+    state.ext_views.views[ix].token = token
+    state.ext_views.views[ix].status = .Loading
+    state.ext_views.views[ix].pending = .Some(spec)
+    state.ext_views.views[ix].menu = .None
+    state.ext_views.views[ix].toast = .None
+    if is_action {
+        let _ = state.ext_action_tokens.insert(token)
+    }
+    [.SendExtRequest { token, ext_id, req }]
+}
+
+pub fn LauncherState.reduce_ext_retry(mut state: LauncherState) -> Vec<LauncherAction> {
+    if state.mode is .Extension {
+        return state.retry_ext_view()
+    }
+    let retryable = match state.ext_note {
+        .Some(note) => note.retryable
+        .None => false
+    }
+    if !retryable { return [] }
+    let failed_opt = std.mem.take(mut state.ext_noview_failed)
+    let .Some(rec) = failed_opt else { return [] }
+    let ext_id = rec.ext_id.clone()
+    let token = state.ext_views.alloc_token()
+    let spec = rec.req.clone()
+    let req = spec.build(rec.command_id)
+    let next = rec
+    next.token = token
+    next.req = spec
+    let _ = state.ext_action_tokens.insert(token)
+    state.ext_noview_pending.push(move next)
+    state.ext_note = .None
+    [.SendExtRequest { token, ext_id, req }]
+}
+
+pub fn LauncherState.reduce_ext_open_log(mut state: LauncherState) -> Vec<LauncherAction> {
+    if state.mode is .Extension {
+        let n = state.ext_views.views.len()
+        if n > 0u64 {
+            return [.OpenLog { ext_id: state.ext_views.views[n - 1u64].ext_id.clone() }]
+        }
+        return []
+    }
+    match state.ext_note {
+        .Some(note) => {
+            if !note.ext_id.is_empty() {
+                return [.OpenLog { ext_id: note.ext_id.clone() }]
+            }
+            []
+        }
+        .None => []
+    }
 }
