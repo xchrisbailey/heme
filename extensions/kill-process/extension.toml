@@ -9,3 +9,9 @@ runtime = "builtin"
 id = "processes"
 title = "Kill Process"
 keyword = "kill"
+
+[[commands]]
+id = "ports"
+title = "Open Ports"
+keyword = "ports"
+icon = "network"

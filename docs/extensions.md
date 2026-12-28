@@ -8,18 +8,28 @@ These ship inside Heme and are off until you turn them on in **Settings → Exte
 
 | Extension | Commands (keyword) | Needs |
 |---|---|---|
-| Kill Process | Kill Process (`kill`) | — |
+| Kill Process | Kill Process (`kill`), Open Ports (`ports`) | — |
 | Google Chrome | Search Chrome Tabs (`tabs`), History (`history`), Bookmarks (`bookmarks`), New Incognito Window | Tabs: permission to control Chrome, which macOS asks for once. History and bookmarks: Full Disk Access for Heme. |
 | Homebrew | Search Homebrew (`brew`), Installed Homebrew Packages, Homebrew Upgrades | Homebrew |
 | Visual Studio Code | Open Recent in VS Code (`code`), in Cursor (`cursor`) | VS Code or Cursor |
 | GitHub | My Pull Requests (`prs`), Review Requests (`reviews`), My GitHub Issues (`issues`), GitHub Notifications, Search GitHub Repositories (`gh`) | The [GitHub CLI](https://cli.github.com), signed in with `gh auth login` |
+| Apple Music | Apple Music (`music`), Play or Pause Music, Next Track, Previous Track, Favorite Current Track | Permission to control Music, which macOS asks for once |
+| Atuin | Search Shell History (`atuin`), Failed Commands | [Atuin](https://atuin.sh) |
+| Obsidian | Search Obsidian Notes (`notes`), Search Inside Obsidian Notes, New Obsidian Note, Open Daily Note | Obsidian. macOS may ask before Heme can read vaults in Documents or iCloud Drive. |
+| System | Lock Screen, Sleep, Turn Off Displays, Toggle Dark Mode, Empty Trash, Eject Disks (`eject`) | Dark mode and trash: permission to control System Events and Finder, which macOS asks for once |
 
 - **Kill Process:** Quit asks a process to stop, but an app closed this way does not offer to save open documents. Force Quit ends it at once. Processes owned by the system or another user cannot be stopped.
 - **Google Chrome:** Full Disk Access applies to Heme and to every extension you turn on. Leave it off if you only want tabs. The newest visits can be missing from history until Chrome writes them to its history file.
 - **Homebrew:** installs, upgrades and removals run in a Terminal window, so you can follow them and type a password. Search and upgrades use the package list from your last `brew update`.
 - **GitHub:** lists are kept for a minute; Refresh in the ⌘K menu loads them again.
 
-To change one, copy its folder from `Heme.app/Contents/Resources/extensions/` into your extensions folder. A folder with the same id there replaces the built-in extension and has to be turned on itself. This works for the two written in Lua (Visual Studio Code and GitHub); the others are compiled into Heme (`runtime = "builtin"`, which only shipped extensions can use).
+- **Open Ports:** shows ports that your own programs listen on. Seeing other users' and system programs needs administrator rights, which Heme does not ask for.
+- **Apple Music:** searches and plays your own library and playlists. The Apple Music catalog is not available to scripts. Opening the list never starts Music; Play or Pause does.
+- **Atuin:** reads the history database and never changes it. Return copies a command and never runs it. Passwords typed into past commands show up in search, just as they do in Atuin. Settings, under `[extensions.atuin]`: `db_path`, `terminal` (default `"Terminal"`) and `show_agents = true` to include commands run by coding agents.
+- **Obsidian:** Open Daily Note needs Obsidian's Daily notes plugin to be on.
+- **System:** locking uses a macOS call that Apple does not document, so a future macOS version could break it.
+
+To change one, copy its folder from `Heme.app/Contents/Resources/extensions/` into your extensions folder. A folder with the same id there replaces the built-in extension and has to be turned on itself. This works for the ones written in Lua; Kill Process, Google Chrome and Homebrew are compiled into Heme (`runtime = "builtin"`, which only shipped extensions can use).
 
 ## First Lua extension
 
