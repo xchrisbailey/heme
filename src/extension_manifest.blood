@@ -76,46 +76,18 @@ pub fn extensions_root() -> str needs { std.sys.Env } {
     "${config_dir()}/extensions"
 }
 
-priv fn ext_join_path(dir: str, rel: str) -> str {
-    if dir.ends_with("/") {
-        "${dir}${rel}"
-    } else {
-        "${dir}/${rel}"
-    }
-}
-
-priv fn ext_ascii_lower(s: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 65u8 && b <= 90u8 {
-            out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out.to_str() catch { std.Malformed { .. } => s.clone() }
-}
-
-priv fn ext_compare_str_asc(a: str, b: str) -> Ordering {
-    let min_len = std.num.min(a.len(), b.len())
-    for i in 0..min_len {
-        let ab = a.byte(i)
-        let bb = b.byte(i)
-        if ab < bb { return .Less }
-        if ab > bb { return .Greater }
-    }
-    if a.len() < b.len() {
-        .Less
-    } else if a.len() > b.len() {
-        .Greater
-    } else {
-        .Equal
-    }
-}
-
 priv fn ext_manifest_err(folder: str, dir: str, message: str) -> ManifestError {
     ManifestError { id: folder.clone(), dir: dir.clone(), message: message.clone() }
+}
+
+priv fn ext_resolved_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let resolved_opt: Option<str> = try { .Some(std.sys.Fs.resolve(path)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+    let .Some(resolved) = resolved_opt else { return .None }
+    try { .Some(std.sys.Fs.stat(resolved)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
 }
 
 priv fn ext_rel_path_problem(p: str) -> str {
@@ -143,7 +115,7 @@ priv fn ext_rel_path_problem(p: str) -> str {
 }
 
 priv fn ext_icon_ext(name: str) -> bool {
-    let lower = ext_ascii_lower(name)
+    let lower = ascii_lower_str(name)
     lower.ends_with(".png")
         || lower.ends_with(".jpg")
         || lower.ends_with(".jpeg")
@@ -173,7 +145,7 @@ priv fn ext_parse_icon(req: ExtIconRequest, folder: str, dir: str) -> ExtIcon fa
         if !problem.is_empty() {
             fail ext_manifest_err(folder, dir, "${req.key} ${problem}; icons must live inside the extension folder")
         }
-        return .File(ext_join_path(dir, req.raw))
+        return .File(join_path(dir, req.raw))
     }
     .Symbol(req.raw.clone())
 }
@@ -239,15 +211,13 @@ priv fn ext_parse_args(doc: toml.Value, folder: str, dir: str) -> Vec<str> fails
     let tname = ext_toml_type_name(v)
     if v is .Array { items } {
         let out: Vec<str> = []
-        let idx: u64 = 0u64
-        for item in items {
-            let item_type = ext_toml_type_name(item)
-            if item is .Str { v: s } {
+        for idx in 0..items.len() {
+            let item_type = ext_toml_type_name(items[idx])
+            if items[idx] is .Str { v: s } {
                 out.push(s.clone())
             } else {
                 fail ext_manifest_err(folder, dir, "args[${idx}] must be text, not ${item_type}")
             }
-            idx = idx + 1u64
         }
         move out
     } else {
@@ -361,8 +331,8 @@ pub fn parse_manifest(text: str, folder: str, dir: str) -> ExtensionManifest fai
     let commands: Vec<CommandSpec> = []
     let seen_ids: Set<str> = Set.new()
     let seen_keywords: Set<str> = Set.new()
-    let idx: u64 = 0u64
-    for item in commands_items {
+    for idx in 0..commands_items.len() {
+        let item = commands_items[idx]
         let base = "commands[${idx}]"
         let item_type = ext_toml_type_name(item)
         if !(item is .Table { .. }) {
@@ -444,7 +414,6 @@ pub fn parse_manifest(text: str, folder: str, dir: str) -> ExtensionManifest fai
             view
             filter
         })
-        idx = idx + 1u64
     }
 
     ExtensionManifest {
@@ -468,71 +437,37 @@ priv enum ExtScanOutcome {
 }
 
 priv fn ext_scan_folder(folder: str, dir: str) -> ExtScanOutcome needs { std.sys.Fs } {
-    let manifest_path = ext_join_path(dir, "extension.toml")
+    let manifest_path = join_path(dir, "extension.toml")
     let exists = std.sys.Fs.exists(manifest_path) catch { std.sys.IoError { .. } => false }
     if !exists {
         return .Failed {
-            error: ManifestError {
-                id: folder.clone()
-                dir: dir.clone()
-                message: "this folder has no extension.toml manifest; add one to use it as an extension"
-            }
+            error: ext_manifest_err(folder, dir, "this folder has no extension.toml manifest; add one to use it as an extension")
         }
     }
     let text = std.sys.Fs.read_text(manifest_path) catch {
         std.sys.IoError { .. } => return .Failed {
-            error: ManifestError {
-                id: folder.clone()
-                dir: dir.clone()
-                message: "could not read extension.toml; check that the file is readable"
-            }
+            error: ext_manifest_err(folder, dir, "could not read extension.toml; check that the file is readable")
         }
         std.Malformed { .. } => return .Failed {
-            error: ManifestError {
-                id: folder.clone()
-                dir: dir.clone()
-                message: "extension.toml is not valid UTF-8 text; save it as UTF-8"
-            }
+            error: ext_manifest_err(folder, dir, "extension.toml is not valid UTF-8 text; save it as UTF-8")
         }
     }
     let manifest = parse_manifest(text, folder, dir) catch {
         ManifestError { message, .. } => return .Failed {
-            error: ManifestError { id: folder.clone(), dir: dir.clone(), message }
+            error: ext_manifest_err(folder, dir, message)
         }
     }
-    let entry_path = ext_join_path(dir, manifest.entry)
-    let resolved_opt: Option<str> = try { .Some(std.sys.Fs.resolve(entry_path)?) } catch {
-        std.sys.IoError { .. } => .None
-    }
-    let .Some(resolved_entry) = resolved_opt else {
-        return .Failed {
-            error: ManifestError {
-                id: folder.clone()
-                dir: dir.clone()
-                message: "entry \"${manifest.entry}\" was not found in the extension folder; set entry to the file that starts the extension"
-            }
-        }
-    }
-    let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(resolved_entry)?) } catch {
-        std.sys.IoError { .. } => .None
-    }
+    let entry_path = join_path(dir, manifest.entry)
+    let stat_opt = ext_resolved_stat(entry_path)
     let .Some(st) = stat_opt else {
         return .Failed {
-            error: ManifestError {
-                id: folder.clone()
-                dir: dir.clone()
-                message: "entry \"${manifest.entry}\" was not found in the extension folder; set entry to the file that starts the extension"
-            }
+            error: ext_manifest_err(folder, dir, "entry \"${manifest.entry}\" was not found in the extension folder; set entry to the file that starts the extension")
         }
     }
     let is_file = st.kind is .File
     if !is_file {
         return .Failed {
-            error: ManifestError {
-                id: folder.clone()
-                dir: dir.clone()
-                message: "entry \"${manifest.entry}\" is not a regular file; set entry to a file inside the extension folder"
-            }
+            error: ext_manifest_err(folder, dir, "entry \"${manifest.entry}\" is not a regular file; set entry to a file inside the extension folder")
         }
     }
     if manifest.runtime is .Exec {
@@ -544,11 +479,7 @@ priv fn ext_scan_folder(folder: str, dir: str) -> ExtScanOutcome needs { std.sys
                 " Build steps from extension.toml: ${manifest.build}"
             }
             return .Failed {
-                error: ManifestError {
-                    id: folder.clone()
-                    dir: dir.clone()
-                    message: "entry \"${manifest.entry}\" is not executable; run chmod +x on it before using this extension.${build_note}"
-                }
+                error: ext_manifest_err(folder, dir, "entry \"${manifest.entry}\" is not executable; run chmod +x on it before using this extension.${build_note}")
             }
         }
     }
@@ -568,30 +499,13 @@ pub fn scan_extensions(root: str) -> ExtensionScan needs { std.sys.Fs } {
         if entry.name.is_empty() || entry.name.starts_with(".") {
             continue
         }
-        let child = ext_join_path(root, entry.name)
+        let child = join_path(root, entry.name)
         let is_dir = if entry.kind is .Dir {
             true
         } else if entry.kind is .Symlink {
-            let resolved_opt: Option<str> = try { .Some(std.sys.Fs.resolve(child)?) } catch {
-                std.sys.IoError { .. } => .None
-            }
-            let .Some(resolved) = resolved_opt else {
-                failed.push(ManifestError {
-                    id: entry.name.clone()
-                    dir: child.clone()
-                    message: "could not resolve this symlinked extension folder; check that its target exists"
-                })
-                continue
-            }
-            let stat_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(resolved)?) } catch {
-                std.sys.IoError { .. } => .None
-            }
+            let stat_opt = ext_resolved_stat(child)
             let .Some(st) = stat_opt else {
-                failed.push(ManifestError {
-                    id: entry.name.clone()
-                    dir: child.clone()
-                    message: "could not resolve this symlinked extension folder; check that its target exists"
-                })
+                failed.push(ext_manifest_err(entry.name, child, "could not resolve this symlinked extension folder; check that its target exists"))
                 continue
             }
             st.kind is .Dir
@@ -607,7 +521,7 @@ pub fn scan_extensions(root: str) -> ExtensionScan needs { std.sys.Fs } {
             .Failed { error } => failed.push(error)
         }
     }
-    loaded.sort_by { a, b => ext_compare_str_asc(a.id, b.id) }
-    failed.sort_by { a, b => ext_compare_str_asc(a.id, b.id) }
+    loaded.sort_by { a, b => compare_str_asc(a.id, b.id) }
+    failed.sort_by { a, b => compare_str_asc(a.id, b.id) }
     ExtensionScan { loaded: move loaded, failed: move failed }
 }
