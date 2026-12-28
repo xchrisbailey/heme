@@ -391,7 +391,7 @@ priv fn host_wait_marker(path: str, needle: str, timeout_ms: u64) -> bool needs 
 
 priv fn host_views_with_token(token: u64) -> ViewStack {
     let stack = ViewStack.new()
-    let view = ExtensionView.new(token, "demo", "search", "Demo", .Extension, "", .Query { text: "" })
+    let view = ExtensionView.new(token, ExtViewIdentity { ext_id: "demo", command_id: "search", title: "Demo", ext_dir: "" }, .Extension, "", .Query { text: "" })
     stack.views.push(move view)
     move stack
 }
@@ -489,7 +489,7 @@ done
         let cfg = host_cfg(tmp.path(), [manifest], host_limits(100u64))
         let out = with_extension_host(cfg, |mut host| -> u64 {
             let state = LauncherState.new(Config.default(), true, .Disabled)
-            let acts = state.start_extension_command("demo", "search", "Search", .List, .Extension, "")
+            let acts = state.start_extension_command(ExtViewIdentity { ext_id: "demo", command_id: "search", title: "Search", ext_dir: "" }, .List, .Extension, "")
             let token = 0u64
             let req_opt: Option<ExtRequest> = .None
             for act in move acts {

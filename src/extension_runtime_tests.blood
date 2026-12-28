@@ -453,6 +453,24 @@ test "runtime discover_path gives up on a hanging shell" {
     }
 }
 
+test "runtime discover_path does not wait for a background process left by a shell profile" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-shell-bg-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let shell = "${root}/bg-shell"
+        let shell_path = "${root}/tools/bin"
+        rt_add_shell(shell, "#!/bin/sh\nsleep 5 &\nfor last; do :; done\nPATH='${shell_path}:/usr/bin' /bin/sh -c \"$$last\"\n")?
+        std.sys.Env.Test.set("SHELL", shell)
+        std.sys.Env.Test.set("PATH", "${root}/own/bin")
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("USER", "tester")
+        let started = std.sys.Clock.now()
+        let discovered = rt_discover(4_000_000_000u64)
+        assert discovered.starts_with(shell_path)
+        assert std.sys.Clock.now() - started < 3_000_000_000u64
+    }
+}
 test "runtime discover_path falls back when the shell fails or prints no markers" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("heme-ext-shell-fail-")?
