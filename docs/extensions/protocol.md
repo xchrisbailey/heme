@@ -48,6 +48,12 @@ stdout is only for protocol lines. An extension writes diagnostics to stderr. St
 {"jsonrpc":"2.0","method":"shutdown"}
 ```
 
+## Cancellation
+
+`cancel` is a notification and has no reply. The cancelled request must still get exactly one answer: a result or an error with the same `id`. Heme ignores its content (the TypeScript SDK sends error `-32800`, `"Request cancelled"`) and does not report the cancelled request to the UI; the answer only lets Heme finish that request and send the next queued one. A second answer for the same id is treated as an unknown id and logged.
+
+If the answer never comes, the cancelled request still hits its original deadline. When it does, queued requests fail with the timeout reason (for example `The extension did not answer within 10 seconds`) and Heme stops the extension process. An answer must still be a valid JSON-RPC response or error for the cancelled id: a malformed line containing `"jsonrpc"` ends the session as usual.
+
 ## Replies
 
 A successful response has `result`, a `Reply` object with an optional `view` and optional `effects`. `view` replaces the current view; `effects` run in order. Errors use the standard JSON-RPC error object.
@@ -100,6 +106,8 @@ An unknown view, field, effect or tone type is an error. Decoding errors name th
 | Limit | Value |
 |---|---|
 | One message | 4 MiB |
+| Markdown document | 512 KiB; cut at a line end with a "Document cut at 512 KB" notice |
+| Markdown table columns | 32; wider tables are shown as plain text |
 | Items in a list | 5,000 |
 | Live extension processes | 4 |
 | `initialize` timeout | 5 s |

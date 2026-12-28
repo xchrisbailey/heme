@@ -1421,15 +1421,17 @@ test "wants_secure_input table requires visible active ready form with focused p
 }
 
 test "MacPlatformFake records secure input calls" {
-    let fcfg = FakePlatformConfig {}
+    let log = std.hot.box_new<FakeSecureInputLog>(FakeSecureInputLog { on: 0u64, off: 0u64 })
+    let fcfg = FakePlatformConfig { secure_input_log: log }
     provide { MacPlatformFake(fcfg) } {
         MacPlatform.secure_input(true)
         MacPlatform.secure_input(false)
         MacPlatform.secure_input(false)
         MacPlatform.secure_input(true)
-        let (on, off) = MacPlatform.secure_input_counts()
-        assert on == 2u64 && off == 2u64
     }
+    let counts = std.hot.with_box<FakeSecureInputLog, (u64, u64)>(log, |entry| (entry.on, entry.off))
+    assert counts.0 == 2u64 && counts.1 == 2u64
+    std.hot.box_drop<FakeSecureInputLog>(log)
 }
 
 test "form with 20 fields scrolls, keeps focused field visible and keeps panel height steady" {
@@ -1731,25 +1733,27 @@ test "apply_secure_input toggles only on state changes and turns off on hide" {
     let _ = fv_open_data(mut app, fv_form_data("issue", fields))
     app.state.visible = true
     app.state.app_active = true
-    let fcfg = FakePlatformConfig {}
+    let log = std.hot.box_new<FakeSecureInputLog>(FakeSecureInputLog { on: 0u64, off: 0u64 })
+    let fcfg = FakePlatformConfig { secure_input_log: log }
     provide { MacPlatformFake(fcfg) } {
         let on = false
         on = apply_secure_input(on, app.state)
         assert on
-        let (c_on, c_off) = MacPlatform.secure_input_counts()
-        assert c_on == 1u64 && c_off == 0u64
+        let counts = std.hot.with_box<FakeSecureInputLog, (u64, u64)>(log, |entry| (entry.on, entry.off))
+        assert counts.0 == 1u64 && counts.1 == 0u64
         // Repeating with the same wanted state does not call the platform again.
         on = apply_secure_input(on, app.state)
-        let (c_on2, c_off2) = MacPlatform.secure_input_counts()
-        assert c_on2 == 1u64 && c_off2 == 0u64
+        let counts2 = std.hot.with_box<FakeSecureInputLog, (u64, u64)>(log, |entry| (entry.on, entry.off))
+        assert counts2.0 == 1u64 && counts2.1 == 0u64
         // Hiding turns it off exactly once.
         app.state.visible = false
         on = apply_secure_input(on, app.state)
         assert !on
         on = apply_secure_input(on, app.state)
-        let (c_on3, c_off3) = MacPlatform.secure_input_counts()
-        assert c_on3 == 1u64 && c_off3 == 1u64
+        let counts3 = std.hot.with_box<FakeSecureInputLog, (u64, u64)>(log, |entry| (entry.on, entry.off))
+        assert counts3.0 == 1u64 && counts3.1 == 1u64
         // A second false-on-exit call is not needed because on is false.
         assert !on
     }
+    std.hot.box_drop<FakeSecureInputLog>(log)
 }

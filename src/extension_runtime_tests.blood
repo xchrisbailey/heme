@@ -83,6 +83,19 @@ priv fn rt_arg_at(args: Vec<str>, index: u64) -> str {
     args[index].clone()
 }
 
+priv fn rt_discover(timeout_ns: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let env = ShellEnv {
+        shell: std.sys.Env.var("SHELL")
+        path: std.sys.Env.var("PATH")
+        home: std.sys.Env.var("HOME") ?? ""
+        user: std.sys.Env.var("USER") ?? ""
+        cancel: std.sync.Shared.new_atomic(0u64)
+    }
+    let discovered = discover_path(env, timeout_ns)
+    env.close()
+    discovered
+}
+
 test "runtime parses engine versions and checks node support" {
     let parsed = parse_engine_version("v26.15.1\n")
     let .Some(v) = parsed else { assert false; rt_ver(0u64, 0u64, 0u64) }
@@ -363,7 +376,7 @@ test "runtime child_env replaces PATH and keeps other variables" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("PATH", "/old/bin")
         std.sys.Env.Test.set("FOO", "bar")
-        let entries = child_env("/new/path")
+        let entries = child_env(std.sys.Env.vars(), "/new/path")
         let saw_path = false
         let saw_foo = false
         let saw_old = false
@@ -383,7 +396,7 @@ test "runtime child_env replaces PATH and keeps other variables" {
         assert !saw_old
 
         std.sys.Env.Test.unset("PATH")
-        let entries2 = child_env("/fresh/path")
+        let entries2 = child_env(std.sys.Env.vars(), "/fresh/path")
         let added_path = false
         for entry in entries2 {
             if entry == "PATH=/fresh/path" {
@@ -408,7 +421,7 @@ test "runtime discovers PATH from noisy login shell output" {
         std.sys.Env.Test.set("PATH", "${root}/own/bin")
         std.sys.Env.Test.set("HOME", "/Users/tester")
         std.sys.Env.Test.set("USER", "tester")
-        let discovered = discover_path_within(2_000_000_000u64)
+        let discovered = rt_discover(2_000_000_000u64)
         assert discovered == merge_path(shell_path, "/Users/tester", "tester")
         assert discovered.contains("/Users/tester/.bun/bin")
         assert discovered.contains("/etc/profiles/per-user/tester/bin")
@@ -419,7 +432,7 @@ test "runtime discovers PATH from noisy login shell output" {
         let exit_shell = "${root}/exit-shell"
         rt_add_shell(exit_shell, exit_script)?
         std.sys.Env.Test.set("SHELL", exit_shell)
-        let discovered_exit = discover_path_within(2_000_000_000u64)
+        let discovered_exit = rt_discover(2_000_000_000u64)
         assert discovered_exit == merge_path(shell_path, "/Users/tester", "tester")
     }
 }
@@ -435,11 +448,29 @@ test "runtime discover_path gives up on a hanging shell" {
         std.sys.Env.Test.set("PATH", "${root}/own/bin")
         std.sys.Env.Test.set("HOME", "/home/tester")
         std.sys.Env.Test.set("USER", "tester")
-        let discovered = discover_path_within(250_000_000u64)
+        let discovered = rt_discover(250_000_000u64)
         assert discovered == merge_path("${root}/own/bin", "/home/tester", "tester")
     }
 }
 
+test "runtime discover_path does not wait for a background process left by a shell profile" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-shell-bg-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let shell = "${root}/bg-shell"
+        let shell_path = "${root}/tools/bin"
+        rt_add_shell(shell, "#!/bin/sh\nsleep 5 &\nfor last; do :; done\nPATH='${shell_path}:/usr/bin' /bin/sh -c \"$$last\"\n")?
+        std.sys.Env.Test.set("SHELL", shell)
+        std.sys.Env.Test.set("PATH", "${root}/own/bin")
+        std.sys.Env.Test.set("HOME", "/home/tester")
+        std.sys.Env.Test.set("USER", "tester")
+        let started = std.sys.Clock.now()
+        let discovered = rt_discover(4_000_000_000u64)
+        assert discovered.starts_with(shell_path)
+        assert std.sys.Clock.now() - started < 3_000_000_000u64
+    }
+}
 test "runtime discover_path falls back when the shell fails or prints no markers" {
     provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("heme-ext-shell-fail-")?
@@ -454,11 +485,11 @@ test "runtime discover_path falls back when the shell fails or prints no markers
         let failed = "${root}/fail-shell"
         rt_add_shell(failed, "#!/bin/sh\necho startup noise\nexit 1\n")?
         std.sys.Env.Test.set("SHELL", failed)
-        assert discover_path_within(1_000_000_000u64) == expected
+        assert rt_discover(1_000_000_000u64) == expected
 
         let garbage = "${root}/garbage-shell"
         rt_add_shell(garbage, "#!/bin/sh\necho startup noise without markers\nexit 0\n")?
         std.sys.Env.Test.set("SHELL", garbage)
-        assert discover_path_within(1_000_000_000u64) == expected
+        assert rt_discover(1_000_000_000u64) == expected
     }
 }

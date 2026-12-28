@@ -55,6 +55,7 @@ pub struct HemePalette {
     pub accent: ui.Color
     pub pill_bg: ui.Color
     pub pill_text: ui.Color
+    pub code_bg: ui.Color
     pub field_bg: ui.Color
 }
 
@@ -74,6 +75,7 @@ pub fn palette_for(theme: ui.tokens.Theme) -> HemePalette {
             accent: ui.Color.srgb(0u8, 122u8, 255u8, 1.0)
             pill_bg: ui.Color.srgb(0u8, 0u8, 0u8, 0.06)
             pill_text: ui.Color.srgb(60u8, 60u8, 67u8, 0.72)
+            code_bg: ui.Color.srgb(0u8, 0u8, 0u8, 0.045)
             field_bg: ui.Color.clear()
         }
     } else {
@@ -91,6 +93,7 @@ pub fn palette_for(theme: ui.tokens.Theme) -> HemePalette {
             accent: ui.Color.srgb(10u8, 132u8, 255u8, 1.0)
             pill_bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.08)
             pill_text: ui.Color.srgb(220u8, 220u8, 230u8, 0.68)
+            code_bg: ui.Color.srgb(255u8, 255u8, 255u8, 0.008)
             field_bg: ui.Color.clear()
         }
     }

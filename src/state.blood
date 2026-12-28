@@ -211,6 +211,10 @@ pub fn compute_panel_height(state: LauncherState) -> f32 {
         return SETTINGS_H_PT
     }
     if state.mode is .Extension {
+        let n = state.ext_views.views.len()
+        if n > 0u64 && state.ext_views.views[n - 1u64].view_kind is .Detail {
+            return SETTINGS_H_PT
+        }
         let rows = state.config.max_results
         if state.ext_views.views.len() > 0u64 && state.ext_views.views[state.ext_views.views.len() - 1u64].body is .Some(.Form { .. }) {
             return ext_form_panel_height(rows)

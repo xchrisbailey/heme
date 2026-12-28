@@ -362,7 +362,7 @@ priv fn draw_ext_rows(
     }
 }
 
-priv fn draw_ext_menu(
+pub fn draw_ext_menu(
     app: LauncherApp,
     view: ExtensionView,
     pal: HemePalette,
@@ -373,14 +373,7 @@ priv fn draw_ext_menu(
         .Some(m) => m
         .None => return
     }
-    let item_ix_opt = selected_item_index(view)
-    let .Some(item_ix) = item_ix_opt else { return }
-    let .Some(.List { items, .. }) = view.body else { return }
-    if item_ix >= items.len() {
-        return
-    }
-    let actions = items[item_ix].actions
-    let total = actions.len()
+    let total = target_action_count(view)
     if total == 0u64 {
         return
     }
@@ -437,26 +430,82 @@ priv fn draw_ext_menu(
             }) { mut v =>
                 v.describe_pane_title("Actions")
                 for ax in menu_start..menu_end {
-                    let is_sel = ax == menu.selected
-                    let label = actions[ax].title
-                    v.row_ix(ax, ui.Box {
-                        w: .Fill
-                        h: .Fixed { pt: 32.0 }
-                        align: .Center
-                        pad: ui.Insets.xy(8.0, 0.0)
-                        style: if is_sel { styles.row_selected } else { styles.row_normal }
-                    }) { mut v =>
-                        v.describe(ui.SELECTABLE | (if is_sel { ui.SELECTED } else { 0u8 }), label)
-                        v.text_box("menu_txt", actions[ax].title, .Fill, .Hug, if is_sel { styles.name_selected } else { styles.name })
-                        if is_sel {
-                            ui.kit.kbd(mut v, "k", "↵", app.state.effective_theme)
+                    match target_action_at(view, ax) {
+                        .Some(action) => {
+                            let is_sel = ax == menu.selected
+                            let label = action.title
+                            v.row_ix(ax, ui.Box {
+                                w: .Fill
+                                h: .Fixed { pt: 32.0 }
+                                align: .Center
+                                pad: ui.Insets.xy(8.0, 0.0)
+                                style: if is_sel { styles.row_selected } else { styles.row_normal }
+                            }) { mut v =>
+                                v.describe(ui.SELECTABLE | (if is_sel { ui.SELECTED } else { 0u8 }), label)
+                                v.text_box("menu_txt", label, .Fill, .Hug, if is_sel { styles.name_selected } else { styles.name })
+                                if is_sel {
+                                    ui.kit.kbd(mut v, "k", "↵", app.state.effective_theme)
+                                }
+                            }
+                            v.on_click(.RunAction(ax))
                         }
+                        .None => ()
                     }
-                    v.on_click(.RunAction(ax))
                 }
             }
         }
     })
+}
+
+pub fn draw_ext_failure(
+    app: LauncherApp,
+    message: str,
+    log_tail: str,
+    styles: HemeListStyles,
+    inner_h: f32,
+    mut v: ui.View<LauncherMsg>,
+) {
+    let theme = app.state.effective_theme
+    let pal = palette_for(theme)
+    let title_st = v.style(ui.Style {
+        color: .Some(ext_tone_color(.Error, pal))
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+    })
+    let log_st = v.style(ui.Style {
+        color: .Some(pal.text_muted)
+        font: ui.Font.sized(11.0, ui.FACE_MONO)
+    })
+    let tail = ext_tail_end(log_tail)
+    v.col("ext_failed", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: inner_h }
+        pad: ui.Insets.xy(14.0, 12.0)
+        gap: 8.0
+    }) { mut v =>
+        v.text_box("err_msg", message, .Fill, .Hug, title_st)
+        v.describe_live_polite()
+        if !tail.is_empty() {
+            v.text_box("err_log", tail, .Fill, .Hug, log_st)
+        }
+        v.row("err_actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
+            ui.kit.button(
+                mut v,
+                "retry_btn",
+                "Retry (⌘R)",
+                ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
+                theme,
+                .Retry,
+            )
+            ui.kit.button(
+                mut v,
+                "log_btn",
+                "Open Log",
+                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+                theme,
+                .OpenLog,
+            )
+        })
+    }
 }
 
 pub fn ext_footer_has_failure(view: ExtensionView) -> bool {
@@ -530,144 +579,14 @@ pub fn draw_ext_loading(pal: HemePalette, styles: HemeListStyles, inner_h: f32, 
     }
 }
 
-pub fn draw_ext_failure(
+pub fn draw_ext_footer(
     app: LauncherApp,
-    message: str,
-    log_tail: str,
+    view: ExtensionView,
+    pal: HemePalette,
     styles: HemeListStyles,
-    inner_h: f32,
+    theme: ui.tokens.Theme,
     mut v: ui.View<LauncherMsg>,
 ) {
-    let theme = app.state.effective_theme
-    let pal = palette_for(theme)
-    let title_st = v.style(ui.Style {
-        color: .Some(ext_tone_color(.Error, pal))
-        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
-    })
-    let log_st = v.style(ui.Style {
-        color: .Some(pal.text_muted)
-        font: ui.Font.sized(11.0, ui.FACE_MONO)
-    })
-    let tail = ext_tail_end(log_tail)
-    v.col("ext_failed", ui.Box {
-        w: .Fill
-        h: .Fixed { pt: inner_h }
-        pad: ui.Insets.xy(14.0, 12.0)
-        gap: 8.0
-    }) { mut v =>
-        v.text_box("err_msg", message, .Fill, .Hug, title_st)
-        v.describe_live_polite()
-        if !tail.is_empty() {
-            v.text_box("err_log", tail, .Fill, .Hug, log_st)
-        }
-        v.row("err_actions", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
-            ui.kit.button(
-                mut v,
-                "retry_btn",
-                "Retry (⌘R)",
-                ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
-                theme,
-                .Retry,
-            )
-            ui.kit.button(
-                mut v,
-                "log_btn",
-                "Open Log",
-                ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
-                theme,
-                .OpenLog,
-            )
-        })
-    }
-}
-
-pub fn draw_extension_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<LauncherMsg>) {
-    let n = app.state.ext_views.views.len()
-    if n == 0u64 {
-        return
-    }
-    let ix = n - 1u64
-    let view = app.state.ext_views.views[ix]
-    let theme = app.state.effective_theme
-    if view.body is .Some(.Form { .. }) && view.form is .Some(_) {
-        draw_extension_form(app, view, pal, mut v)
-        return
-    }
-    attach_extension_shortcuts(mut v, false)
-    let styles = heme_list_styles(mut v, pal)
-    let field_font = heme_field_font()
-    let field_style = heme_field_style(mut v, pal)
-    let query_empty = view.query.is_empty()
-
-    v.row("search_bar", ui.Box {
-        w: .Fill
-        h: .Fixed { pt: SEARCH_BAR_H_PT }
-        align: .Center
-        gap: 12.0
-        pad: ui.Insets.xy(16.0, 0.0)
-    }) { mut v =>
-        v.text("ext_title", view.chip_title, styles.chip)
-        heme_query_field(mut v, view.placeholder, view.query, field_font, field_style)
-        attach_extension_shortcuts(mut v, true)
-        v.on_input(|move ev| {
-            if query_empty && ev.mods.cmd == false && ev.mods.ctrl == false && ev.mods.opt == false {
-                match ev.kind {
-                    .Key { key: .Backspace, repeat: false } => return .Send(.Back)
-                    _ => ()
-                }
-            }
-            .Pass
-        })
-    }
-
-    let rows = app.state.config.max_results
-    let inner_h = rows.to_f32() * ROW_H_PT
-    let body_h = inner_h + 16.0
-
-    v.rect("div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: styles.divider })
-    v.stack("ext_body", ui.Box { w: .Fill, h: .Fixed { pt: body_h } }, |mut v| {
-        v.col("ext_list", ui.Box {
-            w: .Fill
-            h: .Fixed { pt: body_h }
-            pad: ui.Insets.xy(8.0, 8.0)
-        }) { mut v =>
-            let has_list = view.body is .Some(.List { .. })
-            if has_list {
-                let count = view.visible.len()
-                if count == 0u64 {
-                    let empty_text = match view.body {
-                        .Some(.List { empty, .. }) => if empty.is_empty() { "No results" } else { empty }
-                        _ => "No results"
-                    }
-                    v.row("empty_row", ui.Box {
-                        w: .Fill
-                        h: .Fixed { pt: ROW_H_PT }
-                        align: .Center
-                        justify: .Center
-                    }) { mut v =>
-                        v.text("empty_txt", empty_text, styles.empty)
-                    }
-                } else {
-                    draw_ext_rows(app, view, pal, styles, theme, mut v)
-                }
-            } else if view.status is .Failed { message, log_tail } {
-                draw_ext_failure(app, message, log_tail, styles, inner_h, mut v)
-            } else if view.status is .Loading && view.show_spinner {
-                draw_ext_loading(pal, styles, inner_h, mut v)
-            }
-        }
-        v.on_input(|move ev| {
-            match ev.kind {
-                .Wheel { dy, .. } => .Send(.ExtScroll { dy })
-                _ => .Pass
-            }
-        })
-        if view.menu is .Some(_) {
-            draw_ext_menu(app, view, pal, styles, mut v)
-        }
-    })
-
-    v.rect("div_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: styles.divider })
     v.row("footer", heme_footer_box()) { mut v =>
         if ext_footer_has_failure(view) {
             match view.status {
@@ -675,7 +594,13 @@ pub fn draw_extension_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<La
                 _ => ()
             }
         } else {
-            if view.visible.is_empty() {
+            if view.view_kind is .Detail {
+                if view.row_hints.len() > 0u64 {
+                    v.text("hints", view.row_hints[0u64], styles.footer_hint)
+                } else {
+                    v.text("hints", "", styles.footer_hint)
+                }
+            } else if view.visible.is_empty() {
                 v.text("hints", "", styles.footer_hint)
             } else {
                 match selected_item_index(view) {
@@ -700,6 +625,108 @@ pub fn draw_extension_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<La
             })
         }
     }
+}
+
+pub fn draw_extension_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<LauncherMsg>) {
+    let n = app.state.ext_views.views.len()
+    if n == 0u64 {
+        return
+    }
+    let ix = n - 1u64
+    let view = app.state.ext_views.views[ix]
+    let theme = app.state.effective_theme
+    if view.body is .Some(.Form { .. }) && view.form is .Some(_) {
+        draw_extension_form(app, view, pal, mut v)
+        return
+    }
+    let is_detail = view.view_kind is .Detail
+    if is_detail {
+        attach_detail_shortcuts(mut v)
+    } else {
+        attach_extension_shortcuts(mut v, false)
+    }
+    let styles = heme_list_styles(mut v, pal)
+    if is_detail {
+        draw_ext_detail_header(view, pal, mut v)
+    } else {
+        let field_font = heme_field_font()
+        let field_style = heme_field_style(mut v, pal)
+        let query_empty = view.query.is_empty()
+        v.row("search_bar", ui.Box {
+            w: .Fill
+            h: .Fixed { pt: SEARCH_BAR_H_PT }
+            align: .Center
+            gap: 12.0
+            pad: ui.Insets.xy(16.0, 0.0)
+        }) { mut v =>
+            v.text("ext_title", view.chip_title, styles.chip)
+            heme_query_field(mut v, view.placeholder, view.query, field_font, field_style)
+            attach_extension_shortcuts(mut v, true)
+            v.on_input(|move ev| {
+                if query_empty && ev.mods.cmd == false && ev.mods.ctrl == false && ev.mods.opt == false {
+                    match ev.kind {
+                        .Key { key: .Backspace, repeat: false } => return .Send(.Back)
+                        _ => ()
+                    }
+                }
+                .Pass
+            })
+        }
+    }
+
+    let rows = app.state.config.max_results
+    let inner_h = rows.to_f32() * ROW_H_PT
+    let body_h = if is_detail { EXT_DETAIL_BODY_H_PT } else { inner_h + 16.0 }
+
+    v.rect("div_top", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: styles.divider })
+    v.stack("ext_body", ui.Box { w: .Fill, h: .Fixed { pt: body_h } }, |mut v| {
+        if is_detail {
+            draw_ext_detail_body(app, view, pal, styles, mut v)
+        } else {
+            v.col("ext_list", ui.Box {
+                w: .Fill
+                h: .Fixed { pt: body_h }
+                pad: ui.Insets.xy(8.0, 8.0)
+            }) { mut v =>
+                let has_list = view.body is .Some(.List { .. })
+                if has_list {
+                    let count = view.visible.len()
+                    if count == 0u64 {
+                        let empty_text = match view.body {
+                            .Some(.List { empty, .. }) => if empty.is_empty() { "No results" } else { empty }
+                            _ => "No results"
+                        }
+                        v.row("empty_row", ui.Box {
+                            w: .Fill
+                            h: .Fixed { pt: ROW_H_PT }
+                            align: .Center
+                            justify: .Center
+                        }) { mut v =>
+                            v.text("empty_txt", empty_text, styles.empty)
+                        }
+                    } else {
+                        draw_ext_rows(app, view, pal, styles, theme, mut v)
+                    }
+                } else if view.status is .Failed { message, log_tail } {
+                    draw_ext_failure(app, message, log_tail, styles, inner_h, mut v)
+                } else if view.status is .Loading && view.show_spinner {
+                    draw_ext_loading(pal, styles, inner_h, mut v)
+                }
+            }
+        }
+        v.on_input(|move ev| {
+            match ev.kind {
+                .Wheel { dy, .. } => .Send(.ExtScroll { dy }),
+                _ => .Pass
+            }
+        })
+        if view.menu is .Some(_) {
+            draw_ext_menu(app, view, pal, styles, mut v)
+        }
+    })
+
+    v.rect("div_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: styles.divider })
+    draw_ext_footer(app, view, pal, styles, theme, mut v)
 }
 
 /// Returns the next visible row or search result image path not yet decoded or failed.
