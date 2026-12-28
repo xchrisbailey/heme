@@ -1,0 +1,515 @@
+namespace blood_units
+
+priv const MAX_MESSAGE_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+
+@derive(Copy, Eq)
+priv enum TempScale {
+    Celsius
+    Fahrenheit
+    Kelvin
+}
+
+priv struct ConversionRequest {
+    value: f64
+    from: str
+    to: str
+}
+
+priv struct Converted {
+    value: f64
+    category: str
+    from: str
+    to: str
+}
+
+priv enum ConvertedResult {
+    Ok { converted: Converted }
+    Error { message: str }
+}
+
+priv struct LineResult {
+    output: Option<str>
+    stop: bool
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run()
+    }
+}
+
+priv fn trim_line_end(line: [u8]) -> u64 {
+    let end = line.len()
+    while end > 0u64 && (line[end - 1u64] == 10u8 || line[end - 1u64] == 13u8) {
+        end = end - 1u64
+    }
+    end
+}
+
+priv fn opt_str(obj: std.json.Value, key: str) -> Option<str> {
+    match obj.get_view(key) {
+        .None => .None
+        .Some(v) => if v.is_null() { .None } else { v.as_str() }
+    }
+}
+
+priv fn error_line(id: i64, code: i64, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.key("error")
+    w.begin_object()
+    w.field_i64("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.field_i64("id", id)
+    w.end_object()
+    "${w.finish()}\n"
+}
+
+priv fn empty_result_line(id: i64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"result\":{},\"id\":${id}}\n"
+}
+
+priv fn hint_line(id: i64) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.key("result")
+    w.begin_object()
+    w.key("effects")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "toast")
+    w.field_str("message", "Try 10 km to mi, 3 kg to lb, 100 c to f or 1 gb to mb")
+    w.field_str("tone", "info")
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.field_i64("id", id)
+    w.end_object()
+    "${w.finish()}\n"
+}
+
+priv fn copy_line(id: i64, text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.key("result")
+    w.begin_object()
+    w.key("effects")
+    w.begin_array()
+    w.begin_object()
+    w.field_str("type", "copy")
+    w.field_str("text", text)
+    w.end_object()
+    w.end_array()
+    w.end_object()
+    w.field_i64("id", id)
+    w.end_object()
+    "${w.finish()}\n"
+}
+
+priv fn temp_scale(unit: str) -> Option<TempScale> {
+    if unit == "c" || unit == "celsius" { return .Some(.Celsius) }
+    if unit == "f" || unit == "fahrenheit" { return .Some(.Fahrenheit) }
+    if unit == "k" || unit == "kelvin" { return .Some(.Kelvin) }
+    .None
+}
+
+priv fn to_celsius(value: f64, scale: TempScale) -> f64 {
+    match scale {
+        .Celsius => value
+        .Fahrenheit => (value - 32.0) * 5.0 / 9.0
+        .Kelvin => value - 273.15
+    }
+}
+
+priv fn from_celsius(celsius: f64, scale: TempScale) -> f64 {
+    match scale {
+        .Celsius => celsius
+        .Fahrenheit => celsius * 9.0 / 5.0 + 32.0
+        .Kelvin => celsius + 273.15
+    }
+}
+
+priv fn length_factor(unit: str) -> Option<f64> {
+    if unit == "mm" || unit == "millimeter" || unit == "millimeters" || unit == "millimetre" || unit == "millimetres" { return .Some(0.001) }
+    if unit == "cm" || unit == "centimeter" || unit == "centimeters" || unit == "centimetre" || unit == "centimetres" { return .Some(0.01) }
+    if unit == "m" || unit == "meter" || unit == "meters" || unit == "metre" || unit == "metres" { return .Some(1.0) }
+    if unit == "km" || unit == "kilometer" || unit == "kilometers" || unit == "kilometre" || unit == "kilometres" { return .Some(1000.0) }
+    if unit == "in" || unit == "inch" || unit == "inches" { return .Some(0.0254) }
+    if unit == "ft" || unit == "foot" || unit == "feet" { return .Some(0.3048) }
+    if unit == "yd" || unit == "yard" || unit == "yards" { return .Some(0.9144) }
+    if unit == "mi" || unit == "mile" || unit == "miles" { return .Some(1609.344) }
+    .None
+}
+
+priv fn mass_factor(unit: str) -> Option<f64> {
+    if unit == "mg" || unit == "milligram" || unit == "milligrams" { return .Some(0.001) }
+    if unit == "g" || unit == "gram" || unit == "grams" { return .Some(1.0) }
+    if unit == "kg" || unit == "kilogram" || unit == "kilograms" { return .Some(1000.0) }
+    if unit == "oz" || unit == "ounce" || unit == "ounces" { return .Some(28.349523125) }
+    if unit == "lb" || unit == "lbs" || unit == "pound" || unit == "pounds" { return .Some(453.59237) }
+    if unit == "t" || unit == "tonne" || unit == "tonnes" { return .Some(1_000_000.0) }
+    .None
+}
+
+priv fn data_factor(unit: str) -> Option<f64> {
+    if unit == "b" || unit == "byte" || unit == "bytes" { return .Some(1.0) }
+    if unit == "kb" || unit == "kib" { return .Some(1024.0) }
+    if unit == "mb" || unit == "mib" { return .Some(1024.0 * 1024.0) }
+    if unit == "gb" || unit == "gib" { return .Some(1024.0 * 1024.0 * 1024.0) }
+    if unit == "tb" || unit == "tib" { return .Some(1024.0 * 1024.0 * 1024.0 * 1024.0) }
+    .None
+}
+
+priv fn parse_query(text: str) -> Option<ConversionRequest> {
+    let raw = std.text.split(text.trim(), " ")
+    let parts: Vec<str> = []
+    for token in raw {
+        if !token.is_empty() {
+            parts.push(token.clone())
+        }
+    }
+    if parts.len() != 4u64 {
+        return .None
+    }
+    if parts[2] != "to" && parts[2] != "in" {
+        return .None
+    }
+    let value = try {
+        std.num.parse_f64(parts[0])?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(ConversionRequest {
+        value
+        from: std.text.lower(parts[1])
+        to: std.text.lower(parts[3])
+    })
+}
+
+priv fn convert(req: ConversionRequest) -> ConvertedResult {
+    let from_temp = temp_scale(req.from)
+    let to_temp = temp_scale(req.to)
+    if from_temp is .Some(fs) {
+        let .Some(ts) = to_temp else {
+            return .Error { message: "Cannot convert ${req.from} to ${req.to}" }
+        }
+        let celsius = to_celsius(req.value, fs)
+        let out = from_celsius(celsius, ts)
+        return .Ok { converted: Converted {
+            value: out
+            category: "temperature"
+            from: req.from.clone()
+            to: req.to.clone()
+        } }
+    }
+    if to_temp is .Some(_) {
+        return .Error { message: "Cannot convert ${req.from} to ${req.to}" }
+    }
+    let length_from = length_factor(req.from)
+    if length_from is .Some(factor) {
+        let .Some(target) = length_factor(req.to) else {
+            return .Error { message: "Cannot convert ${req.from} to ${req.to}" }
+        }
+        return .Ok { converted: Converted {
+            value: req.value * factor / target
+            category: "length"
+            from: req.from.clone()
+            to: req.to.clone()
+        } }
+    }
+    let mass_from = mass_factor(req.from)
+    if mass_from is .Some(factor) {
+        let .Some(target) = mass_factor(req.to) else {
+            return .Error { message: "Cannot convert ${req.from} to ${req.to}" }
+        }
+        return .Ok { converted: Converted {
+            value: req.value * factor / target
+            category: "mass"
+            from: req.from.clone()
+            to: req.to.clone()
+        } }
+    }
+    let data_from = data_factor(req.from)
+    if data_from is .Some(factor) {
+        let .Some(target) = data_factor(req.to) else {
+            return .Error { message: "Cannot convert ${req.from} to ${req.to}" }
+        }
+        return .Ok { converted: Converted {
+            value: req.value * factor / target
+            category: "data"
+            from: req.from.clone()
+            to: req.to.clone()
+        } }
+    }
+    .Error { message: "Unknown unit: ${req.from}. Try km, mi, kg, lb, c, f, k, kb, mb or gb" }
+}
+
+priv fn format_number(x: f64) -> str {
+    let negative = x < 0.0
+    let ax = if negative { 0.0 - x } else { x }
+    let scaled = std.f64.round(ax * 10000.0).to_u64()
+    let whole = scaled / 10000u64
+    let fraction = scaled % 10000u64
+    if fraction == 0u64 {
+        if negative {
+            return "-${whole}"
+        }
+        return "${whole}"
+    }
+    let frac_text = "${fraction}"
+    let padded = match frac_text.len() {
+        1u64 => "000${frac_text}"
+        2u64 => "00${frac_text}"
+        3u64 => "0${frac_text}"
+        _ => frac_text.clone()
+    }
+    let end = padded.len()
+    while end > 0u64 && padded.byte(end - 1u64) == 48u8 {
+        end = end - 1u64
+    }
+    let trimmed = padded[0u64..end].clone()
+    if negative {
+        return "-${whole}.${trimmed}"
+    }
+    "${whole}.${trimmed}"
+}
+
+priv fn convert_list_line(
+    id: i64,
+    request: Option<ConversionRequest>,
+    converted: Option<Converted>,
+    empty: str,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("jsonrpc", "2.0")
+    w.key("result")
+    w.begin_object()
+    w.key("view")
+    w.begin_object()
+    w.field_str("type", "list")
+    w.field_str("placeholder", "Convert units")
+    w.field_str("empty", empty)
+    w.key("items")
+    w.begin_array()
+    if request is .Some(req) && converted is .Some(result) {
+        let input_text = format_number(req.value)
+        let output_text = format_number(result.value)
+        let title = "${input_text} ${req.from} = ${output_text} ${result.to}"
+        let copy_text = "${output_text} ${result.to}"
+        w.begin_object()
+        w.field_str("id", copy_text)
+        w.field_str("title", title)
+        w.field_str("subtitle", "${result.category} conversion")
+        w.field_str("icon", "ruler")
+        w.field_str("accessory", "Copy")
+        w.key("keywords")
+        w.begin_array()
+        w.str(req.from)
+        w.str(req.to)
+        w.str(result.category)
+        w.end_array()
+        w.key("actions")
+        w.begin_array()
+        w.begin_object()
+        w.field_str("id", "copy")
+        w.field_str("title", "Copy result")
+        w.end_object()
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.end_object()
+    w.field_i64("id", id)
+    w.end_object()
+    "${w.finish()}\n"
+}
+
+priv fn convert_list(id: i64, text: str) -> str {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return convert_list_line(id, .None, .None, "Try 10 km to mi, 3 kg to lb, 100 c to f or 1 gb to mb")
+    }
+    let request_opt = parse_query(trimmed)
+    let .Some(req) = request_opt else {
+        return convert_list_line(id, .None, .None, "Use a value, unit, \"to\" and target unit, like 10 km to mi")
+    }
+    match convert(req) {
+        .Ok { converted } => convert_list_line(id, .Some(req), .Some(converted), "No conversion")
+        .Error { message } => convert_list_line(id, .None, .None, message)
+    }
+}
+
+priv fn handle_action(id: i64, command: str, action: str, item: Option<str>) -> str {
+    if command != "convert" {
+        return error_line(id, -32602, "Unknown command: ${command}")
+    }
+    if action == "copy" {
+        match item {
+            .Some(text) => return copy_line(id, text)
+            .None => return error_line(id, -32602, "Copy action needs an item")
+        }
+    }
+    error_line(id, -32602, "Unknown action: ${action}")
+}
+
+priv fn handle_request(id: i64, method: str, params: std.json.Value) -> str {
+    let command = opt_str(params, "command") ?? ""
+    if method == "open" {
+        if command == "convert" {
+            return convert_list(id, opt_str(params, "query") ?? "")
+        }
+        if command == "hint" {
+            return hint_line(id)
+        }
+        return error_line(id, -32602, "Unknown command: ${command}")
+    }
+    if method == "query" {
+        if command != "convert" {
+            return error_line(id, -32602, "Unknown command: ${command}")
+        }
+        return convert_list(id, opt_str(params, "text") ?? "")
+    }
+    if method == "action" {
+        let action = opt_str(params, "action") ?? ""
+        return handle_action(id, command, action, opt_str(params, "item"))
+    }
+    error_line(id, -32601, "Method not found: ${method}")
+}
+
+priv fn handle_line(line: [u8]) -> LineResult needs { std.sys.Stdio } {
+    let end = trim_line_end(line)
+    if end == 0u64 {
+        return LineResult { output: .None, stop: false }
+    }
+    if end > MAX_MESSAGE_BYTES {
+        std.sys.Stdio.eprintln("blood-units: ignored message larger than 4 MiB")
+        return LineResult { output: .None, stop: false }
+    }
+    let payload = std.text.from_utf8_lossy(line[0u64..end])
+    let root = std.json.Value.parse(payload) catch {
+        std.json.Bad { .. } => {
+            std.sys.Stdio.eprintln("blood-units: ignored invalid JSON")
+            return LineResult { output: .None, stop: false }
+        }
+    }
+    if !root.is_object() {
+        return LineResult { output: .None, stop: false }
+    }
+    let method = opt_str(root, "method") ?? ""
+    if method.is_empty() {
+        return LineResult { output: .None, stop: false }
+    }
+    if method == "shutdown" {
+        return LineResult { output: .None, stop: true }
+    }
+    if method == "cancel" {
+        return LineResult { output: .None, stop: false }
+    }
+    let id_opt: Option<i64> = match root.get_view("id") {
+        .None => .None
+        .Some(v) => v.as_i64()
+    }
+    let .Some(id) = id_opt else {
+        return LineResult { output: .None, stop: false }
+    }
+    if method == "initialize" {
+        return LineResult { output: .Some(empty_result_line(id)), stop: false }
+    }
+    let params_opt: Option<view std.json.Value> = match root.get_view("params") {
+        .None => .None
+        .Some(v) => if v.is_object() { .Some(v) } else { .None }
+    }
+    let .Some(params) = params_opt else {
+        let line_out = error_line(id, -32602, "params must be an object")
+        return LineResult { output: .Some(line_out), stop: false }
+    }
+    let line_out = handle_request(id, method, params)
+    LineResult { output: .Some(line_out), stop: false }
+}
+
+priv fn run() -> u8 needs { std.sys.Stdio } {
+    let chunk = std.bytes.Bytes.with_capacity(65_536u64)
+    let line = std.bytes.Bytes.with_capacity(512u64)
+    let discarding = false
+    loop {
+        chunk.clear()
+        let n = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+        if n == 0u64 {
+            break
+        }
+        let bytes = chunk.view_of()
+        let start = 0u64
+        let i = 0u64
+        while i < bytes.len() {
+            if bytes[i] == 10u8 {
+                if discarding {
+                    discarding = false
+                } else {
+                    let extra = i - start
+                    if line.len() + extra > MAX_MESSAGE_BYTES {
+                        line.clear()
+                        std.sys.Stdio.eprintln("blood-units: ignored message larger than 4 MiB")
+                    } else {
+                        line.push_bytes(bytes[start..i])
+                        let result = handle_line(line.view_of())
+                        line.clear()
+                        let should_stop = result.stop
+                        match result.output {
+                            .Some(text) => {
+                                let out_bytes = std.bytes.of_str(text)
+                                try {
+                                    std.sys.Stdio.write_out(out_bytes.view_of())?
+                                } catch {
+                                    std.sys.IoError { .. } => return 1u8
+                                }
+                            }
+                            .None => ()
+                        }
+                        if should_stop {
+                            return 0u8
+                        }
+                    }
+                }
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+        if start < bytes.len() && !discarding {
+            let extra = bytes.len() - start
+            if line.len() + extra > MAX_MESSAGE_BYTES {
+                line.clear()
+                discarding = true
+                std.sys.Stdio.eprintln("blood-units: ignored message larger than 4 MiB")
+            } else {
+                line.push_bytes(bytes[start..bytes.len()])
+            }
+        }
+    }
+    if !discarding && line.len() > 0u64 {
+        let result = handle_line(line.view_of())
+        let should_stop = result.stop
+        match result.output {
+            .Some(text) => {
+                let out_bytes = std.bytes.of_str(text)
+                try {
+                    std.sys.Stdio.write_out(out_bytes.view_of())?
+                } catch {
+                    std.sys.IoError { .. } => return 1u8
+                }
+            }
+            .None => ()
+        }
+        let _ = should_stop
+    }
+    0u8
+}
