@@ -4,6 +4,11 @@ pub const MIN_MAX_RESULTS: u64 = 4u64
 pub const MAX_MAX_RESULTS: u64 = 15u64
 pub const DEFAULT_MAX_RESULTS: u64 = 8u64
 
+pub const DEFAULT_CLIPBOARD_MAX_ITEMS: u64 = 500u64
+pub const MAX_CLIPBOARD_MAX_ITEMS: u64 = 100000u64
+pub const DEFAULT_CLIPBOARD_MAX_DAYS: u64 = 30u64
+pub const MAX_CLIPBOARD_MAX_DAYS: u64 = 36500u64
+
 @derive(Copy, Eq)
 pub enum ThemeMode {
     System
@@ -56,6 +61,10 @@ pub struct Config {
     pub max_results: u64
     pub extra_dirs: Vec<str>
     pub excluded_apps: Vec<str>
+    pub clipboard_history: bool
+    pub clipboard_max_items: u64
+    pub clipboard_max_days: u64
+    pub clipboard_ignored_apps: Vec<str>
     pub extension_settings: Map<str, str>
     pub load_failed: bool
 }
@@ -70,6 +79,10 @@ pub fn Config.default() -> Config {
         max_results: DEFAULT_MAX_RESULTS
         extra_dirs: []
         excluded_apps: []
+        clipboard_history: false
+        clipboard_max_items: DEFAULT_CLIPBOARD_MAX_ITEMS
+        clipboard_max_days: DEFAULT_CLIPBOARD_MAX_DAYS
+        clipboard_ignored_apps: []
         extension_settings: Map.new()
         load_failed: false
     }
@@ -80,6 +93,26 @@ pub fn clamp_max_results(v: i64) -> u64 {
         MIN_MAX_RESULTS
     } else if v > MAX_MAX_RESULTS.to_i64() {
         MAX_MAX_RESULTS
+    } else {
+        v.to_u64()
+    }
+}
+
+pub fn clamp_clipboard_max_items(v: i64) -> u64 {
+    if v <= 0i64 {
+        DEFAULT_CLIPBOARD_MAX_ITEMS
+    } else if v > MAX_CLIPBOARD_MAX_ITEMS.to_i64() {
+        MAX_CLIPBOARD_MAX_ITEMS
+    } else {
+        v.to_u64()
+    }
+}
+
+pub fn clamp_clipboard_max_days(v: i64) -> u64 {
+    if v <= 0i64 {
+        DEFAULT_CLIPBOARD_MAX_DAYS
+    } else if v > MAX_CLIPBOARD_MAX_DAYS.to_i64() {
+        MAX_CLIPBOARD_MAX_DAYS
     } else {
         v.to_u64()
     }
@@ -162,6 +195,16 @@ priv fn parse_toml_checked(text: str) -> Option<Config> {
     }
     cfg.extra_dirs = extract_str_array(doc, "extra_dirs")
     cfg.excluded_apps = extract_str_array(doc, "excluded_apps")
+    if doc.get_bool("clipboard_history") is .Some(v) {
+        cfg.clipboard_history = v
+    }
+    if doc.get_int("clipboard_max_items") is .Some(v) {
+        cfg.clipboard_max_items = clamp_clipboard_max_items(v)
+    }
+    if doc.get_int("clipboard_max_days") is .Some(v) {
+        cfg.clipboard_max_days = clamp_clipboard_max_days(v)
+    }
+    cfg.clipboard_ignored_apps = extract_str_array(doc, "clipboard_ignored_apps")
     if doc.get_table("extensions") is .Some(exts) {
         if exts is .Table { entries } {
             for entry in entries {
@@ -195,7 +238,11 @@ priv fn render_default_toml(cfg: Config) -> str {
     let mr = cfg.max_results
     let extra = format_str_array_toml(cfg.extra_dirs.view_of())
     let excl = format_str_array_toml(cfg.excluded_apps.view_of())
-    "# Heme configuration\nhotkey = \"${hk}\"\nlaunch_at_login = ${login}\nshow_menu_bar_icon = ${menubar}\nauto_check_updates = ${auto_upd}\ntheme = \"${theme}\"\nmax_results = ${mr}\nextra_dirs = ${extra}\nexcluded_apps = ${excl}\n"
+    let clip_on = if cfg.clipboard_history { "true" } else { "false" }
+    let clip_items = std.text.show(cfg.clipboard_max_items)
+    let clip_days = std.text.show(cfg.clipboard_max_days)
+    let clip_ignored = format_str_array_toml(cfg.clipboard_ignored_apps.view_of())
+    "# Heme configuration\nhotkey = \"${hk}\"\nlaunch_at_login = ${login}\nshow_menu_bar_icon = ${menubar}\nauto_check_updates = ${auto_upd}\ntheme = \"${theme}\"\nmax_results = ${mr}\nextra_dirs = ${extra}\nexcluded_apps = ${excl}\nclipboard_history = ${clip_on}\nclipboard_max_items = ${clip_items}\nclipboard_max_days = ${clip_days}\nclipboard_ignored_apps = ${clip_ignored}\n"
 }
 
 priv fn config_load_failed_default() -> Config {
@@ -239,6 +286,10 @@ pub fn Config.save_to(cfg: Config, path: str) needs { std.sys.Fs } fails { Confi
     let max_raw = std.text.show(cfg.max_results)
     let extra_raw = format_str_array_toml(cfg.extra_dirs.view_of())
     let excl_raw = format_str_array_toml(cfg.excluded_apps.view_of())
+    let clip_on_raw = if cfg.clipboard_history { "true" } else { "false" }
+    let clip_items_raw = std.text.show(cfg.clipboard_max_items)
+    let clip_days_raw = std.text.show(cfg.clipboard_max_days)
+    let clip_ignored_raw = format_str_array_toml(cfg.clipboard_ignored_apps.view_of())
     let ops: Vec<toml.EditOp> = [
         .Set { path: "hotkey", raw_value: cfg.hotkey.to_canonical(), as_string: true }
         .Set { path: "launch_at_login", raw_value: login_raw, as_string: false }
@@ -248,6 +299,10 @@ pub fn Config.save_to(cfg: Config, path: str) needs { std.sys.Fs } fails { Confi
         .Set { path: "max_results", raw_value: max_raw, as_string: false }
         .Set { path: "extra_dirs", raw_value: extra_raw, as_string: false }
         .Set { path: "excluded_apps", raw_value: excl_raw, as_string: false }
+        .Set { path: "clipboard_history", raw_value: clip_on_raw, as_string: false }
+        .Set { path: "clipboard_max_items", raw_value: clip_items_raw, as_string: false }
+        .Set { path: "clipboard_max_days", raw_value: clip_days_raw, as_string: false }
+        .Set { path: "clipboard_ignored_apps", raw_value: clip_ignored_raw, as_string: false }
     ]
     let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail ConfigSaveError.Io }
     let rendered = if exists {

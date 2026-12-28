@@ -13,6 +13,7 @@ pub fn ext_runtime_label(runtime: RuntimeKind) -> str {
         .Lua => "Lua"
         .TypeScript => "TypeScript"
         .Exec => "Executable"
+        .Builtin => "Blood"
     }
 }
 
@@ -56,12 +57,12 @@ priv fn ext_settings_build_rows(scan: ExtensionScan, store: ExtensionStore) -> V
         }
         if take_loaded {
             let m = scan.loaded[li]
-            let runtime_label = ext_runtime_label(m.runtime)
-            let enabled = store.is_enabled(m.id, m.dir)
+            let runtime_label = if m.bundled { "Built in" } else { ext_runtime_label(m.runtime) }
+            let enabled = store.is_enabled(m.id, m.store_dir())
             let a11y_label = "${m.name}, ${runtime_label}"
             rows.push(ExtSettingsRow {
                 id: m.id.clone()
-                dir: m.dir.clone()
+                dir: m.store_dir()
                 name: m.name.clone()
                 description: m.description.clone()
                 error: ""
@@ -414,7 +415,7 @@ pub fn snapshot_extensions_with_settings(
         let m = scan.loaded[i]
         let fp = fingerprint_extension_folder(m.dir)
         entries.insert(m.id.clone(), ExtScanEntry {
-            dir: m.dir.clone()
+            dir: m.store_dir()
             broken: false
             digest: ext_digest_with_settings(fp.digest, settings, m.id)
         })

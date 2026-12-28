@@ -1,0 +1,37 @@
+api = 1
+id = "apple-music"
+name = "Apple Music"
+description = "Control playback and play songs and playlists from your library"
+icon = "music.note"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "player"
+title = "Apple Music"
+keyword = "music"
+filter = "extension"
+
+[[commands]]
+id = "playpause"
+title = "Play or Pause Music"
+icon = "playpause"
+view = "none"
+
+[[commands]]
+id = "next"
+title = "Next Track"
+icon = "forward.end"
+view = "none"
+
+[[commands]]
+id = "previous"
+title = "Previous Track"
+icon = "backward.end"
+view = "none"
+
+[[commands]]
+id = "favorite"
+title = "Favorite Current Track"
+icon = "star"
+view = "none"

@@ -1,0 +1,267 @@
+namespace heme
+
+pub const CLIP_WATCH_INTERVAL_MS: u32 = 500u32
+pub const CLIP_WATCH_LEEWAY_MS: u32 = 500u32
+pub const CLIP_PASTE_TIMEOUT_MS: u32 = 400u32
+
+priv fn clip_top_view_index(state: LauncherState) -> Option<u64> {
+    if !(state.mode is .Extension) { return .None }
+    let n = state.ext_views.views.len()
+    if n == 0u64 { return .None }
+    let ix = n - 1u64
+    if state.ext_views.views[ix].ext_id == CORE_CLIPBOARD_EXT_ID {
+        .Some(ix)
+    } else {
+        .None
+    }
+}
+
+pub fn clipboard_ensure_loaded(mut app: LauncherApp) needs { std.sys.Fs } {
+    if app.state.clip_loaded { return }
+    let dir = clipboard_dir_for(app.state.home)
+    app.state.clip_store = ClipStore.load_from(dir, app.now_s)
+    app.state.clip_loaded = true
+}
+
+priv fn clipboard_apply_limits(mut app: LauncherApp) needs { std.sys.Fs } {
+    let dir = clipboard_dir_for(app.state.home)
+    app.state.clip_store.retry(dir)
+    let _ = app.state.clip_store.apply_limits(
+        dir,
+        app.now_s,
+        app.state.config.clipboard_max_items,
+        app.state.config.clipboard_max_days,
+    )
+}
+
+pub fn clipboard_start_watcher(mut app: LauncherApp) needs { MacPlatform } {
+    if app.state.clip_watch_handle != 0u64 { return }
+    let handle = MacPlatform.clipboard_watch_start(CLIP_WATCH_INTERVAL_MS, CLIP_WATCH_LEEWAY_MS, app.state.clip_pipe_wr)
+    app.state.clip_watch_handle = handle
+}
+
+pub fn clipboard_stop_watcher(mut app: LauncherApp) needs { MacPlatform } {
+    if app.state.clip_watch_handle == 0u64 { return }
+    MacPlatform.clipboard_watch_stop(app.state.clip_watch_handle)
+    app.state.clip_watch_handle = 0u64
+}
+
+pub fn clipboard_startup(mut app: LauncherApp) needs { std.sys.Fs, MacPlatform } {
+    if !app.state.config.clipboard_history { return }
+    clipboard_ensure_loaded(mut app)
+    let dir = clipboard_dir_for(app.state.home)
+    let _ = clip_prepare_dir(dir)
+    let _ = MacPlatform.exclude_from_backup(dir)
+    clipboard_apply_limits(mut app)
+    clipboard_start_watcher(mut app)
+}
+
+priv fn clipboard_set_top_notice(mut app: LauncherApp, notice: str) {
+    let .Some(ix) = clip_top_view_index(app.state) else { return }
+    app.state.ext_views.views[ix].notice = notice.clone()
+}
+
+pub fn clipboard_rebuild_view(mut app: LauncherApp, token: u64) -> Vec<LauncherAction> needs {
+    std.sys.Fs,
+    MacPlatform,
+} {
+    let vs = ClipViewState {
+        enabled: app.state.config.clipboard_history
+        access: MacPlatform.clipboard_behavior()
+        trusted: MacPlatform.accessibility_trusted()
+        // Only the types are looked at here, and only while recording is on.
+        secure: app.state.config.clipboard_history && MacPlatform.clipboard_probe().secure
+    }
+    let dir = clipboard_dir_for(app.state.home)
+    let data = clip_build_view(app.state.clip_store, dir, vs, app.now_s)
+    let reply = ExtReply { view: .Some(move data), effects: [] }
+    let actions = app.state.reduce_ext_replied(token, move reply)
+    let notice = if app.state.clip_store.unsaved { CLIP_SAVE_FAILED_NOTICE.clone() } else { clip_view_notice(vs) }
+    clipboard_set_top_notice(mut app, notice)
+    move actions
+}
+
+pub fn clipboard_refresh_open_view(mut app: LauncherApp) -> Vec<LauncherAction> needs {
+    std.sys.Fs,
+    MacPlatform,
+} {
+    let .Some(ix) = clip_top_view_index(app.state) else { return [] }
+    let token = app.state.ext_views.views[ix].token
+    clipboard_rebuild_view(mut app, token)
+}
+
+pub fn clipboard_on_copy_event(mut app: LauncherApp) -> Vec<LauncherAction> needs {
+    std.sys.Fs,
+    MacPlatform,
+} {
+    // Off means off: no probe, no capture, no recording.
+    if !app.state.config.clipboard_history { return [] }
+    clipboard_ensure_loaded(mut app)
+    let probe = MacPlatform.clipboard_probe()
+    if probe.skip is .AccessDenied {
+        return clipboard_refresh_open_view(mut app)
+    }
+    if probe.skip != .None { return [] }
+    let (app_id, app_name) = MacPlatform.clipboard_source_app()
+    for i in 0..app.state.config.clipboard_ignored_apps.len() {
+        if app.state.config.clipboard_ignored_apps[i] == app_id {
+            return []
+        }
+    }
+    let cap = MacPlatform.clipboard_capture()
+    if cap.skip is .AccessDenied {
+        return clipboard_refresh_open_view(mut app)
+    }
+    if cap.skip != .None { return [] }
+    let dir = clipboard_dir_for(app.state.home)
+    let changed = app.state.clip_store.add_capture(
+        dir,
+        cap,
+        app_id,
+        app_name,
+        app.now_s,
+        app.state.config.clipboard_max_items,
+        app.state.config.clipboard_max_days,
+    )
+    if !changed { return [] }
+    clipboard_refresh_open_view(mut app)
+}
+
+priv fn clipboard_write_entry(entry: ClipEntry, dir: str) -> bool needs { std.sys.Fs, MacPlatform } {
+    match entry.kind {
+        "text" | "link" => {
+            let text = clip_entry_full_text(entry, dir)
+            if text.is_empty() { return false }
+            MacPlatform.clipboard_write_text(text)
+        }
+        "image" => {
+            let png = clip_entry_image(entry, dir)
+            if png.len() == 0u64 { return false }
+            MacPlatform.clipboard_write_image(png.view_of())
+        }
+        "files" => {
+            if entry.files.is_empty() { return false }
+            MacPlatform.clipboard_write_files(entry.files.view_of())
+        }
+        _ => false
+    }
+}
+
+priv fn clipboard_hide_panel(mut app: LauncherApp, token: u64, restore_pid: i32) -> Vec<LauncherAction> {
+    let _ = app.state.ext_action_tokens.remove(token)
+    app.state.visible = false
+    app.state.clear_extension_on_hide()
+    let out: Vec<LauncherAction> = [.HidePanel { restore_pid }]
+    move out
+}
+
+priv fn clipboard_hide_with_target(
+    mut app: LauncherApp,
+    token: u64,
+    restore_pid: i32,
+    move target_action: LauncherAction,
+) -> Vec<LauncherAction> {
+    let _ = app.state.ext_action_tokens.remove(token)
+    app.state.visible = false
+    app.state.clear_extension_on_hide()
+    let out: Vec<LauncherAction> = [move target_action, .HidePanel { restore_pid }]
+    move out
+}
+
+priv fn clipboard_handle_action(
+    mut app: LauncherApp,
+    token: u64,
+    action_id: str,
+    item: Option<str>,
+) -> Vec<LauncherAction> needs { std.sys.Fs, MacPlatform } {
+    let dir = clipboard_dir_for(app.state.home)
+    if action_id == CLIP_ACTION_TURN_ON {
+        app.state.config.clipboard_history = true
+        clipboard_ensure_loaded(mut app)
+        let _ = clip_prepare_dir(dir)
+        let _ = MacPlatform.exclude_from_backup(dir)
+        clipboard_apply_limits(mut app)
+        clipboard_start_watcher(mut app)
+        let out = clipboard_rebuild_view(mut app, token)
+        out.push(.SaveConfig)
+        return move out
+    }
+    if action_id == CLIP_ACTION_TURN_OFF {
+        app.state.config.clipboard_history = false
+        clipboard_stop_watcher(mut app)
+        let out = clipboard_rebuild_view(mut app, token)
+        out.push(.SaveConfig)
+        return move out
+    }
+    if action_id == CLIP_ACTION_OPEN_ACCESSIBILITY {
+        return clipboard_hide_with_target(mut app, token, 0i32, .OpenTarget { target: CLIP_ACCESSIBILITY_URL.clone() })
+    }
+    if action_id == CLIP_ACTION_OPEN_PASTE_PRIVACY {
+        return clipboard_hide_with_target(mut app, token, 0i32, .OpenTarget { target: CLIP_PASTE_PRIVACY_URL.clone() })
+    }
+    if action_id == CLIP_ACTION_CLEAR {
+        let _ = app.state.clip_store.clear(dir)
+        return clipboard_rebuild_view(mut app, token)
+    }
+    let .Some(id) = item else { return clipboard_rebuild_view(mut app, token) }
+    let entry_opt = app.state.clip_store.find(id)
+    let .Some(entry) = entry_opt else { return clipboard_rebuild_view(mut app, token) }
+    if action_id == CLIP_ACTION_PIN || action_id == CLIP_ACTION_UNPIN {
+        let pin_on = action_id == CLIP_ACTION_PIN
+        let _ = app.state.clip_store.set_pinned(dir, entry.id, pin_on)
+        return clipboard_rebuild_view(mut app, token)
+    }
+    if action_id == CLIP_ACTION_DELETE {
+        let _ = app.state.clip_store.delete(dir, entry.id)
+        return clipboard_rebuild_view(mut app, token)
+    }
+    if action_id == CLIP_ACTION_OPEN_LINK {
+        let text = clip_entry_full_text(entry, dir)
+        let target = text.trim()
+        if !clip_is_single_url(target) {
+            return clipboard_rebuild_view(mut app, token)
+        }
+        return clipboard_hide_with_target(mut app, token, 0i32, .OpenTarget { target: target.clone() })
+    }
+    if action_id == CLIP_ACTION_SHOW_FINDER {
+        let path_opt = clip_first_existing_file(entry)
+        let .Some(path) = path_opt else { return clipboard_rebuild_view(mut app, token) }
+        return clipboard_hide_with_target(mut app, token, 0i32, .RevealPath { path })
+    }
+    if action_id == CLIP_ACTION_COPY || action_id == CLIP_ACTION_PASTE {
+        if !clipboard_write_entry(entry, dir) {
+            return clipboard_rebuild_view(mut app, token)
+        }
+        let target_pid = app.state.prev_app_pid
+        let out = clipboard_hide_panel(mut app, token, target_pid)
+        if action_id == CLIP_ACTION_PASTE && target_pid > 0i32 && MacPlatform.accessibility_trusted() {
+            out.push(.PasteKey { target_pid })
+        }
+        return move out
+    }
+    clipboard_rebuild_view(mut app, token)
+}
+
+pub fn clipboard_handle_request(
+    mut app: LauncherApp,
+    token: u64,
+    move req: ExtRequest,
+) -> Vec<LauncherAction> needs { std.sys.Fs, MacPlatform } {
+    match move req {
+        .Open { .. } | .Query { .. } => {
+            if app.state.config.clipboard_history {
+                clipboard_ensure_loaded(mut app)
+                let dir = clipboard_dir_for(app.state.home)
+                let _ = clip_prepare_dir(dir)
+                let _ = MacPlatform.exclude_from_backup(dir)
+                clipboard_apply_limits(mut app)
+                clipboard_start_watcher(mut app)
+            } else {
+                clipboard_ensure_loaded(mut app)
+            }
+            clipboard_rebuild_view(mut app, token)
+        }
+        .Action { action, item, .. } => clipboard_handle_action(mut app, token, action, item),
+        _ => []
+    }
+}

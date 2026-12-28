@@ -1,0 +1,22 @@
+api = 1
+id = "brew"
+name = "Homebrew"
+description = "Search, install and upgrade Homebrew packages"
+icon = "shippingbox"
+runtime = "builtin"
+
+[[commands]]
+id = "search"
+title = "Search Homebrew"
+keyword = "brew"
+filter = "extension"
+
+[[commands]]
+id = "installed"
+title = "Installed Homebrew Packages"
+icon = "checkmark.circle"
+
+[[commands]]
+id = "upgrades"
+title = "Homebrew Upgrades"
+icon = "arrow.up.circle"

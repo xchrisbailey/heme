@@ -1,0 +1,36 @@
+api = 1
+id = "github"
+name = "GitHub"
+description = "Your pull requests, reviews, issues, notifications and repositories"
+icon = "arrow.triangle.pull"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "pulls"
+title = "My Pull Requests"
+keyword = "prs"
+
+[[commands]]
+id = "reviews"
+title = "Review Requests"
+keyword = "reviews"
+icon = "eye"
+
+[[commands]]
+id = "issues"
+title = "My GitHub Issues"
+keyword = "issues"
+icon = "smallcircle.filled.circle"
+
+[[commands]]
+id = "notifications"
+title = "GitHub Notifications"
+icon = "bell"
+
+[[commands]]
+id = "repos"
+title = "Search GitHub Repositories"
+keyword = "gh"
+icon = "book.closed"
+filter = "extension"

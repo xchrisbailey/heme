@@ -1,0 +1,19 @@
+api = 1
+id = "atuin"
+name = "Atuin"
+description = "Search your shell history"
+icon = "clock.arrow.circlepath"
+runtime = "lua"
+entry = "main.lua"
+
+[[commands]]
+id = "history"
+title = "Search Shell History"
+keyword = "atuin"
+filter = "extension"
+
+[[commands]]
+id = "failed"
+title = "Failed Commands"
+icon = "exclamationmark.triangle"
+filter = "extension"

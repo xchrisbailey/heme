@@ -8,6 +8,8 @@ A dead-fast, native-feeling macOS application launcher written in [Blood](https:
 
 - **Liquid Glass / Vibrancy overlay:** Non-activating borderless `FloatingPanel` that appears over any Space (including fullscreen apps) via `NSGlassEffectView` / `NSVisualEffectView`. Shows a compact search bar until you start typing, then expands results smoothly downward.
 - **Sub-millisecond search:** Warm, zero-alloc-per-candidate fuzzy + frecency ranker (`~1 µs` median over 250 apps via `blood bench`) backed by `pkg/fuzzy`.
+- **Calculator:** Type `20% of 50`, `sqrt(2) * 3` or `5 km to mi` in search and press Return to copy the answer. Converts length, mass, volume, area, time, speed, data and temperature, offline.
+- **Clipboard history:** Off by default. Turn it on from the built-in `Clipboard History` command (keyword `clip`) to keep text, links, images and copied files locally in `~/Library/Application Support/heme/clipboard/` (not encrypted). Records newest first, dedupes by moving existing items to the top, pins items at the top, and skips password-manager private types without reading them. Return pastes into the previous app with Accessibility permission, or copies without it. See [docs/clipboard.md](docs/clipboard.md).
 - **Native app icons:** Uses Blood's Metal icon atlas (`IconKind.File` + startup `IconKind.Prewarm` + `evict_icon` on updates) for `.icns` and Asset Catalog icons without hitching.
 - **Live directory watching:** `FSEventStream` self-pipe watcher wakes the event loop on app installs, updates, and removals while keeping idle CPU near zero.
 - **Auto-updates (`bsparkle`):** Pure-Blood HTTPS/TLS updater with inline Liquid Glass progress and install controls in Settings and the menu bar, verified with Ed25519 signatures (`update.json`), streaming SHA-256, and `SecStaticCode` Team ID checks, with atomic APFS swaps and automatic Touch ID/admin elevation when needed.
@@ -18,6 +20,7 @@ A dead-fast, native-feeling macOS application launcher written in [Blood](https:
 
 An extension is a folder in `~/.config/heme/extensions/` with an `extension.toml` manifest and some code. It adds commands to search, and each command can show a list, a detail page or a form that Heme draws itself. Write one in Lua (built in, nothing to install), TypeScript (Bun, Node or Deno) or as any executable.
 
+- **Built in:** Kill Process, Open Ports, Google Chrome, Homebrew, Visual Studio Code (and Cursor), GitHub, Apple Music, Atuin, Obsidian and System [ship with Heme](docs/extensions.md#built-in-extensions). Turn on the ones you want in **Settings → Extensions**.
 - **Get started:** [docs/extensions.md](docs/extensions.md) goes from an empty folder to a working command. The [protocol](docs/extensions/protocol.md) and the [Lua API](docs/extensions/lua.md) have their own pages.
 - **Examples:** [bookmarks in Lua](examples/lua-bookmarks), [GitHub search in TypeScript](examples/typescript-github) and [unit conversion in Blood](examples/blood-units).
 - **Trust:** an extension runs with your full access to files and apps. There is no sandbox, so a new one stays off until you turn it on in **Settings → Extensions**.
@@ -118,9 +121,9 @@ Required GitHub Actions secrets:
 | `⌥ Space` | Summon / dismiss Heme (configurable) |
 | `↓` / `Ctrl+N` / `Tab` | Next result |
 | `↑` / `Ctrl+P` / `Shift+Tab` | Previous result |
-| `↵` | Launch or focus selected app, open a command, or run an item's first action |
+| `↵` | Launch or focus selected app, open a command, copy a calculator answer, or run an item's first action |
 | `⌘↵` | Reveal selected app in Finder; run an item's second action; submit a form |
-| `⌘K` | Show the actions of the selected extension item or page |
+| `⌘K` | Show the actions of the selected extension or clipboard item, or page |
 | `⌘R` | Retry a failed extension request, or reload an extension that changed |
 | `⌘1`–`⌘9` | Launch visible result #1–#9 immediately |
 | `Esc` | Cancel recording → exit Settings → clear query → back one extension view → dismiss & restore focus |
@@ -141,9 +144,13 @@ theme = "system" # "system", "dark", "light", "blood-rush", "neon-ronin", "spiri
 max_results = 8  # clamped to 4..=15
 extra_dirs = []
 excluded_apps = []
+clipboard_history = false   # off until you turn it on
+clipboard_max_items = 500   # unpinned items kept; 0 or less falls back to 500
+clipboard_max_days = 30     # unpinned expiry in days; 0 or less falls back to 30
+clipboard_ignored_apps = [] # bundle ids skipped when the app was in front for a copy
 ```
 
-Frecency data is persisted at `~/Library/Application Support/heme/frecency.json`.
+Frecency data is persisted at `~/Library/Application Support/heme/frecency.json`. Clipboard history is stored at `~/Library/Application Support/heme/clipboard/` (folder `0700`, files `0600`, not encrypted) only after you turn it on.
 
 ## Manual macOS Desktop Checklist
 
@@ -158,6 +165,12 @@ Frecency data is persisted at `~/Library/Application Support/heme/frecency.json`
 9. Type quickly in **Search GitHub Repositories** — confirm no flicker and no stale rows.
 10. Press `Esc` through nested extension views — confirm each step goes back one view and focus returns to the previous app.
 11. With VoiceOver on, read an extension list, a detail page and a form.
-12. Run an extension that calls `osascript` against another app — confirm macOS asks for permission on Heme's behalf. If it is refused without asking, add `NSAppleEventsUsageDescription` to `packaging/Info.plist.in`.
+12. Turn on **Google Chrome** and open **Search Chrome Tabs** — confirm macOS asks once for permission on Heme's behalf, then switch to a tab and close one. Refuse the permission and confirm the page explains how to allow it.
 13. Focus a password field in an extension form, then click another app — confirm secure keyboard entry turns on and off again (`ioreg -l -w 0 | grep SecureInput`).
-14. Update Heme through the built-in updater — confirm extensions still start.
+14. Update Heme through the built-in updater — confirm extensions still start and built-in ones stay on.
+15. Open **Search Chrome History** without Full Disk Access, follow the page's steps, and confirm history and bookmarks then load.
+16. Install and uninstall a small package from **Search Homebrew** — confirm Terminal opens and runs `brew`.
+17. Quit an app from **Kill Process**, and open a recent project from **Open Recent in VS Code**.
+18. Open **Apple Music**, allow the permission, then pause, change volume, play a found song and play a playlist.
+19. Run **Lock Screen**, **Turn Off Displays** and **Toggle Dark Mode**. Put a test file in the Trash and run **Empty Trash**. Eject a disk.
+20. Open a note from **Search Obsidian Notes** and create one with **New Obsidian Note**.

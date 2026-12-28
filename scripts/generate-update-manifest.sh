@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-0.2.1}"
+VERSION="${VERSION:-0.3.0}"
 BUILD_VERSION="${BUILD_VERSION:-$VERSION}"
 ARCHIVE_PATH="${ARCHIVE_PATH:-$ROOT/dist/Heme-${VERSION}-arm64.zip}"
 MIN_SYSTEM_VERSION="${MIN_SYSTEM_VERSION:-15.0}"

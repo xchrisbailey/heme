@@ -1,0 +1,332 @@
+namespace heme
+
+@derive(Copy)
+pub struct KillProcessState {
+    pub by_memory: bool
+}
+
+pub fn KillProcessState.new() -> KillProcessState {
+    KillProcessState { by_memory: false }
+}
+
+@derive(Eq)
+pub struct ProcessRow {
+    pub pid: u64
+    pub ppid: u64
+    pub uid: u64
+    /// Tenths of a percent of one core.
+    pub cpu_tenths: u64
+    pub rss_kb: u64
+    pub started: str
+    pub path: str
+}
+
+priv const PS_COLUMNS: str = "pid=,ppid=,uid=,pcpu=,rss=,lstart=,comm="
+priv const PS_TIMEOUT_MS: u64 = 5_000u64
+/// How long to wait for a process to go away before saying it is still closing.
+priv const QUIT_WAIT_NS: u64 = 700_000_000u64
+
+/// Parses `ps` output with PS_COLUMNS. The start time is five words and the path is the rest of the
+/// line, because paths can hold spaces.
+pub fn parse_ps(text: str) -> Vec<ProcessRow> {
+    let out: Vec<ProcessRow> = []
+    for line in std.text.split_views(text, "\n") {
+        if parse_ps_line(line) is .Some(row) { out.push(row) }
+    }
+    move out
+}
+
+priv fn parse_ps_line(line: str) -> Option<ProcessRow> {
+    let n = line.len()
+    let pos = 0u64
+    let words: Vec<str> = Vec.with_capacity(10u64)
+    while words.len() < 10u64 {
+        while pos < n && line.byte(pos) == 32u8 { pos += 1u64 }
+        let start = pos
+        while pos < n && line.byte(pos) != 32u8 { pos += 1u64 }
+        if start == pos { return .None }
+        words.push(line[start..pos].clone())
+    }
+    let path = line[pos..n].trim()
+    let .Some(pid) = builtin_u64(words[0]) else { return .None }
+    if path.is_empty() { return .None }
+    .Some(ProcessRow {
+        pid
+        ppid: builtin_u64(words[1]) ?? 0u64
+        uid: builtin_u64(words[2]) ?? 0u64
+        cpu_tenths: parse_tenths(words[3])
+        rss_kb: builtin_u64(words[4]) ?? 0u64
+        started: "${words[5]} ${words[6]} ${words[7]} ${words[8]} ${words[9]}"
+        path
+    })
+}
+
+/// "12.3" and "12,3" both read as 123: ps follows the locale's decimal mark.
+priv fn parse_tenths(text: str) -> u64 {
+    let whole = 0u64
+    let tenths = 0u64
+    let after_mark = 0u64
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '.' || b == ',' {
+            after_mark = 1u64
+        } else if b >= '0' && b <= '9' {
+            let d = (b - '0').to_u64()
+            if after_mark == 0u64 {
+                whole = whole * 10u64 + d
+            } else if after_mark == 1u64 {
+                tenths = d
+                after_mark = 2u64
+            }
+        }
+    }
+    whole * 10u64 + tenths
+}
+
+/// The outermost app bundle a program lives in, or "" when it is not part of an app.
+pub fn enclosing_app(path: str) -> str {
+    let at = try { std.text.find(path, ".app/")? } catch { std.NotFound { .. } => return "" }
+    path[0u64..(at + 4u64)].clone()
+}
+
+priv fn path_leaf(path: str) -> str {
+    let start = path.len()
+    while start > 0u64 && path.byte(start - 1u64) != '/' { start -= 1u64 }
+    if start >= path.len() { path.clone() } else { path[start..path.len()].clone() }
+}
+
+pub fn app_display_name(app: str) -> str {
+    let leaf = path_leaf(app)
+    if leaf.ends_with(".app") { leaf[0u64..(leaf.len() - 4u64)].clone() } else { leaf }
+}
+
+/// An app's own program is shown under the app's name; its helpers keep theirs.
+priv fn process_title(row: ProcessRow, app: str) -> str {
+    if !app.is_empty() {
+        let inner = row.path[app.len()..row.path.len()]
+        let is_main = inner.starts_with("/Contents/MacOS/") && !std.text.contains(inner[16u64..inner.len()], "/")
+        if is_main { return app_display_name(app) }
+    }
+    path_leaf(row.path)
+}
+
+pub fn format_memory(kb: u64) -> str {
+    if kb >= 1024u64 * 1024u64 {
+        let tenths = kb * 10u64 / (1024u64 * 1024u64)
+        return "${tenths / 10u64}.${tenths % 10u64} GB"
+    }
+    if kb >= 1024u64 { return "${kb / 1024u64} MB" }
+    "${kb} KB"
+}
+
+priv fn process_item(row: ProcessRow, by_memory: bool) -> ExtItem {
+    let app = enclosing_app(row.path)
+    let title = process_title(row, app)
+    let app_name = if app.is_empty() { "" } else { app_display_name(app) }
+    let is_path = row.path.starts_with("/")
+    let actions: Vec<ExtAction> = [
+        builtin_action("quit", "Quit")
+        builtin_action("force", "Force Quit")
+        builtin_action("sort", if by_memory { "Sort by CPU" } else { "Sort by Memory" })
+        builtin_action("refresh", "Refresh")
+        builtin_effect_action("copy_pid", "Copy Process ID", .Copy { text: "${row.pid}" })
+    ]
+    if is_path {
+        actions.push(builtin_effect_action("reveal", "Show in Finder", .Reveal { path: if app.is_empty() { row.path.clone() } else { app.clone() } }))
+        actions.push(builtin_effect_action("copy_path", "Copy Path", .Copy { text: row.path.clone() }))
+    }
+    let subtitle = if !app_name.is_empty() && app_name != title { "${app_name} · ${row.pid}" } else { "${row.pid} · ${row.path}" }
+    let cpu = "${row.cpu_tenths / 10u64}.${row.cpu_tenths % 10u64}%"
+    ExtItem {
+        id: process_key(row)
+        title
+        subtitle
+        accessory: "${cpu} · ${format_memory(row.rss_kb)}"
+        icon: if app.is_empty() { "terminal" } else { app }
+        keywords: if app_name.is_empty() { ["${row.pid}"] } else { ["${row.pid}", app_name] }
+        actions: move actions
+    }
+}
+
+/// macOS reuses process ids, so an item also carries the start time it was listed with.
+priv fn process_key(row: ProcessRow) -> str {
+    "${row.pid}|${row.started}"
+}
+
+pub fn sort_processes(mut rows: Vec<ProcessRow>, by_memory: bool) {
+    rows.sort_by { a, b =>
+        let (a1, a2) = if by_memory { (a.rss_kb, a.cpu_tenths) } else { (a.cpu_tenths, a.rss_kb) }
+        let (b1, b2) = if by_memory { (b.rss_kb, b.cpu_tenths) } else { (b.cpu_tenths, b.rss_kb) }
+        if a1 != b1 { return if a1 > b1 { .Less } else { .Greater } }
+        if a2 != b2 { return if a2 > b2 { .Less } else { .Greater } }
+        if a.pid < b.pid { .Less } else if a.pid > b.pid { .Greater } else { .Equal }
+    }
+}
+
+pub fn process_list_view(move rows: Vec<ProcessRow>, by_memory: bool) -> ExtViewData {
+    sort_processes(mut rows, by_memory)
+    let items: Vec<ExtItem> = Vec.with_capacity(rows.len())
+    for row in rows { items.push(process_item(row, by_memory)) }
+    .List {
+        items: move items
+        placeholder: if by_memory { "Search processes, most memory first" } else { "Search processes, busiest first" }
+        empty: "No matching processes"
+        truncated: false
+    }
+}
+
+priv fn run_ps(move extra: Vec<str>) -> ToolRun needs { std.sys.Process } {
+    // The C locale keeps the start time at five words.
+    let args: Vec<str> = ["LC_ALL=C", "/bin/ps", "-ww", "-o", PS_COLUMNS]
+    for arg in extra { args.push(arg.clone()) }
+    run_tool("/usr/bin/env", move args, PS_TIMEOUT_MS)
+}
+
+priv fn list_processes(by_memory: bool) -> ExtViewData needs { std.sys.Process, std.sys.Stdio } fails { RpcErrorOut } {
+    let run = run_ps(["-ax"])
+    if !run.ok { fail builtin_fail("Could not list processes: ${run.stderr.trim()}") }
+    let rows = parse_ps(run.stdout)
+    // ps lists itself, and it is gone by the time anyone reads the list. Heme and its extension hosts
+    // are left out because quitting them would close the list being read.
+    let hidden: Vec<str> = ["/bin/ps"]
+    try { hidden.push(std.sys.Process.self_path()?) } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("kill-process: could not find Heme's own path: ${kind.message()}")
+    }
+    rows.retain(|row: ProcessRow| -> bool { !hidden.contains(row.path) })
+    process_list_view(move rows, by_memory)
+}
+
+priv fn find_process(key: str) -> Option<ProcessRow> needs { std.sys.Process } {
+    let pid = try { std.text.split_once(key, "|")? } catch { std.NotFound { .. } => return .None }
+    let run = run_ps(["-p", pid.before.clone()])
+    for row in parse_ps(run.stdout) {
+        if process_key(row) == key { return .Some(row.clone()) }
+    }
+    .None
+}
+
+priv fn stop_process(key: str, force: bool) -> ExtEffect needs { std.sys.Process, std.sys.Clock } {
+    let .Some(row) = find_process(key) else {
+        return builtin_toast("That process has already quit", .Info)
+    }
+    let title = process_title(row, enclosing_app(row.path))
+    let run = run_tool("/bin/kill", [if force { "-KILL" } else { "-TERM" }, "${row.pid}"], PS_TIMEOUT_MS)
+    if !run.ok {
+        return builtin_toast("macOS did not allow Heme to stop ${title}. It belongs to the system or another user", .Error)
+    }
+    let start = std.sys.Clock.now()
+    while std.sys.Clock.now() - start < QUIT_WAIT_NS {
+        if find_process(key).is_none() { return builtin_toast("Quit ${title}", .Success) }
+        std.time.sleep(std.time.Duration { ns: 40_000_000i64 })
+    }
+    builtin_toast("${title} is still closing. Use Force Quit if it stays", .Info)
+}
+
+// ---- Ports
+
+@derive(Eq)
+pub struct ListeningPort {
+    pub pid: str
+    pub port: str
+    /// Reachable from other computers, not only from this Mac.
+    pub open_to_network: bool
+}
+
+/// Parses `lsof -F pn`: a "p" line names the process that the "n" lines after it belong to. A program
+/// listening on both IPv4 and IPv6 counts once.
+pub fn parse_lsof(text: str) -> Vec<ListeningPort> {
+    let out: Vec<ListeningPort> = []
+    let pid = ""
+    for line in std.text.split(text, "\n") {
+        if line.starts_with("p") {
+            pid = line[1u64..line.len()].clone()
+        } else if line.starts_with("n") {
+            let at = std.text.rfind(line, ":") catch { std.NotFound { .. } => continue }
+            let host = line[1u64..at].clone()
+            let port = line[(at + 1u64)..line.len()].clone()
+            if builtin_u64(port).is_none() || pid.is_empty() { continue }
+            let open_to_network = !(host.starts_with("127.") || host == "[::1]")
+            let known = out.find_index(|p: ListeningPort| -> bool { p.pid == pid && p.port == port })
+            match known {
+                .Some(ix) => if open_to_network { out[ix].open_to_network = true },
+                .None => out.push(ListeningPort { pid: pid.clone(), port, open_to_network })
+            }
+        }
+    }
+    move out
+}
+
+priv fn port_item(entry: ListeningPort, row: ProcessRow) -> ExtItem {
+    let app = enclosing_app(row.path)
+    let title = process_title(row, app)
+    let url = "http://localhost:${entry.port}"
+    ExtItem {
+        // One process can hold several ports, so the port is part of the id.
+        id: "${process_key(row)}|${entry.port}"
+        title: "Port ${entry.port}"
+        subtitle: "${title} · ${row.pid} · ${row.path}"
+        accessory: if entry.open_to_network { "Open to network" } else { "This Mac only" }
+        icon: if app.is_empty() { "network" } else { app }
+        keywords: [entry.port.clone(), title, "${row.pid}"]
+        actions: [
+            builtin_action("quit", "Quit Process")
+            builtin_effect_action("browser", "Open in Browser", .Open { target: url.clone() })
+            builtin_action("force", "Force Quit Process")
+            builtin_effect_action("copy_url", "Copy Address", .Copy { text: url })
+            builtin_effect_action("copy_pid", "Copy Process ID", .Copy { text: "${row.pid}" })
+            builtin_action("refresh", "Refresh")
+        ]
+    }
+}
+
+priv fn list_ports() -> ExtViewData needs { std.sys.Process } fails { RpcErrorOut } {
+    let run = run_tool("/usr/sbin/lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pn"], PS_TIMEOUT_MS)
+    let ports = parse_lsof(run.stdout)
+    // lsof also reports failure when it simply found nothing.
+    if !run.ok && ports.is_empty() && !run.stderr.trim().is_empty() { fail builtin_fail("Could not list ports: ${run.stderr.trim()}") }
+    let items: Vec<ExtItem> = []
+    if !ports.is_empty() {
+        let pids: Vec<str> = []
+        for entry in ports { if !pids.contains(entry.pid) { pids.push(entry.pid.clone()) } }
+        let rows = parse_ps(run_ps(["-p", std.text.join(pids, ",")]).stdout)
+        ports.sort_by { a, b =>
+            let (x, y) = (builtin_u64(a.port) ?? 0u64, builtin_u64(b.port) ?? 0u64)
+            if x < y { .Less } else if x > y { .Greater } else { .Equal }
+        }
+        for entry in ports {
+            let row = rows.find_index(|r: ProcessRow| -> bool { "${r.pid}" == entry.pid })
+            // A process that quit in between has nothing left to stop.
+            if row is .Some(ix) { items.push(port_item(entry, rows[ix])) }
+        }
+    }
+    .List { items: move items, placeholder: "Search ports", empty: "None of your apps is listening on a port", truncated: false }
+}
+
+/// Drops the port from a port item's id, which leaves the key of its process.
+pub fn port_process_key(id: str) -> str {
+    let at = std.text.rfind(id, "|") catch { std.NotFound { .. } => return id.clone() }
+    id[0u64..at].clone()
+}
+
+pub fn kill_process_reply(mut state: KillProcessState, req: ExtRequest) -> ExtReply needs {
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+} fails { RpcErrorOut } {
+    let effects: Vec<ExtEffect> = []
+    let ports = match req {
+        .Open { command, .. } => command == "ports"
+        .Action { command, .. } => command == "ports"
+        _ => false
+    }
+    if req is .Action { action, item, .. } {
+        if action == "sort" {
+            state.by_memory = !state.by_memory
+        } else if action == "quit" || action == "force" {
+            let target = item ?? ""
+            effects.push(stop_process(if ports { port_process_key(target) } else { target }, action == "force"))
+        }
+    }
+    let view = if ports { list_ports()? } else { list_processes(state.by_memory)? }
+    ExtReply { view: .Some(move view), effects: move effects }
+}

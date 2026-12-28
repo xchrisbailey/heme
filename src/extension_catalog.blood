@@ -43,7 +43,7 @@ pub fn build_catalog(apps: AppIndex, scan: ExtensionScan, store: ExtensionStore)
     }
     for i in 0..scan.loaded.len() {
         let manifest = scan.loaded[i]
-        if !store.is_enabled(manifest.id, manifest.dir) {
+        if !store.is_enabled(manifest.id, manifest.store_dir()) {
             continue
         }
         for j in 0..manifest.commands.len() {

@@ -444,9 +444,20 @@ test "writes extension settings screenshots when HEME_SHOTS is set" {
         assert shot(mut dark, compute_panel_height(dark.state), shot_join(dir, "extensions-dark.png"))
         let empty = shot_extensions_app(.Dark, true)
         assert shot(mut empty, compute_panel_height(empty.state), shot_join(dir, "extensions-empty-dark.png"))
+        let calc = shot_calc_app(.Dark)
+        assert shot(mut calc, compute_panel_height(calc.state), shot_join(dir, "calculator-dark.png"))
+        let calc_light = shot_calc_app(.Light)
+        assert shot(mut calc_light, compute_panel_height(calc_light.state), shot_join(dir, "calculator-light.png"))
         let settings = shot_settings_app(.Dark)
         assert shot(mut settings, compute_panel_height(settings.state), shot_join(dir, "settings-dark.png"))
     }
+}
+
+priv fn shot_calc_app(theme: ui.tokens.Theme) -> LauncherApp {
+    let app = shot_app(theme, 6u64)
+    app.index.apps.push(AppEntry.make("5 km to mi Trainer", "", "/System/Applications/Stocks.app", "/System/Applications/Stocks.app", "test.trainer", "Applications", 0i64))
+    let _ = shot_reduce(mut app, .QueryChanged("5 km to mi"))
+    move app
 }
 
 priv fn shot_search_app() -> LauncherApp {
@@ -486,6 +497,7 @@ test "writes themed extension screenshots when HEME_SHOTS is set" {
             let theme = resolve_theme(mode, true)
             let pages: Vec<(str, LauncherApp)> = [
                 ("search", shot_search_app())
+                ("calculator", shot_calc_app(theme))
                 ("list", shot_list_app(theme))
                 ("detail", shot_detail_app(theme, false))
                 ("form", shot_form_app(theme, false))
@@ -499,5 +511,130 @@ test "writes themed extension screenshots when HEME_SHOTS is set" {
                 assert shot(mut app, compute_panel_height(app.state), shot_join(dir, "${ThemeId.slug(ThemeId.of(mode))}-${name}.png"))
             }
         }
+    }
+}
+
+priv fn shot_clip_entry(
+    id: str,
+    kind: str,
+    text: str,
+    preview: str,
+    files: Vec<str>,
+    width: u64,
+    height: u64,
+    created_s: u64,
+    pinned: bool,
+    source_name: str,
+) -> ClipEntry {
+    ClipEntry {
+        id: id.clone()
+        kind: kind.clone()
+        text: text.clone()
+        content_file: ""
+        preview: preview.clone()
+        files: files.clone()
+        width
+        height
+        created_s
+        pinned
+        source_app: ""
+        source_name: source_name.clone()
+        fingerprint: id.clone()
+    }
+}
+
+priv fn shot_clip_store() -> ClipStore {
+    let items: Vec<ClipEntry> = [
+        shot_clip_entry(
+            "c1", "text", "git rebase -i origin/main", "git rebase -i origin/main",
+            [], 0u64, 0u64, 9_800u64, true, "Terminal"
+        )
+        shot_clip_entry(
+            "c2", "link", "https://github.com/xchrisbailey/heme/pull/42",
+            "https://github.com/xchrisbailey/heme/pull/42",
+            [], 0u64, 0u64, 9_850u64, false, "Safari"
+        )
+        shot_clip_entry(
+            "c3", "text", "Thanks for reviewing the clipboard history patch — I pushed the fixes to the branch.",
+            "Thanks for reviewing the clipboard history patch — I pushed the fixes to the branch.",
+            [], 0u64, 0u64, 9_900u64, false, "Slack"
+        )
+        shot_clip_entry(
+            "c4", "image", "", "Image 1440×900", [], 1440u64, 900u64, 9_700u64, false, "Preview"
+        )
+        shot_clip_entry(
+            "c5", "files", "", "2 files: README.md…",
+            ["/Users/chris/dev/apple/heme/README.md", "/Users/chris/dev/apple/heme/package.blood"],
+            0u64, 0u64, 9_600u64, false, "Finder"
+        )
+    ]
+    ClipStore { items }
+}
+
+priv fn shot_clip_open(
+    mut app: LauncherApp,
+    access: ClipAccess,
+    trusted: bool,
+    menu_open: bool,
+) needs { std.sys.Fs } {
+    let ident = ExtViewIdentity {
+        ext_id: CORE_CLIPBOARD_EXT_ID.clone()
+        command_id: CORE_CLIPBOARD_COMMAND_ID.clone()
+        title: CLIPBOARD_TITLE.clone()
+        ext_dir: ""
+    }
+    let acts = app.state.start_extension_command(ident, .List, .Heme, "")
+    let token = shot_token(acts)
+    let dir = clipboard_dir_for(app.state.home)
+    let vs = ClipViewState { enabled: app.state.config.clipboard_history, access, trusted }
+    let data = clip_build_view(app.state.clip_store, dir, vs, app.now_s)
+    let reply = ExtReply { view: .Some(move data), effects: [] }
+    let _ = app.state.reduce_ext_replied(token, move reply)
+    if app.state.ext_views.views.len() > 0u64 {
+        let notice = clip_view_notice(vs)
+        app.state.ext_views.views[0u64].notice = move notice
+        if menu_open {
+            app.state.ext_views.views[0u64].menu = .Some(ActionMenu { selected: 3u64 })
+        }
+    }
+}
+
+priv fn shot_clip_app(theme: ui.tokens.Theme, mode: str) -> LauncherApp needs { std.sys.Fs } {
+    let app = shot_app(theme, 6u64)
+    app.state.home = "/Users/chris"
+    app.state.clip_store = shot_clip_store()
+    app.state.clip_loaded = true
+    if mode == "off" {
+        app.state.config.clipboard_history = false
+    } else if mode == "list" {
+        app.state.config.clipboard_history = true
+    } else {
+        app.state.config.clipboard_history = true
+    }
+    if mode == "off" {
+        shot_clip_open(mut app, .Default, false, false)
+    } else if mode == "list" {
+        shot_clip_open(mut app, .Default, true, false)
+    } else {
+        shot_clip_open(mut app, .Default, false, true)
+    }
+    move app
+}
+
+test "writes clipboard screenshots when HEME_SHOTS is set" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ui.WindowHost, HemeMacSys, MacPlatformLive } {
+        let dir = shot_dir()
+        if dir.is_empty() {
+            std.test.skip("HEME_SHOTS is not set")
+            return
+        }
+        let list_dark = shot_clip_app(.Dark, "list")
+        assert shot(mut list_dark, compute_panel_height(list_dark.state), shot_join(dir, "clipboard-list-dark.png"))
+        let list_light = shot_clip_app(.Light, "list")
+        assert shot(mut list_light, compute_panel_height(list_light.state), shot_join(dir, "clipboard-list-light.png"))
+        let off_dark = shot_clip_app(.Dark, "off")
+        assert shot(mut off_dark, compute_panel_height(off_dark.state), shot_join(dir, "clipboard-off-dark.png"))
+        let no_perm = shot_clip_app(.Dark, "no-permission")
+        assert shot(mut no_perm, compute_panel_height(no_perm.state), shot_join(dir, "clipboard-no-permission-dark.png"))
     }
 }

@@ -22,11 +22,13 @@ mkdir -p examples/blood-units/bin
   "$BLOOD" build blood_units.main --release -o bin/heme-units
 )
 
-FILTER="${EXTENSION_TEST_FILTER:-through ExtensionSession}"
+# Two families: sessions Heme runs itself, and shipped Lua extensions run by the built program.
+FILTERS=(-k "through ExtensionSession" -k "through heme --extension-host")
+if [[ -n "${EXTENSION_TEST_FILTER:-}" ]]; then FILTERS=(-k "$EXTENSION_TEST_FILTER"); fi
 log="$(mktemp "${TMPDIR:-/tmp}/heme-ext-tests.XXXXXX")"
 trap 'rm -f "$log"' EXIT
 set +e
-"$BLOOD" test -k "$FILTER" 2>&1 | tee "$log"
+"$BLOOD" test "${FILTERS[@]}" 2>&1 | tee "$log"
 status=${PIPESTATUS[0]}
 set -e
 
@@ -38,11 +40,11 @@ if [[ -z "$summary" ]]; then
   exit 1
 fi
 if [[ "${picked:-0}" -eq 0 ]]; then
-  echo "error: no tests matched filter '$FILTER'" >&2
+  echo "error: no tests matched filter '${FILTERS[*]}'" >&2
   exit 1
 fi
 if [[ "${skipped:-0}" -ge "${picked:-0}" ]]; then
-  echo "error: every test matched by '$FILTER' was skipped" >&2
+  echo "error: every test matched by '${FILTERS[*]}' was skipped" >&2
   exit 1
 fi
 if [[ "$status" -ne 0 ]]; then

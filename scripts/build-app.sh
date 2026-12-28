@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-0.2.1}"
+VERSION="${VERSION:-0.3.0}"
 BUILD_VERSION="${BUILD_VERSION:-$VERSION}"
 BUNDLE_ID="${BUNDLE_ID:-com.xchrisbailey.heme}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
@@ -171,8 +171,11 @@ if [[ -d "$ROOT/packaging/themes" ]]; then
     cp -R "$ROOT/packaging/themes" "$RESOURCES_DIR/themes"
 fi
 
+# The extensions that ship with Heme. Settings lists them, off until someone turns them on.
+cp -R "$ROOT/extensions" "$RESOURCES_DIR/extensions"
+
 echo "==> Signing $APP_DIR (identity: $SIGN_IDENTITY)"
-SIGN_ARGS=(--force --options runtime)
+SIGN_ARGS=(--force --options runtime --entitlements "$ROOT/packaging/Heme.entitlements")
 if [[ "$SIGN_IDENTITY" != "-" ]]; then
     SIGN_ARGS+=(--timestamp)
 fi
