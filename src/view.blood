@@ -141,6 +141,25 @@ priv fn draw_row_content(
     }
 }
 
+priv fn draw_calc_content(
+    app: LauncherApp,
+    pal: HemePalette,
+    is_sel: bool,
+    answer: CalcAnswer,
+    styles: HemeListStyles,
+    mut v: ui.View<LauncherMsg>,
+) {
+    v.icon(
+        "ic",
+        "equal.circle",
+        ui.Size { w: 32.0, h: 32.0 },
+        ui.IconSpec { kind: .Symbol, pt_size: 20.0, tint: .Color { color: if is_sel { pal.row_selected_text } else { pal.accent } } },
+    )
+    v.text_box("nm", answer.answer, .Fill, .Hug, if is_sel { styles.name_selected } else { styles.name })
+    v.text("dir", answer.question, if is_sel { styles.dir_selected } else { styles.dir })
+    draw_heme_key("k", heme_shortcut_label(0u64), is_sel, app, pal, mut v)
+}
+
 /// Shows a shortcut in the theme's own key style.
 pub fn draw_heme_key(key: str, label: str, is_sel: bool, app: LauncherApp, pal: HemePalette, mut v: ui.View<LauncherMsg>) {
     if ThemeId.is_custom(app.state.theme_id()) {
@@ -334,7 +353,24 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
             h: .Hug
             pad: ui.Insets.xy(8.0, 8.0)
         }) { mut v =>
-            if app.state.results.is_empty() {
+            if app.state.calc is .Some(answer) {
+                let is_sel = app.state.selected == 0u64
+                if styles.custom {
+                    v.stack_ix(0u64, heme_art_row_box(is_sel, styles)) { mut v =>
+                        draw_heme_row_art(is_sel, styles, mut v)
+                        v.row("content", heme_row_content_box(styles)) { mut v =>
+                            draw_calc_content(app, pal, is_sel, answer, styles, mut v)
+                        }
+                    }
+                } else {
+                    v.row_ix(0u64, heme_row_box(is_sel, styles)) { mut v =>
+                        draw_calc_content(app, pal, is_sel, answer, styles, mut v)
+                    }
+                }
+                v.on_click(.ActivateIndex(0u64))
+            }
+            let shift = if app.state.calc.is_some() { 1u64 } else { 0u64 }
+            if search_row_count(app.state) == 0u64 {
                 v.row("empty_row", ui.Box {
                     w: .Fill
                     h: .Fixed { pt: ROW_H_PT }
@@ -344,8 +380,9 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
                     v.text("empty_txt", "No results", empty_style)
                 }
             } else {
-                for i in 0..app.state.results.len() {
-                    let res = app.state.results[i]
+                for result_ix in 0..app.state.results.len() {
+                    let i = result_ix + shift
+                    let res = app.state.results[result_ix]
                     let entry = app.index.apps[res.app_idx]
                     let is_sel = i == app.state.selected
                     if styles.custom {
@@ -368,12 +405,13 @@ priv fn draw_search_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<Laun
         // Footer divider & bar
         v.rect("div_bot", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: divider_style })
         v.row("footer", heme_footer_box()) { mut v =>
-            let is_command = false
-            if app.state.selected < app.state.results.len() {
-                let selected_entry = app.index.apps[app.state.results[app.state.selected].app_idx]
-                is_command = selected_entry.kind is .Command { .. }
+            let is_command = if result_at_row(app.state, app.state.selected) is .Some(result_ix) {
+                app.index.apps[app.state.results[result_ix].app_idx].kind is .Command { .. }
+            } else {
+                false
             }
-            let hint = if is_command { "↵ Open" } else { "↵ Open   ⌘↵ Reveal" }
+            let on_answer = app.state.selected == 0u64 && app.state.calc.is_some()
+            let hint = if on_answer { "↵ Copy Answer" } else if is_command { "↵ Open" } else { "↵ Open   ⌘↵ Reveal" }
             v.text("hints", hint, footer_hint_style)
             v.text("settings_btn", "⌘, Settings", footer_btn_style)
             v.on_click(.ToggleSettings)

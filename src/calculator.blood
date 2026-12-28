@@ -1,0 +1,454 @@
+namespace heme
+
+/// An answer shown above the search results.
+@derive(Eq)
+pub struct CalcAnswer {
+    /// What was worked out, such as "5 km" or "2 + 2".
+    pub question: str
+    /// The answer as shown, with digits grouped and a unit: "1,234.5 mi".
+    pub answer: str
+    /// The plain number that Return copies: "1234.5".
+    pub copy: str
+}
+
+priv const CALC_MAX_LEN: u64 = 200u64
+priv const CALC_MAX_DEPTH: u64 = 40u64
+
+/// Works out arithmetic and unit conversions. `.None` means the text is an ordinary search: that
+/// includes a number on its own, so typing "1" on the way to "1Password" shows no answer.
+pub fn calculate(text: str) -> Option<CalcAnswer> {
+    let n = text.len()
+    if n > CALC_MAX_LEN { return .None }
+    // Runs on every keystroke, and almost all searches stop here.
+    let numeric = for i in 0..n {
+        let b = text.byte(i)
+        if (b >= '0' && b <= '9') || b == '(' { break true }
+    } else {
+        false
+    }
+    if !numeric { return .None }
+    let query = text.trim()
+    if convert(query) is .Some(found) { return .Some(found) }
+    let .Some(value) = evaluate(query, true) else { return .None }
+    let plain = format_number(value, 12i64)
+    .Some(CalcAnswer { question: query, answer: group_digits(plain), copy: plain })
+}
+
+// ---- Arithmetic
+
+@derive(Copy)
+priv struct CalcValue {
+    v: f64
+    /// Written with "%", so "200 + 10%" can mean ten percent of 200.
+    percent: bool
+}
+
+@derive(Copy)
+priv struct CalcBad {}
+
+priv struct CalcParser {
+    text: str
+    pos: u64
+    depth: u64
+    /// Whether anything was worked out, as opposed to a number on its own.
+    worked: bool
+}
+
+priv fn evaluate(text: str, needs_work: bool) -> Option<f64> {
+    let p = CalcParser { text: ascii_operators(text), pos: 0u64, depth: 0u64, worked: false }
+    let result = try { p.sum()?.v } catch { CalcBad { .. } => return .None }
+    p.skip_space()
+    if p.pos < p.text.len() || !std.f64.is_finite(result) || (needs_work && !p.worked) { return .None }
+    .Some(result)
+}
+
+priv fn ascii_operators(text: str) -> str {
+    let out = std.text.ascii_lower_str(text).replace("×", "*").replace("÷", "/").replace("−", "-").replace("**", "^").replace("π", "pi").replace("√", "sqrt ")
+    // "12 + 3 *" is an answer still being typed; show the part that is complete.
+    let end = out.len()
+    while end > 0u64 {
+        let b = out.byte(end - 1u64)
+        if b != ' ' && b != '+' && b != '-' && b != '*' && b != '/' && b != '^' && b != '(' && b != '=' { break }
+        end -= 1u64
+    }
+    out[0u64..end].clone()
+}
+
+priv fn CalcParser.skip_space(mut p: CalcParser) {
+    while p.pos < p.text.len() && p.text.byte(p.pos) == ' ' { p.pos += 1u64 }
+}
+
+priv fn CalcParser.peek(mut p: CalcParser) -> u8 {
+    p.skip_space()
+    if p.pos < p.text.len() { p.text.byte(p.pos) } else { 0u8 }
+}
+
+priv fn CalcParser.accept_word(mut p: CalcParser, word: str) -> bool {
+    p.skip_space()
+    let end = p.pos + word.len()
+    if end > p.text.len() || p.text[p.pos..end] != word { return false }
+    if end < p.text.len() && std.text.is_ascii_alpha(p.text.byte(end)) { return false }
+    p.pos = end
+    true
+}
+
+priv fn CalcParser.sum(mut p: CalcParser) -> CalcValue fails { CalcBad } {
+    p.depth += 1u64
+    if p.depth > CALC_MAX_DEPTH { fail CalcBad {} }
+    let left = p.product()?
+    while true {
+        let op = p.peek()
+        if op != '+' && op != '-' { break }
+        p.pos += 1u64
+        let right = p.product()?
+        let by = if right.percent && !left.percent { left.v * right.v } else { right.v }
+        left = CalcValue { v: if op == '+' { left.v + by } else { left.v - by }, percent: left.percent && right.percent }
+        p.worked = true
+    }
+    p.depth -= 1u64
+    left
+}
+
+priv fn CalcParser.product(mut p: CalcParser) -> CalcValue fails { CalcBad } {
+    let left = p.signed()?
+    while true {
+        let op = p.peek()
+        if op == '*' || op == '/' {
+            p.pos += 1u64
+            let right = p.signed()?
+            left = CalcValue { v: if op == '*' { left.v * right.v } else { left.v / right.v }, percent: false }
+        } else if p.accept_word("x") || p.accept_word("of") {
+            left = CalcValue { v: left.v * p.signed()?.v, percent: false }
+        } else if p.accept_word("mod") {
+            let by = p.signed()?.v
+            if by == 0.0 { fail CalcBad {} }
+            left = CalcValue { v: left.v - by * std.f64.floor(left.v / by), percent: false }
+        } else if op == '(' || std.text.is_ascii_alpha(op) {
+            // "2(3 + 4)" and "2pi".
+            left = CalcValue { v: left.v * p.signed()?.v, percent: false }
+        } else {
+            break
+        }
+        p.worked = true
+    }
+    left
+}
+
+priv fn CalcParser.signed(mut p: CalcParser) -> CalcValue fails { CalcBad } {
+    // A loop, so a long row of signs cannot run the stack down.
+    let negative = false
+    while true {
+        let b = p.peek()
+        if b == '-' { negative = !negative } else if b != '+' { break }
+        p.pos += 1u64
+    }
+    let value = p.power()?
+    CalcValue { v: if negative { 0.0 - value.v } else { value.v }, percent: value.percent }
+}
+
+priv fn CalcParser.power(mut p: CalcParser) -> CalcValue fails { CalcBad } {
+    let base = p.atom()?
+    if p.peek() == '^' {
+        p.pos += 1u64
+        p.depth += 1u64
+        if p.depth > CALC_MAX_DEPTH { fail CalcBad {} }
+        let exponent = p.signed()?
+        p.depth -= 1u64
+        p.worked = true
+        return CalcValue { v: std.f64.pow(base.v, exponent.v), percent: false }
+    }
+    if p.peek() == '%' {
+        p.pos += 1u64
+        let next = p.peek()
+        if (next >= '0' && next <= '9') || next == '(' {
+            // "10 % 3" is a remainder, as in most programming languages.
+            let by = p.atom()?.v
+            if by == 0.0 { fail CalcBad {} }
+            p.worked = true
+            return CalcValue { v: base.v - by * std.f64.trunc(base.v / by), percent: false }
+        }
+        return CalcValue { v: base.v / 100.0, percent: true }
+    }
+    base
+}
+
+priv fn CalcParser.atom(mut p: CalcParser) -> CalcValue fails { CalcBad } {
+    let b = p.peek()
+    if b == '(' {
+        p.pos += 1u64
+        let inner = p.sum()?
+        // A bracket left open at the end is still being typed.
+        if p.peek() == ')' { p.pos += 1u64 } else if p.pos < p.text.len() { fail CalcBad {} }
+        return CalcValue { v: inner.v, percent: false }
+    }
+    if (b >= '0' && b <= '9') || b == '.' { return CalcValue { v: p.number()?, percent: false } }
+    if !std.text.is_ascii_alpha(b) { fail CalcBad {} }
+    let start = p.pos
+    while p.pos < p.text.len() && std.text.is_ascii_alnum(p.text.byte(p.pos)) { p.pos += 1u64 }
+    let word = p.text[start..p.pos].clone()
+    if word == "pi" { return CalcValue { v: std.f64.PI, percent: false } }
+    if word == "tau" { return CalcValue { v: std.f64.TAU, percent: false } }
+    if word == "e" { return CalcValue { v: std.f64.E, percent: false } }
+    if p.peek() != '(' && word != "sqrt" { fail CalcBad {} }
+    let x = p.atom()?.v
+    let v = match word {
+        "sqrt" => std.f64.sqrt(x)
+        "cbrt" => std.f64.cbrt(x)
+        "abs" => if x < 0.0 { 0.0 - x } else { x }
+        "round" => std.f64.round(x)
+        "floor" => std.f64.floor(x)
+        "ceil" => std.f64.ceil(x)
+        "sin" => std.f64.sin(x)
+        "cos" => std.f64.cos(x)
+        "tan" => std.f64.tan(x)
+        "ln" => std.f64.ln(x)
+        "log" => std.f64.log10(x)
+        "log2" => std.f64.log2(x)
+        "exp" => std.f64.exp(x)
+        _ => fail CalcBad {}
+    }
+    p.worked = true
+    CalcValue { v, percent: false }
+}
+
+priv fn is_digit_at(text: str, at: u64) -> bool {
+    at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9'
+}
+
+priv fn CalcParser.number(mut p: CalcParser) -> f64 fails { CalcBad } {
+    let digits = std.bytes.Bytes.with_capacity(24u64)
+    while p.pos < p.text.len() {
+        let b = p.text.byte(p.pos)
+        if is_digit_at(p.text, p.pos) || b == '.' {
+            digits.push_byte(b)
+        } else if b == ',' {
+            // Only as a thousands mark: "1,234". "1,5" is a decimal in some countries and a mistake in
+            // others, so it gets no answer rather than a wrong one.
+            let grouped = is_digit_at(p.text, p.pos + 1u64) && is_digit_at(p.text, p.pos + 2u64) && is_digit_at(p.text, p.pos + 3u64) && !is_digit_at(p.text, p.pos + 4u64)
+            if !grouped { fail CalcBad {} }
+        } else {
+            break
+        }
+        p.pos += 1u64
+    }
+    if p.pos < p.text.len() && p.text.byte(p.pos) == 'e' {
+        let sign = if p.pos + 1u64 < p.text.len() { p.text.byte(p.pos + 1u64) } else { 0u8 }
+        let skip = if sign == '+' || sign == '-' { 2u64 } else { 1u64 }
+        if is_digit_at(p.text, p.pos + skip) {
+            digits.push_byte('e')
+            if sign == '-' { digits.push_byte('-') }
+            p.pos += skip
+            while is_digit_at(p.text, p.pos) {
+                digits.push_byte(p.text.byte(p.pos))
+                p.pos += 1u64
+            }
+        }
+    }
+    let text = std.text.from_utf8_lossy(digits.view_of())
+    // "0x10" is a hexadecimal number, not zero times ten.
+    if text == "0" && p.pos < p.text.len() && p.text.byte(p.pos) == 'x' { fail CalcBad {} }
+    // This also refuses "1.2.3", so version numbers and IP addresses stay ordinary searches.
+    std.num.parse_f64(text) catch { std.Malformed { .. } => fail CalcBad {} }
+}
+
+// ---- Units
+
+@derive(Copy, Eq)
+priv enum UnitKind {
+    Length
+    Mass
+    Volume
+    Area
+    Time
+    Speed
+    Data
+    Temperature
+}
+
+priv struct CalcUnit {
+    kind: UnitKind
+    /// How many of the kind's base unit one of these is.
+    factor: f64
+    label: str
+}
+
+priv fn unit(kind: UnitKind, factor: f64, label: str) -> Option<CalcUnit> {
+    .Some(CalcUnit { kind, factor, label: label.clone() })
+}
+
+/// Cups, pints, gallons and fluid ounces are the US sizes, and a year is 365 days. Data sizes count in
+/// thousands, as macOS does; KiB, MiB and GiB count in 1,024s.
+priv fn find_unit(name: str) -> Option<CalcUnit> {
+    let clean = name.trim()
+    // The one place where case matters: "Mb" is megabits and "MB" is megabytes.
+    if clean == "Mb" { return unit(.Data, 125000.0, "Mbit") }
+    if clean == "Gb" { return unit(.Data, 125000000.0, "Gbit") }
+    let key = std.text.ascii_lower_str(clean).replace("²", "2").replace("³", "3")
+    match key {
+        "mm" | "millimeter" | "millimeters" | "millimetre" | "millimetres" => unit(.Length, 0.001, "mm")
+        "cm" | "centimeter" | "centimeters" | "centimetre" | "centimetres" => unit(.Length, 0.01, "cm")
+        "m" | "meter" | "meters" | "metre" | "metres" => unit(.Length, 1.0, "m")
+        "km" | "kms" | "kilometer" | "kilometers" | "kilometre" | "kilometres" => unit(.Length, 1000.0, "km")
+        "in" | "inch" | "inches" | "\"" => unit(.Length, 0.0254, "in")
+        "ft" | "foot" | "feet" | "'" => unit(.Length, 0.3048, "ft")
+        "yd" | "yds" | "yard" | "yards" => unit(.Length, 0.9144, "yd")
+        "mi" | "mile" | "miles" => unit(.Length, 1609.344, "mi")
+        "nmi" | "nautical mile" | "nautical miles" => unit(.Length, 1852.0, "nmi")
+        "mg" | "milligram" | "milligrams" => unit(.Mass, 0.000001, "mg")
+        "g" | "gram" | "grams" => unit(.Mass, 0.001, "g")
+        "kg" | "kgs" | "kilo" | "kilos" | "kilogram" | "kilograms" => unit(.Mass, 1.0, "kg")
+        "t" | "tonne" | "tonnes" => unit(.Mass, 1000.0, "t")
+        "oz" | "ounce" | "ounces" => unit(.Mass, 0.028349523125, "oz")
+        "lb" | "lbs" | "pound" | "pounds" => unit(.Mass, 0.45359237, "lb")
+        "st" | "stone" | "stones" => unit(.Mass, 6.35029318, "st")
+        "ton" | "tons" | "us ton" | "us tons" => unit(.Mass, 907.18474, "US tons")
+        "ml" | "milliliter" | "milliliters" | "millilitre" | "millilitres" => unit(.Volume, 0.001, "ml")
+        "cl" | "centiliter" | "centiliters" | "centilitre" | "centilitres" => unit(.Volume, 0.01, "cl")
+        "l" | "liter" | "liters" | "litre" | "litres" => unit(.Volume, 1.0, "l")
+        "m3" | "cubic meter" | "cubic meters" | "cubic metre" | "cubic metres" => unit(.Volume, 1000.0, "m³")
+        "tsp" | "teaspoon" | "teaspoons" => unit(.Volume, 0.00492892159375, "tsp")
+        "tbsp" | "tablespoon" | "tablespoons" => unit(.Volume, 0.01478676478125, "tbsp")
+        "fl oz" | "floz" | "fluid ounce" | "fluid ounces" => unit(.Volume, 0.0295735295625, "fl oz")
+        "cup" | "cups" => unit(.Volume, 0.2365882365, "cups")
+        "pt" | "pint" | "pints" => unit(.Volume, 0.473176473, "pt")
+        "qt" | "quart" | "quarts" => unit(.Volume, 0.946352946, "qt")
+        "gal" | "gals" | "gallon" | "gallons" => unit(.Volume, 3.785411784, "gal")
+        "cm2" | "sq cm" => unit(.Area, 0.0001, "cm²")
+        "m2" | "sqm" | "sq m" | "square meter" | "square meters" | "square metre" | "square metres" => unit(.Area, 1.0, "m²")
+        "km2" | "sq km" | "square kilometer" | "square kilometers" | "square kilometre" | "square kilometres" => unit(.Area, 1000000.0, "km²")
+        "in2" | "sq in" | "square inch" | "square inches" => unit(.Area, 0.00064516, "in²")
+        "ft2" | "sqft" | "sq ft" | "square foot" | "square feet" => unit(.Area, 0.09290304, "ft²")
+        "mi2" | "sq mi" | "square mile" | "square miles" => unit(.Area, 2589988.110336, "mi²")
+        "ac" | "acre" | "acres" => unit(.Area, 4046.8564224, "acres")
+        "ha" | "hectare" | "hectares" => unit(.Area, 10000.0, "ha")
+        "ms" | "millisecond" | "milliseconds" => unit(.Time, 0.001, "ms")
+        "s" | "sec" | "secs" | "second" | "seconds" => unit(.Time, 1.0, "s")
+        "min" | "mins" | "minute" | "minutes" => unit(.Time, 60.0, "min")
+        "h" | "hr" | "hrs" | "hour" | "hours" => unit(.Time, 3600.0, "h")
+        "d" | "day" | "days" => unit(.Time, 86400.0, "days")
+        "wk" | "wks" | "week" | "weeks" => unit(.Time, 604800.0, "weeks")
+        "yr" | "yrs" | "year" | "years" => unit(.Time, 31536000.0, "years")
+        "m/s" | "mps" => unit(.Speed, 1.0, "m/s")
+        "km/h" | "kmh" | "kph" => unit(.Speed, 0.2777777777777778, "km/h")
+        "mph" | "mi/h" => unit(.Speed, 0.44704, "mph")
+        "kn" | "kt" | "kts" | "knot" | "knots" => unit(.Speed, 0.5144444444444445, "kn")
+        "bit" | "bits" => unit(.Data, 0.125, "bits")
+        "b" | "byte" | "bytes" => unit(.Data, 1.0, "bytes")
+        "kb" | "kilobyte" | "kilobytes" => unit(.Data, 1000.0, "KB")
+        "mb" | "megabyte" | "megabytes" => unit(.Data, 1000000.0, "MB")
+        "gb" | "gigabyte" | "gigabytes" => unit(.Data, 1000000000.0, "GB")
+        "tb" | "terabyte" | "terabytes" => unit(.Data, 1000000000000.0, "TB")
+        "pb" | "petabyte" | "petabytes" => unit(.Data, 1000000000000000.0, "PB")
+        "kib" => unit(.Data, 1024.0, "KiB")
+        "mib" => unit(.Data, 1048576.0, "MiB")
+        "gib" => unit(.Data, 1073741824.0, "GiB")
+        "tib" => unit(.Data, 1099511627776.0, "TiB")
+        "mbit" | "megabit" | "megabits" => unit(.Data, 125000.0, "Mbit")
+        "gbit" | "gigabit" | "gigabits" => unit(.Data, 125000000.0, "Gbit")
+        "c" | "°c" | "celsius" => unit(.Temperature, 1.0, "°C")
+        "f" | "°f" | "fahrenheit" => unit(.Temperature, 0.5555555555555556, "°F")
+        "k" | "kelvin" => unit(.Temperature, 1.0, "K")
+        _ => .None
+    }
+}
+
+/// Temperatures have different zero points, so they go through degrees Celsius.
+priv fn convert_value(v: f64, from: CalcUnit, to: CalcUnit) -> f64 {
+    if from.kind is .Temperature {
+        let celsius = if from.label == "K" { v - 273.15 } else if from.label == "°F" { (v - 32.0) / 1.8 } else { v }
+        return if to.label == "K" { celsius + 273.15 } else if to.label == "°F" { celsius * 1.8 + 32.0 } else { celsius }
+    }
+    v * from.factor / to.factor
+}
+
+/// "5 km to mi", "72f in c", "(2 + 3) ft as cm".
+priv fn convert(query: str) -> Option<CalcAnswer> {
+    let lower = std.text.ascii_lower_str(query)
+    let split: Option<(u64, u64)> = .None
+    for word in [" to ", " in ", " as ", "->", "→", "="] {
+        let at = std.text.rfind(lower, word) catch { std.NotFound { .. } => continue }
+        let later = match split { .Some((best, _)) => at > best, .None => true }
+        if later { split = .Some((at, at + word.len())) }
+    }
+    let .Some((left_end, right_start)) = split else { return .None }
+    let .Some(to) = find_unit(query[right_start..query.len()].clone()) else { return .None }
+    let left = query[0u64..left_end].trim()
+    let cut = unit_start(left)
+    let .Some(from) = find_unit(left[cut..left.len()].clone()) else { return .None }
+    if from.kind != to.kind { return .None }
+    let .Some(amount) = evaluate(left[0u64..cut].clone(), false) else { return .None }
+    let plain = format_number(convert_value(amount, from, to), 7i64)
+    .Some(CalcAnswer {
+        question: "${group_digits(format_number(amount, 12i64))} ${from.label}"
+        answer: "${group_digits(plain)} ${to.label}"
+        copy: plain
+    })
+}
+
+/// Where the unit begins: after the last digit, closing bracket or percent sign. The 2 in "m2" belongs to
+/// the unit.
+priv fn unit_start(text: str) -> u64 {
+    let at = text.len()
+    if at >= 2u64 && (text.byte(at - 1u64) == '2' || text.byte(at - 1u64) == '3') && std.text.is_ascii_alpha(text.byte(at - 2u64)) { at -= 1u64 }
+    while at > 0u64 {
+        let b = text.byte(at - 1u64)
+        if (b >= '0' && b <= '9') || b == ')' || b == '%' || b == '.' { break }
+        at -= 1u64
+    }
+    at
+}
+
+// ---- Numbers as text
+
+/// Writes a number with about `digits` significant digits, which hides the binary rounding in
+/// 0.1 + 0.2. Whole numbers up to 2^53 keep every digit.
+pub fn format_number(value: f64, digits: i64) -> str {
+    let size = if value < 0.0 { 0.0 - value } else { value }
+    if size < 1e-15 { return "0" }
+    let sign = if value < 0.0 { "-" } else { "" }
+    let exponent = std.f64.floor(std.f64.log10(size)).to_i64()
+    if size > 9007199254740992.0 || exponent < -7i64 {
+        // Split so that the power stays in range for the smallest numbers.
+        let half = exponent / 2i64
+        let mantissa = size / std.f64.pow(10.0, half.to_f64()) / std.f64.pow(10.0, (exponent - half).to_f64())
+        let shown = write_decimal(mantissa, digits - 1i64)
+        return if shown == "10" { "${sign}1e${exponent + 1i64}" } else { "${sign}${shown}e${exponent}" }
+    }
+    let places = digits - 1i64 - exponent
+    // Money and other large amounts keep their cents.
+    if places < 2i64 { places = if size < 1e13 { 2i64 } else { 0i64 } }
+    if places > 17i64 { places = 17i64 }
+    "${sign}${write_decimal(size, places)}"
+}
+
+priv fn write_decimal(size: f64, places: i64) -> str {
+    let scale = 1u64
+    for _ in 0i64..places { scale *= 10u64 }
+    let whole = std.f64.floor(size).to_u64()
+    let part = std.f64.round((size - std.f64.floor(size)) * scale.to_f64()).to_u64()
+    if part >= scale {
+        whole += 1u64
+        part = 0u64
+    }
+    if part == 0u64 { return "${whole}" }
+    let digits = "${scale + part}"
+    let end = digits.len()
+    while digits.byte(end - 1u64) == '0' { end -= 1u64 }
+    // The leading 1 comes from `scale` and keeps the zeros after the decimal point.
+    "${whole}.${digits[1u64..end]}"
+}
+
+/// Adds thousands marks: "1234567.5" becomes "1,234,567.5".
+pub fn group_digits(number: str) -> str {
+    let start = if number.starts_with("-") { 1u64 } else { 0u64 }
+    let end = start
+    while is_digit_at(number, end) { end += 1u64 }
+    let out = std.bytes.Bytes.with_capacity(number.len() + 8u64)
+    out.push_str(number[0u64..start])
+    for i in start..end {
+        if i > start && (end - i) % 3u64 == 0u64 { out.push_byte(',') }
+        out.push_byte(number.byte(i))
+    }
+    out.push_str(number[end..number.len()])
+    std.text.from_utf8_lossy(out.view_of())
+}

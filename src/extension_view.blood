@@ -530,6 +530,7 @@ priv fn LauncherState.reset_search_fields(mut state: LauncherState) {
     state.query = ""
     state.selected = 0u64
     state.results.clear()
+    state.calc = .None
 }
 
 priv fn LauncherState.reset_to_search(mut state: LauncherState) {
@@ -579,6 +580,7 @@ pub fn LauncherState.start_extension_command(
     state.query = ""
     state.selected = 0u64
     state.results.clear()
+    state.calc = .None
     let view = ExtensionView.new(token, ident, filter, query, spec)
     view.home = state.home.clone()
     view.view_kind = view_kind

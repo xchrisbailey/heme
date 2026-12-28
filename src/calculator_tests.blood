@@ -1,0 +1,134 @@
+namespace heme
+
+priv fn calc_text(q: str) -> str {
+    match calculate(q) { .Some(found) => found.answer.clone(), .None => "" }
+}
+
+test "calculator answers arithmetic, functions, percentages and unit conversions" {
+    let cases: Vec<(str, str)> = [
+        ("2+2", "4")
+        ("2 + 3 * 4", "14")
+        ("(2+3)*4", "20")
+        ("-2^2", "-4")
+        ("2^-1", "0.5")
+        ("2^3^2", "512")
+        ("2**10", "1,024")
+        ("0.1+0.2", "0.3")
+        ("100.1 - 100", "0.1")
+        ("10/3", "3.33333333333")
+        ("1,234 * 1000", "1,234,000")
+        ("1234567890.55 + 0.01", "1,234,567,890.56")
+        ("3x4", "12")
+        ("3 x 4", "12")
+        ("6 × 7 ÷ 2 − 1", "20")
+        ("2(3+4)", "14")
+        ("2pi", "6.28318530718")
+        ("sqrt(16)", "4")
+        ("√2", "1.41421356237")
+        ("SQRT(9) + 1", "4")
+        ("sin(pi)", "0")
+        ("log(1000)", "3")
+        ("20% of 50", "10")
+        ("200 + 10%", "220")
+        ("200 - 10%", "180")
+        ("10% + 5%", "0.15")
+        ("10 % 3", "1")
+        ("-7 mod 3", "2")
+        ("1e3 + 1", "1,001")
+        ("2^64", "1.84467440737e19")
+        ("2^53", "9,007,199,254,740,992")
+        ("1/10000000000", "1e-10")
+        ("12+3*", "15")
+        ("12+3 =", "15")
+        ("(12+3", "15")
+        ("5 km to mi", "3.106856 mi")
+        ("5km in mi", "3.106856 mi")
+        ("10 in to cm", "25.4 cm")
+        ("10 cm in in", "3.937008 in")
+        ("10 in in cm", "25.4 cm")
+        ("72f to c", "22.22222 °C")
+        ("0 c = f", "32 °F")
+        ("-40 °C to °F", "-40 °F")
+        ("0 k to c", "-273.15 °C")
+        ("1 cup to ml", "236.5882 ml")
+        ("2 fl oz to tbsp", "4 tbsp")
+        ("100 km/h to mph", "62.13712 mph")
+        ("10 m2 to sq ft", "107.6391 ft²")
+        ("10 m² to ft²", "107.6391 ft²")
+        ("(2 + 3) ft as in", "60 in")
+        ("1.5 h to min", "90 min")
+        ("1 GB in MB", "1,000 MB")
+        ("1 GiB to MiB", "1,024 MiB")
+        ("100 Mb to MB", "12.5 MB")
+        ("1,000,000 g -> kg", "1,000 kg")
+    ]
+    for (q, want) in cases {
+        let got = calc_text(q)
+        // The question is part of the comparison so that a failure names the case.
+        assert "${q} -> ${got}" == "${q} -> ${want}"
+    }
+}
+
+test "calculator leaves ordinary searches alone" {
+    let deep = std.text.repeat("(", 150u64)
+    for q in ["", " ", "safari", "1", "2048", "50%", "3.14", "1password", "7-zip", "mp3 player", "10.0.0.1", "1.2.3", "1,5 + 1", "0x10", "1/0", "5 mod 0", "5 km", "5 km to kg", "5 km to", "to 5", "km to mi", "x 3", "(", "()", "3 monkeys", "2 + + ", "2 to 3", "e", "sqrt", "10^999", "${deep}1+1", "1 \n"] {
+        if calculate(q) is .Some(found) { std.r#test.fail_msg("${q} gave ${found.answer}") }
+    }
+    assert calculate(std.text.repeat("1+", 200u64)).is_none()
+}
+
+test "calculator copies a plain number" {
+    let found = calculate("1,234.5 km to m") ?? CalcAnswer { question: "", answer: "", copy: "" }
+    assert found == CalcAnswer { question: "1,234.5 km", answer: "1,234,500 m", copy: "1234500" }
+}
+
+priv fn calc_app(rows: u64) -> LauncherApp {
+    let app = shot_app(.Dark, rows)
+    for name in ["2+2 Trainer", "2+2 Puzzle", "2+2 Quiz"] {
+        app.index.apps.push(AppEntry.make(name, "", "/Applications/${name}.app", "/Applications/${name}.app", "test.${name}", "Applications", 0i64))
+    }
+    app
+}
+
+test "an answer is the first row, and the rows below it still open the right app" {
+    let app = calc_app(3u64)
+    app.state.prev_app_pid = 42
+    let _ = shot_reduce(mut app, .QueryChanged("2+2"))
+    // The list stays within the configured number of rows.
+    assert app.state.results.len() == 2u64
+    assert search_row_count(app.state) == 3u64
+    let _ = shot_reduce(mut app, .MovePrev)
+    assert app.state.selected == 2u64
+    let _ = shot_reduce(mut app, .MoveNext)
+    assert app.state.selected == 0u64
+    assert shot_reduce(mut app, .RevealSelected).is_empty()
+
+    let second = app.index.apps[app.state.results[1].app_idx].name.clone()
+    let opened = shot_reduce(mut app, .ActivateIndex(2u64))
+    match opened[0] {
+        .LaunchApp { path, .. } => assert path == "/Applications/${second}.app"
+        _ => assert false
+    }
+
+    app.state.visible = true
+    let copied = shot_reduce(mut app, .ActivateSelected)
+    assert copied.len() == 2u64
+    match copied[0] { .CopyText { text } => assert text == "4", _ => assert false }
+    match copied[1] { .HidePanel { restore_pid } => assert restore_pid == 42, _ => assert false }
+    assert !app.state.visible
+
+    let _ = shot_reduce(mut app, .QueryChanged("2+2 Q"))
+    assert app.state.calc.is_none()
+    let _ = shot_reduce(mut app, .QueryChanged(""))
+    assert search_row_count(app.state) == 0u64
+}
+
+test "an answer with no matching apps still shows a list of one row" {
+    let app = calc_app(1u64)
+    let _ = shot_reduce(mut app, .QueryChanged("2+2"))
+    assert app.state.results.is_empty()
+    assert search_row_count(app.state) == 1u64
+    let _ = shot_reduce(mut app, .QueryChanged("9*9"))
+    assert app.state.selected == 0u64
+    assert app.state.calc.is_some()
+}
