@@ -603,21 +603,29 @@ uint64_t heme_mac_menubar_create(int32_t visible, int32_t *out_pipe_fd) {
 
         NSStatusBarButton *btn = item.button;
         if (btn) {
-            NSImage *img = [NSImage imageWithSystemSymbolName:@"bolt.fill"
-                                     accessibilityDescription:@"Heme"];
+            NSImage *img = [[NSBundle mainBundle] imageForResource:@"MenuBarIconTemplate"];
             if (img) {
-                NSImageSymbolConfiguration *symCfg =
-                    [NSImageSymbolConfiguration configurationWithPointSize:14.0
-                                                                  weight:NSFontWeightMedium];
-                NSImage *configured = [img imageWithSymbolConfiguration:symCfg];
-                if (configured) {
-                    img = configured;
-                }
+                [img setSize:NSMakeSize(18.0, 18.0)];
                 [img setTemplate:YES];
                 btn.image = img;
                 btn.imagePosition = NSImageOnly;
             } else {
-                btn.title = @"H";
+                img = [NSImage imageWithSystemSymbolName:@"bolt.fill"
+                                accessibilityDescription:@"Heme"];
+                if (img) {
+                    NSImageSymbolConfiguration *symCfg =
+                        [NSImageSymbolConfiguration configurationWithPointSize:14.0
+                                                                      weight:NSFontWeightMedium];
+                    NSImage *configured = [img imageWithSymbolConfiguration:symCfg];
+                    if (configured) {
+                        img = configured;
+                    }
+                    [img setTemplate:YES];
+                    btn.image = img;
+                    btn.imagePosition = NSImageOnly;
+                } else {
+                    btn.title = @"H";
+                }
             }
             btn.toolTip = @"Heme";
         }
