@@ -7,6 +7,8 @@ pub struct CommandEntrySpec {
     pub title: str
     pub keyword: str
     pub icon: ExtIcon
+    pub view: ViewKind
+    pub filter: FilterMode
 }
 
 pub fn AppEntry.make_command(spec: CommandEntrySpec) -> AppEntry {
@@ -23,6 +25,9 @@ pub fn AppEntry.make_command(spec: CommandEntrySpec) -> AppEntry {
             ext_id: spec.ext_id.clone()
             command_id: spec.command_id.clone()
             icon: spec.icon.clone()
+            keyword: spec.keyword.clone()
+            view: spec.view
+            filter: spec.filter
         }
     }
 }
@@ -48,6 +53,8 @@ pub fn build_catalog(apps: AppIndex, scan: ExtensionScan, store: ExtensionStore)
                 title: cmd.title.clone()
                 keyword: cmd.keyword.clone()
                 icon: cmd.icon.clone()
+                view: cmd.view
+                filter: cmd.filter
             }))
         }
     }

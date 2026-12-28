@@ -254,6 +254,37 @@ int32_t heme_mac_reveal_in_finder(const uint8_t *path, size_t path_len) {
     }
 }
 
+int32_t heme_mac_open_target(const uint8_t *target, size_t target_len) {
+    @autoreleasepool {
+        NSString *nsTarget = ns_string_from_bytes(target, target_len);
+        if (!nsTarget || nsTarget.length == 0) {
+            return 0;
+        }
+        NSURL *url = nil;
+        if ([nsTarget hasPrefix:@"/"] || [nsTarget isEqualToString:@"~"] || [nsTarget hasPrefix:@"~/"]) {
+            url = [NSURL fileURLWithPath:[nsTarget stringByExpandingTildeInPath]];
+        } else {
+            url = [NSURL URLWithString:nsTarget];
+            if (url.scheme.length == 0) {
+                return 0;
+            }
+        }
+        if (!url) {
+            return 0;
+        }
+        NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+        NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
+        cfg.activates = YES;
+        [ws openURL:url
+            configuration:cfg
+        completionHandler:^(NSRunningApplication *opened, NSError *err) {
+            (void)opened;
+            (void)err;
+        }];
+        return 1;
+    }
+}
+
 int32_t heme_mac_is_running(const uint8_t *bundle_id, size_t bundle_id_len) {
     @autoreleasepool {
         NSString *nsBid = ns_string_from_bytes(bundle_id, bundle_id_len);

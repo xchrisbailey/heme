@@ -90,7 +90,7 @@ Each effect has `type`:
 - `reveal`: `path`, an absolute or `~` path.
 - `copy`: `text`.
 - `toast`: `message` and `tone` (`info`, `success` or `error`).
-- `push`: `view`, nested at most 8 levels deep.
+- `push`: `view`, nested at most 8 levels deep. Heme filters a pushed list itself, even when the command uses `filter = "extension"`.
 - `pop`, `close`: no other fields.
 
 An unknown view, field, effect or tone type is an error. Decoding errors name the path, for example `items[3].title is missing` or `items[3].actions[0].effects[1].type "zap" is not known`.

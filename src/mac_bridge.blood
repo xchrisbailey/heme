@@ -23,6 +23,7 @@ pub extern service HemeMacSys {
     fn bundle_meta(path: [u8], mut out_buf: [u8], mut meta: RawBundleMeta) -> u32 = "heme_mac_bundle_meta"
     fn launch_or_focus(path: [u8], bundle_id: [u8]) -> i32 = "heme_mac_launch_or_focus"
     fn reveal_in_finder(path: [u8]) -> i32 = "heme_mac_reveal_in_finder"
+    fn open_target(target: [u8]) -> i32 = "heme_mac_open_target"
     fn is_running(bundle_id: [u8]) -> i32 = "heme_mac_is_running"
     fn running_bundle_ids(mut out_buf: [u8]) -> u64 = "heme_mac_running_bundle_ids"
     fn login_item_status() -> i32 = "heme_mac_login_item_status"
@@ -114,6 +115,7 @@ pub service MacPlatform {
     fn bundle_meta(path: str) -> Option<BundleMeta>
     fn launch_or_focus(path: str, bundle_id: str) -> i32
     fn reveal_in_finder(path: str) -> bool
+    fn open_target(target: str) -> bool
     fn running_bundle_ids() -> Set<str>
     fn login_item_status() -> LoginItemStatus
     fn set_login_item(enabled: bool) -> LoginItemStatus
@@ -192,6 +194,10 @@ pub layer MacPlatformLive: MacPlatform needs { HemeMacSys } {
     fn reveal_in_finder(path: str) -> bool {
         let pb = std.bytes.of_str(path)
         HemeMacSys.reveal_in_finder(pb.view_of()) != 0
+    }
+    fn open_target(target: str) -> bool {
+        let tb = std.bytes.of_str(target)
+        HemeMacSys.open_target(tb.view_of()) != 0
     }
     fn running_bundle_ids() -> Set<str> {
         let out_buf: Vec<u8> = Vec.filled(32768u64, 0u8)
@@ -290,6 +296,7 @@ pub layer MacPlatformFake(cfg: FakePlatformConfig): MacPlatform {
     }
     fn launch_or_focus(_path: str, _bundle_id: str) -> i32 { 1234 }
     fn reveal_in_finder(_path: str) -> bool { true }
+    fn open_target(_target: str) -> bool { true }
     fn running_bundle_ids() -> Set<str> {
         let out: Set<str> = Set.new()
         for id in cfg.running {

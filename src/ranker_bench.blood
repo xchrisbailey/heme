@@ -69,6 +69,8 @@ priv fn build_bench_catalog_350_mixed() -> AppIndex {
             title: title.clone()
             keyword: keyword.clone()
             icon: .Symbol("puzzlepiece.extension")
+            view: .List
+            filter: .Heme
         }))
     }
     AppIndex { apps: move entries }

@@ -1,0 +1,137 @@
+namespace heme
+
+pub fn draw_ext_icon(
+    mut v: ui.View<LauncherMsg>,
+    key: str,
+    icon: ExtIcon,
+    box_size: ui.Size,
+    symbol_color: ui.Color,
+) {
+    let kind: ui.IconKind = .File
+    let tint: ui.IconTint = .Native { alpha: 1.0 }
+    let pt_size: f32 = 0.0
+    let text = match icon {
+        .Symbol(name) => {
+            kind = .Symbol
+            tint = .Color { color: symbol_color }
+            pt_size = 20.0
+            name
+        }
+        .File(path) => path
+        .Emoji(glyph) => {
+            kind = .Emoji
+            glyph
+        }
+    }
+    let spec = ui.IconSpec { kind, pt_size, tint }
+    v.icon(key, text, box_size, spec)
+}
+
+priv fn ext_current_title(app: LauncherApp) -> str {
+    let n = app.state.ext_views.views.len()
+    if n == 0u64 { return "" }
+    app.state.ext_views.views[n - 1u64].title.clone()
+}
+
+priv fn ext_current_query(app: LauncherApp) -> str {
+    let n = app.state.ext_views.views.len()
+    if n == 0u64 { return "" }
+    app.state.ext_views.views[n - 1u64].query.clone()
+}
+
+priv fn ext_current_placeholder(app: LauncherApp) -> str {
+    let n = app.state.ext_views.views.len()
+    if n == 0u64 { return "Search…" }
+    let p = app.state.ext_views.views[n - 1u64].placeholder
+    if p.is_empty() { "Search…" } else { p.clone() }
+}
+
+priv fn bind_ext_key(
+    mut v: ui.View<LauncherMsg>,
+    on_field: bool,
+    key: ui.KeyIn,
+    mods: ui.Mods,
+    move msg: LauncherMsg,
+) {
+    if on_field {
+        v.on_key(key, mods, move msg)
+    } else {
+        v.key(key, mods, move msg)
+    }
+}
+
+priv fn attach_extension_shortcuts(mut v: ui.View<LauncherMsg>, on_field: bool) {
+    let no_mods = ui.Mods {}
+    let cmd = ui.Mods { cmd: true }
+    let ctrl = ui.Mods { ctrl: true }
+    let shift = ui.Mods { shift: true }
+    bind_ext_key(mut v, on_field, .Down, no_mods, .MoveNext)
+    bind_ext_key(mut v, on_field, .Up, no_mods, .MovePrev)
+    bind_ext_key(mut v, on_field, .Tab, no_mods, .MoveNext)
+    bind_ext_key(mut v, on_field, .Tab, shift, .MovePrev)
+    bind_ext_key(mut v, on_field, .Char { ch: 110u32 }, ctrl, .MoveNext)
+    bind_ext_key(mut v, on_field, .Char { ch: 112u32 }, ctrl, .MovePrev)
+    bind_ext_key(mut v, on_field, .Enter, no_mods, .ActivateSelected)
+    bind_ext_key(mut v, on_field, .Enter, cmd, .ActivateSecondary)
+    bind_ext_key(mut v, on_field, .Escape, no_mods, .EscapePressed)
+    bind_ext_key(mut v, on_field, .Char { ch: 107u32 }, cmd, .OpenActionMenu)
+    bind_ext_key(mut v, on_field, .Char { ch: 114u32 }, cmd, .Retry)
+    bind_ext_key(mut v, on_field, .Char { ch: 44u32 }, cmd, .ToggleSettings)
+    bind_ext_key(mut v, on_field, .Char { ch: 113u32 }, cmd, .QuitRequested)
+    for i in 0..9u64 {
+        let code = 49u32 + i.to_u32()
+        bind_ext_key(mut v, on_field, .Char { ch: code }, cmd, .ActivateIndex(i))
+    }
+}
+
+pub fn draw_extension_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<LauncherMsg>) {
+    attach_extension_shortcuts(mut v, false)
+    let field_font = ui.Font.sized(20.0, ui.FACE_REGULAR)
+    let field_style = v.style(ui.Style {
+        bg: .Some(pal.field_bg)
+        color: .Some(pal.text_primary)
+        font: field_font
+        border_w: 0.0
+        pad: ui.Insets.zero()
+    })
+    let title_style = v.style(ui.Style {
+        color: .Some(pal.text_primary)
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD)
+        text_trim: .Cap
+    })
+    let query = ext_current_query(app)
+    let placeholder = ext_current_placeholder(app)
+    let title = ext_current_title(app)
+    let query_empty = query.is_empty()
+    v.row("search_bar", ui.Box {
+        w: .Fill
+        h: .Fixed { pt: SEARCH_BAR_H_PT }
+        align: .Center
+        gap: 12.0
+        pad: ui.Insets.xy(16.0, 0.0)
+    }) { mut v =>
+        v.text_box("ext_title", title, .Hug, .Hug, title_style)
+        v.field(
+            "query",
+            placeholder,
+            query,
+            ui.FieldSpec {
+                w: .Fill
+                h: .Fixed { pt: 34.0 }
+                font: .Some(field_font)
+                style: field_style
+            },
+            { move next => LauncherMsg.QueryChanged(move next) },
+        )
+        attach_extension_shortcuts(mut v, true)
+        v.on_input(|move ev| {
+            if query_empty && ev.mods.cmd == false && ev.mods.ctrl == false && ev.mods.opt == false {
+                match ev.kind {
+                    .Key { key: .Backspace, repeat: false } => return .Send(.Back)
+                    _ => ()
+                }
+            }
+            .Pass
+        })
+    }
+}
