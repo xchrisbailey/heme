@@ -1,5 +1,5 @@
 // Heme extension SDK for TypeScript. Copy this file next to your extension.
-// No dependencies. Runs unchanged on Bun, Node 22.18 or later, and Deno.
+// No dependencies. Runs unchanged on Bun, Node 22.18+ (23.6+ on 23.x), and Deno.
 
 export const PROTOCOL_API = 1;
 export const MAX_MESSAGE_BYTES = 4 * 1024 * 1024;
@@ -195,7 +195,6 @@ interface ProcessLike {
   stdin?: AsyncIterable<Uint8Array | string>;
   stdout?: {
     write(chunk: string, callback?: () => void): unknown;
-    on?(event: string, listener: () => void): unknown;
   };
   stderr?: { write(chunk: string): unknown };
   exit(code: number): never;

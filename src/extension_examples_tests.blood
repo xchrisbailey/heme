@@ -523,10 +523,12 @@ const logPath = runtimeArgs[0];
 const encoder = new TextEncoder();
 const NL = String.fromCharCode(10);
 
+const runtimeName = process.versions && process.versions.bun ? "bun" : (typeof Deno !== "undefined" ? "deno" : "node");
+
 function record(req) {
   const ua = req.headers["user-agent"] || "";
   const auth = req.headers["authorization"] ? "yes" : "no";
-  appendFileSync(logPath, req.method + " " + req.url + " | ua=" + ua + " | auth=" + auth + NL);
+  appendFileSync(logPath, req.method + " " + req.url + " | ua=" + ua + " | auth=" + auth + " | runtime=" + runtimeName + NL);
 }
 
 function sendJson(res, status, obj, extraHeaders) {
@@ -628,20 +630,31 @@ priv fn ex_ts_example_on(root: str, runtime: str, binary: str) needs {
     std.tasks.Tasks,
     SessionWake,
     std.test.Asserts,
-} fails { ProtocolError, std.sys.IoError } {
+} fails { ProtocolError, std.sys.IoError, std.Malformed } {
     let tmp = std.r#test.TempDir.with_prefix("heme-ex-ts-${runtime}-")?
     defer { tmp.close_quiet() }
     let home = tmp.path()
     let extensions_dir = "${home}/.config/heme/extensions"
     assert ex_copy_example(root, "typescript-github", extensions_dir)
+    let manifest_path = "${extensions_dir}/typescript-github/extension.toml"
+    let manifest_text = std.sys.Fs.read_text(manifest_path)?
+    let manifest_with_engine = manifest_text.replace("runtime = \"typescript\"", "runtime = \"typescript\"\nengine = \"${runtime}\"")
+    std.sys.write_text(manifest_path, manifest_with_engine)?
     let scan = scan_extensions(extensions_dir)
     assert scan.failed.is_empty()
     assert scan.loaded.len() == 1u64
     let manifest = scan.loaded[0]
     assert manifest.id == "typescript-github"
     assert manifest.runtime is .TypeScript
+    if runtime == "bun" {
+        assert manifest.engine is .Bun
+    } else if runtime == "node" {
+        assert manifest.engine is .Node
+    } else {
+        assert manifest.engine is .Deno
+    }
 
-    let launch_path = ex_bin_dir(binary)
+    let launch_path = ex_path()
     let launch_opt: Option<LaunchSpec> = try {
         .Some(resolve_launch(manifest, launch_path)?)
     } catch {
@@ -789,6 +802,7 @@ priv fn ex_ts_example_on(root: str, runtime: str, binary: str) needs {
             }
             let request_log = ex_file_text(fixture_log)
             assert request_log.contains("ua=heme-extension | auth=no")
+            assert request_log.contains("| runtime=${runtime}")
             assert !request_log.contains("Authorization")
 
             let _ = cmds_tx.send(.Stop)
