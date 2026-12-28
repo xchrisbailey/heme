@@ -817,7 +817,6 @@ pub fn clip_build_view(
 ) -> ExtViewData needs { std.sys.Fs } {
     let enabled = vs.enabled
     let access = vs.access
-    let trusted = vs.trusted
     if !enabled {
         let actions: Vec<ExtAction> = []
         actions.push(clip_action(CLIP_ACTION_TURN_ON, "Turn On Clipboard History"))
