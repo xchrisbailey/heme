@@ -1,5 +1,5 @@
 cask "heme" do
-  version "0.1.0"
+  version "0.2.0"
   sha256 :no_check # Replace with SHA-256 from scripts/package-release.sh
 
   url "https://github.com/xchrisbailey/heme/releases/download/v#{version}/Heme-#{version}-arm64.dmg"
