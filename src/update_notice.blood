@@ -1,0 +1,51 @@
+namespace heme
+
+/// The update button in the search bar. Settings shows every updater state, including routine
+/// checks; this shows only what the user can act on or is waiting for.
+@derive(std.Eq)
+pub enum UpdateNotice {
+    Hidden
+    Available { version: str }
+    Downloading { version: str, percent: u64 }
+    Ready { version: str }
+    Installing { version: str }
+    Failed { version: str }
+}
+
+/// The notice after the updater moves to `next`. A routine check keeps the notice in place while
+/// it runs, and a failed one, such as when offline, doesn't take back an update already found.
+pub fn UpdateNotice.after(prev: UpdateNotice, next: bsparkle.UpdateState) -> UpdateNotice {
+    match next {
+        .Idle | .UpToDate { .. } => .Hidden
+        .Checking => prev.clone()
+        .Available { release } => .Available { version: release.version.clone() }
+        .Downloading { release, received, total } => .Downloading {
+            version: release.version.clone()
+            percent: if total > 0u64 { received * 100u64 / total } else { 0u64 }
+        }
+        .Verifying { release } => .Downloading { version: release.version.clone(), percent: 100u64 }
+        .ReadyToInstall { staged } => .Ready { version: staged.release.version.clone() }
+        .Installing { release } => .Installing { version: release.version.clone() }
+        .Failed { .. } => match prev {
+            .Downloading { version, .. } => .Failed { version: version.clone() }
+            .Installing { version } => .Failed { version: version.clone() }
+            _ => prev.clone()
+        }
+    }
+}
+
+pub fn UpdateNotice.label(n: UpdateNotice) -> Option<str> {
+    match n {
+        .Hidden => .None
+        .Available { version } => .Some("Update to ${version}  ⌘U")
+        .Downloading { percent, .. } => .Some("Updating… ${percent}%")
+        .Ready { .. } => .Some("Restart to update  ⌘U")
+        .Installing { .. } => .Some("Restarting…")
+        .Failed { .. } => .Some("Update failed  ⌘U")
+    }
+}
+
+/// Whether pressing the notice does anything.
+pub fn UpdateNotice.is_pressable(n: UpdateNotice) -> bool {
+    n is .Available { .. } || n is .Ready { .. } || n is .Failed { .. }
+}

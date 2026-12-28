@@ -27,6 +27,8 @@ pub enum LauncherMsg {
     ToggleAutoCheckUpdates
     CheckForUpdates
     DownloadUpdate
+    /// Downloads, installs or explains the update shown in the search bar.
+    PressUpdateNotice
     InstallUpdate
     RevealStagedUpdate
     SelectTheme(u64)
@@ -104,6 +106,8 @@ pub struct LauncherState {
     pub login_status: LoginItemStatus
     pub install_capability: bsparkle.InstallCapability
     pub update_state: bsparkle.UpdateState
+    pub update_notice: UpdateNotice
+    pub staged_update: Option<bsparkle.StagedUpdate>
     pub update_caption: str
     pub update_button_label: str
     pub app_version: str
@@ -163,6 +167,14 @@ priv fn format_update_ui(
 }
 
 pub fn LauncherState.set_update_state(mut state: LauncherState, move next: bsparkle.UpdateState) {
+    // A staged update that failed to install must be downloaded again.
+    if next is .Failed { .. } && state.update_state is .Installing { .. } { state.staged_update = .None }
+    if next is .ReadyToInstall { staged } { state.staged_update = .Some(staged.duplicate()) }
+    // A later check reports the downloaded version as merely available.
+    if next is .Available { release } && state.staged_update is .Some(staged) && staged.release.version == release.version {
+        next = .ReadyToInstall { staged: staged.duplicate() }
+    }
+    state.update_notice = UpdateNotice.after(state.update_notice, next)
     let (caption, btn) = format_update_ui(state.install_capability, next)
     state.update_caption = move caption
     state.update_button_label = move btn
@@ -211,6 +223,8 @@ pub fn LauncherState.new(
         login_status
         install_capability: .NotInAppBundle
         update_state: .Idle
+        update_notice: .Hidden
+        staged_update: .None
         update_caption: "Automatically check for new releases via bsparkle"
         update_button_label: "Check Now"
         app_version: ""
@@ -733,6 +747,16 @@ pub fn LauncherState.reduce(
         .CheckForUpdates => {
             state.set_update_state(.Checking)
             [.CheckForUpdates]
+        }
+        .PressUpdateNotice => {
+            if !(state.mode is .Search) { return [] }
+            match state.update_notice {
+                .Available { .. } => [.DownloadUpdate]
+                .Ready { .. } if state.install_capability.can_install() => [.InstallUpdate]
+                // Settings explains what went wrong, or why Heme can't replace itself.
+                .Ready { .. } | .Failed { .. } => state.reduce(.ToggleSettings, index, mut ranker, mut frecency, now_s)
+                _ => []
+            }
         }
         .DownloadUpdate => [.DownloadUpdate]
         .InstallUpdate => [.InstallUpdate]

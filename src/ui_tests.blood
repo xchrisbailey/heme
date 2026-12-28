@@ -716,3 +716,86 @@ test "theme art never swallows clicks on rows or the settings button" {
         assert app.state.mode is .Settings { .. }
     }
 }
+
+priv fn notice_release(version: str) -> bsparkle.ReleaseInfo {
+    bsparkle.ReleaseInfo {
+        version: version.clone()
+        build: version.clone()
+        pub_date: ""
+        min_macos: "15.0"
+        notes_markdown: ""
+        notes_url: ""
+        asset: bsparkle.TargetAsset {
+            url: "https://example.com/Heme.zip"
+            sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+            size: 100u64
+        }
+    }
+}
+
+priv fn notice_staged(version: str) -> bsparkle.UpdateState {
+    .ReadyToInstall {
+        staged: bsparkle.StagedUpdate {
+            release: notice_release(version)
+            stage_dir: "/tmp/stage"
+            staged_app_path: "/tmp/stage/extracted/Heme.app"
+            archive_path: "/tmp/stage/update.zip"
+        }
+    }
+}
+
+priv fn press_notice(mut app: LauncherApp) -> Vec<LauncherAction> {
+    app.state.reduce(.PressUpdateNotice, app.index, mut app.ranker, mut app.frecency, app.now_s)
+}
+
+test "update notice survives routine checks, downloads, restarts, and sends failures to Settings" {
+    let app = build_ui_test_app()
+    app.state.set_install_capability(.ReadyDirect)
+    assert press_notice(mut app).is_empty()
+
+    // A failed check with nothing found stays quiet.
+    app.state.set_update_state(.Checking)
+    app.state.set_update_state(.Failed { error: bsparkle.UpdateError.new(.Network, "offline") })
+    assert app.state.update_notice is .Hidden
+
+    // A found update stays through the next check, even an offline one.
+    app.state.set_update_state(.Available { release: notice_release("9.0.0") })
+    app.state.set_update_state(.Checking)
+    app.state.set_update_state(.Failed { error: bsparkle.UpdateError.new(.Network, "offline") })
+    assert app.state.update_notice == .Available { version: "9.0.0" }
+    let download = press_notice(mut app)
+    assert download.len() == 1u64 && download[0] is .DownloadUpdate
+
+    app.state.set_update_state(.Downloading { release: notice_release("9.0.0"), received: 50u64, total: 100u64 })
+    assert app.state.update_notice.label() == .Some("Updating… 50%")
+    assert press_notice(mut app).is_empty()
+
+    // A check after the download doesn't ask for the same version again.
+    app.state.set_update_state(notice_staged("9.0.0"))
+    app.state.set_update_state(.Checking)
+    app.state.set_update_state(.Available { release: notice_release("9.0.0") })
+    assert app.state.update_state is .ReadyToInstall { .. }
+    let install = press_notice(mut app)
+    assert install.len() == 1u64 && install[0] is .InstallUpdate
+
+    // A newer version replaces the downloaded one.
+    app.state.set_update_state(.Available { release: notice_release("9.0.1") })
+    assert app.state.update_notice == .Available { version: "9.0.1" }
+
+    // After a failed install, the update has to be downloaded again.
+    app.state.set_update_state(notice_staged("9.0.1"))
+    app.state.set_update_state(.Installing { release: notice_release("9.0.1") })
+    app.state.set_update_state(.Failed { error: bsparkle.UpdateError.new(.SwapFailed, "no") })
+    assert app.state.update_notice == .Failed { version: "9.0.1" }
+    let _ = press_notice(mut app)
+    assert app.state.mode is .Settings { .. }
+    app.state.set_update_state(.Available { release: notice_release("9.0.1") })
+    assert app.state.update_state is .Available { .. }
+
+    // Where Heme can't replace itself, Settings explains the next step.
+    let _ = app.state.reduce(.ToggleSettings, app.index, mut app.ranker, mut app.frecency, app.now_s)
+    app.state.set_install_capability(.Translocated)
+    app.state.set_update_state(notice_staged("9.0.1"))
+    let _ = press_notice(mut app)
+    assert app.state.mode is .Settings { .. }
+}
