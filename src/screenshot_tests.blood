@@ -15,6 +15,11 @@ pub fn shot(mut app: LauncherApp, height: f32, path: str) -> bool needs { ui.Win
     let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, height)
     w.invalidate()
     let _ = w.step_host_with(app, mut sh, draw_launcher)
+    if ext_form_top_focus_id(app.state) is .Some(id) {
+        w.input_with(mut app, ui.Input.Focus { id }, draw_launcher, on_launcher_msg)
+        w.invalidate()
+        let _ = w.step_host_with(app, mut sh, draw_launcher)
+    }
     let _ = sh.present_offscreen(mut w, .Paint, false)
     let ok = sh.screenshot(path)
     sh.close()
@@ -212,6 +217,76 @@ priv fn shot_list_app(theme: ui.tokens.Theme) -> LauncherApp {
     app
 }
 
+priv fn shot_form_field(
+    id: str,
+    label: str,
+    kind: ExtFieldKind,
+    value: Option<ExtFieldValue>,
+    required: bool,
+    error: str,
+    options: Vec<ExtOption>,
+) -> ExtField {
+    ExtField {
+        id: id.clone()
+        label: label.clone()
+        kind
+        value: value.clone()
+        placeholder: ""
+        error: error.clone()
+        required
+        options: options.clone()
+    }
+}
+
+priv fn shot_form_field_placeholder(
+    id: str,
+    label: str,
+    kind: ExtFieldKind,
+    placeholder: str,
+    required: bool,
+    error: str,
+) -> ExtField {
+    ExtField {
+        id: id.clone()
+        label: label.clone()
+        kind
+        value: Option<ExtFieldValue>.None
+        placeholder: placeholder.clone()
+        error: error.clone()
+        required
+        options: []
+    }
+}
+
+priv fn shot_form_app(theme: ui.tokens.Theme, select_open: bool) -> LauncherApp {
+    let rows = if select_open { 13u64 } else { 11u64 }
+    let app = shot_app(theme, rows)
+    let options: Vec<ExtOption> = [
+        ExtOption { value: "bug", title: "Bug" },
+        ExtOption { value: "feature", title: "Feature" },
+    ]
+    let fields: Vec<ExtField> = [
+        shot_form_field("title", "Title", .Text, Option<ExtFieldValue>.Some(.Text("Fix login redirect")), true, "", []),
+        shot_form_field("body", "Description", .Multiline, Option<ExtFieldValue>.Some(.Text("Steps to reproduce\nOpen Settings\nClick Save")), false, "", []),
+        shot_form_field_placeholder("labels", "Labels", .Text, "Add labels…", true, "This field is required"),
+        shot_form_field("token", "API token", .Password, Option<ExtFieldValue>.Some(.Text("hunter2-secret")), false, "", []),
+        shot_form_field("private", "Private", .Checkbox, Option<ExtFieldValue>.Some(.Checked(true)), false, "", []),
+        shot_form_field("kind", "Kind", .Select, Option<ExtFieldValue>.Some(.Text("feature")), true, "", options),
+    ]
+    let data: ExtViewData = .Form { id: "issue", fields, submit_title: "Save" }
+    shot_open(mut app, "New Issue", "/ext/demo", .Form, move data)
+    let opt = std.mem.take(mut app.state.ext_views.views[0u64].form)
+    let .Some(form) = opt else { return app }
+    if select_open {
+        form.state.focused = 5u64
+        form.open_select = .Some(ExtFormSelectMenu { field: 5u64, highlight: 1u64 })
+    } else {
+        form.state.focused = 0u64
+    }
+    app.state.ext_views.views[0u64].form = .Some(move form)
+    app
+}
+
 test "writes launcher screenshots when HEME_SHOTS is set" {
     provide { std.sys.SystemEnv, ui.WindowHost } {
         let dir = shot_dir()
@@ -229,6 +304,12 @@ test "writes launcher screenshots when HEME_SHOTS is set" {
         assert shot(mut list_light, compute_panel_height(list_light.state), shot_join(dir, "list-light.png"))
         let list_dark = shot_list_app(.Dark)
         assert shot(mut list_dark, compute_panel_height(list_dark.state), shot_join(dir, "list-dark.png"))
+        let form_light = shot_form_app(.Light, false)
+        assert shot(mut form_light, compute_panel_height(form_light.state), shot_join(dir, "form-light.png"))
+        let form_dark = shot_form_app(.Dark, false)
+        assert shot(mut form_dark, compute_panel_height(form_dark.state), shot_join(dir, "form-dark.png"))
+        let form_select = shot_form_app(.Dark, true)
+        assert shot(mut form_select, compute_panel_height(form_select.state), shot_join(dir, "form-select-dark.png"))
     }
 }
 
@@ -279,14 +360,16 @@ priv fn shot_extensions_app(theme: ui.tokens.Theme, empty: bool) -> LauncherApp 
         state: .Decoded { width: 64u32, height: 64u32, rgba }
         last_used: 1u64
     })
+    let loaded: Vec<ExtensionManifest> = [
+        shot_ext_loaded("lua-notes", "Lua Notes", "Search and open notes in your vault", .Symbol("note.text"), .Lua)
+        shot_ext_loaded("github-prs", "GitHub Pull Requests", "Review pull requests waiting on you", .File("/shots/icon.png"), .TypeScript)
+        shot_ext_loaded("build-watch", "Build Watch", "Show recent CI build results", .Symbol("hammer.fill"), .Exec)
+        shot_ext_loaded("weather", "Weather", "Forecast for the next few days", .Emoji("🌤️"), .Lua)
+        shot_ext_loaded("deployments", "Deployments", "Check production release status", .Symbol("shippingbox.fill"), .TypeScript)
+    ]
+    loaded.sort_by { a, b => compare_str_asc(a.id, b.id) }
     let scan = ExtensionScan {
-        loaded: [
-            shot_ext_loaded("lua-notes", "Lua Notes", "Search and open notes in your vault", .Symbol("note.text"), .Lua)
-            shot_ext_loaded("github-prs", "GitHub Pull Requests", "Review pull requests waiting on you", .File("/shots/icon.png"), .TypeScript)
-            shot_ext_loaded("build-watch", "Build Watch", "Show recent CI build results", .Symbol("hammer.fill"), .Exec)
-            shot_ext_loaded("weather", "Weather", "Forecast for the next few days", .Emoji("🌤️"), .Lua)
-            shot_ext_loaded("deployments", "Deployments", "Check production release status", .Symbol("shippingbox.fill"), .TypeScript)
-        ]
+        loaded
         failed: [ManifestError {
             id: "broken-ext"
             dir: "${root}/broken-ext"
@@ -299,7 +382,7 @@ priv fn shot_extensions_app(theme: ui.tokens.Theme, empty: bool) -> LauncherApp 
         store.set_enabled(m.id, m.dir, true)
     }
     let settings = ExtSettingsState.from_scan(scan, store, root)
-    settings.select_row(1u64)
+    settings.select_row(3u64)
     app.state.ext_settings = move settings
     app.state.mode = .ExtensionSettings
     app.state.visible = true

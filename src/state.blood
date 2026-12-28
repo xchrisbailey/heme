@@ -49,6 +49,8 @@ pub enum LauncherMsg {
     ExtSettingsTab { pub backward: bool }
     ReloadExtensions
     OpenExtensionsFolder
+    ExtForm { pub msg: ExtFormMsg }
+    ExtActionFailed { pub message: str, pub ext_id: str }
 }
 
 pub enum LauncherAction {
@@ -78,10 +80,14 @@ pub enum LauncherAction {
     SetExtensionEnabled { pub id: str, pub dir: str, pub on: bool }
     RescanExtensions
     OpenExtensionsFolder
+    FocusFormField { pub id: ui.Id }
+    PasteFormText { pub field: u64 }
 }
 
 pub struct LauncherState {
     pub visible: bool
+    pub app_active: bool
+    pub panel_on_screen: bool
     pub mode: Mode
     pub query: str
     pub results: Vec<RankedResult>
@@ -106,6 +112,7 @@ pub struct LauncherState {
     pub ext_noview_pending: Vec<ExtNoViewPending>
     pub ext_noview_failed: Option<ExtNoViewPending>
     pub ext_note: Option<ExtNotice>
+    pub deferred_ext_note: Option<ExtNotice>
     pub home: str
     pub ext_settings: ExtSettingsState
     pub ext_store: ExtensionStore
@@ -177,6 +184,8 @@ pub fn LauncherState.new(
     let cap = cfg.max_results
     LauncherState {
         visible: false
+        app_active: true
+        panel_on_screen: false
         mode: .Search
         query: ""
         results: Vec.with_capacity(cap)
@@ -201,6 +210,7 @@ pub fn LauncherState.new(
         ext_noview_pending: []
         ext_noview_failed: .None
         ext_note: .None
+        deferred_ext_note: .None
         home: ""
         ext_settings: ExtSettingsState.empty("")
         ext_store: ExtensionStore.new()
@@ -229,6 +239,9 @@ pub fn compute_panel_height(state: LauncherState) -> f32 {
             return SETTINGS_H_PT
         }
         let rows = state.config.max_results
+        if state.ext_views.views.len() > 0u64 && state.ext_views.views[state.ext_views.views.len() - 1u64].body is .Some(.Form { .. }) {
+            return ext_form_panel_height(rows)
+        }
         return SEARCH_BAR_H_PT + 1.0 + 8.0 + rows.to_f32() * ROW_H_PT + 8.0 + 1.0 + FOOTER_H_PT
     }
     let note_h = if state.ext_note is .Some(_) { EXT_NOTE_H_PT } else { 0.0 }
@@ -297,8 +310,29 @@ pub fn LauncherState.on_summon(
     frecency: FrecencyStore,
     now_s: u64,
 ) -> Vec<LauncherAction> {
+    if hidden_changed_form(state) {
+        state.visible = true
+        state.app_active = true
+        state.prev_app_pid = prev_pid
+        state.system_is_dark = system_dark
+        state.effective_theme = resolve_theme(state.config.theme, system_dark)
+        state.running_bundle_ids = move running
+        state.rerank(index, mut ranker, frecency, now_s)
+        let acts: Vec<LauncherAction> = [
+            .UpdateTheme { theme: state.effective_theme }
+            .ResizePanel { height_pt: compute_panel_height(state) }
+            .ShowPanel
+        ]
+        match top_focus_target(state) {
+            .Some(id) => acts.push(.FocusFormField { id })
+            .None => ()
+        }
+        return move acts
+    }
     state.clear_extension_on_hide()
+    let deferred = std.mem.take(mut state.deferred_ext_note)
     state.visible = true
+    state.app_active = true
     state.mode = .Search
     state.query = ""
     state.selected = 0u64
@@ -307,6 +341,10 @@ pub fn LauncherState.on_summon(
     state.effective_theme = resolve_theme(state.config.theme, system_dark)
     state.running_bundle_ids = move running
     state.rerank(index, mut ranker, frecency, now_s)
+    match deferred {
+        .Some(note) => state.ext_note = .Some(note)
+        .None => ()
+    }
     [
         .UpdateTheme { theme: state.effective_theme }
         .ResizePanel { height_pt: compute_panel_height(state) }
@@ -327,6 +365,7 @@ pub fn LauncherState.on_summon_settings(
 ) -> Vec<LauncherAction> {
     state.clear_extension_on_hide()
     state.visible = true
+    state.app_active = true
     state.mode = .Settings { recording_hotkey: false, status_note: .None }
     state.query = ""
     state.selected = 0u64
@@ -343,12 +382,16 @@ pub fn LauncherState.on_summon_settings(
 }
 
 pub fn LauncherState.on_blur(mut state: LauncherState) -> Vec<LauncherAction> {
+    state.app_active = false
     if !state.visible {
         return []
     }
     state.visible = false
     if state.mode is .Settings { .. } {
         state.mode = .Settings { recording_hotkey: false, status_note: .None }
+    }
+    if hidden_changed_form(state) {
+        return [.HidePanel { restore_pid: 0 }]
     }
     state.clear_extension_on_hide()
     [.HidePanel { restore_pid: 0 }]
@@ -490,7 +533,7 @@ pub fn LauncherState.reduce(
     mut frecency: FrecencyStore,
     now_s: u64,
 ) -> Vec<LauncherAction> {
-    if !(msg is .ExtReplied { .. } || msg is .ExtFailed { .. } || msg is .ExtSpinnerDue { .. } || msg is .ExtToastExpired { .. }) {
+    if !(msg is .ExtReplied { .. } || msg is .ExtFailed { .. } || msg is .ExtSpinnerDue { .. } || msg is .ExtToastExpired { .. } || msg is .ExtActionFailed { .. }) {
         state.clear_active_toast()
     }
     match move msg {
@@ -717,11 +760,16 @@ pub fn LauncherState.reduce(
         }
         .ExtSpinnerDue { token } => state.reduce_ext_spinner_due(token)
         .ExtToastExpired { token, seq } => state.reduce_ext_toast_expired(token, seq)
+        .ExtForm { msg: form_msg } => state.reduce_ext_form(form_msg)
+        .ExtActionFailed { message, ext_id } => state.reduce_ext_action_failed(message, ext_id)
         .Dismiss => {
             if !state.visible {
                 return []
             }
             state.visible = false
+            if hidden_changed_form(state) {
+                return [.HidePanel { restore_pid: state.prev_app_pid }]
+            }
             state.clear_extension_on_hide()
             [.HidePanel { restore_pid: state.prev_app_pid }]
         }

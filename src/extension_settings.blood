@@ -2,9 +2,10 @@ namespace heme
 
 pub const EXT_SETTINGS_TRUST: str = "Extensions run with full access to your files and apps. Turn on only ones you trust."
 pub const EXT_SETTINGS_CHANGED_NOTICE: str = "Extension changed. ⌘R to reload"
+pub const EXT_SETTINGS_CHANGED_FORM_NOTICE: str = "Extension changed. ⌘R to reload and clear this form"
 pub const EXT_SETTINGS_UNAVAILABLE_MSG: str = "This extension is no longer available"
-pub const EXT_SETTINGS_ROW_H_PT: f32 = 56.0
-pub const EXT_SETTINGS_VISIBLE_ROWS: u64 = 5u64
+pub const EXT_SETTINGS_ROW_H_PT: f32 = 52.0
+pub const EXT_SETTINGS_VISIBLE_ROWS: u64 = 6u64
 pub const EXT_FINGERPRINT_MAX_FILES: u64 = 2048u64
 
 pub fn ext_runtime_label(runtime: RuntimeKind) -> str {
@@ -562,7 +563,7 @@ pub fn LauncherState.clear_extension_note(mut state: LauncherState) {
     state.ext_settings.note = ""
 }
 
-pub fn LauncherState.set_extension_view_state(
+priv fn LauncherState.set_extension_view_fields(
     mut state: LauncherState,
     ext_id: str,
     notice: str,
@@ -576,9 +577,33 @@ pub fn LauncherState.set_extension_view_state(
     }
 }
 
+pub fn LauncherState.reset_extension_view_state(mut state: LauncherState, ext_id: str) {
+    state.set_extension_view_fields(ext_id, "", false)
+}
+
+pub fn LauncherState.apply_extension_view_notice(
+    mut state: LauncherState,
+    ext_id: str,
+    kind: ExtViewNoticeKind,
+) {
+    match kind {
+        .Changed => {
+            for i in 0..state.ext_views.views.len() {
+                if state.ext_views.views[i].ext_id == ext_id {
+                    let is_form = state.ext_views.views[i].body is .Some(.Form { .. })
+                    let text = if is_form { EXT_SETTINGS_CHANGED_FORM_NOTICE.clone() } else { EXT_SETTINGS_CHANGED_NOTICE.clone() }
+                    state.ext_views.views[i].notice = text
+                    state.ext_views.views[i].unavailable = false
+                }
+            }
+        }
+        .Unavailable => state.set_extension_view_fields(ext_id, "", true)
+    }
+}
+
 pub fn LauncherState.revert_extension_toggle(mut state: LauncherState, id: str, on: bool) {
     if state.ext_settings.set_enabled(id, on) && on {
-        state.set_extension_view_state(id, "", false)
+        state.reset_extension_view_state(id)
     }
 }
 
@@ -595,7 +620,7 @@ pub fn LauncherState.reduce_ext_settings_toggle(
     if !state.ext_settings.set_enabled(row_id, new_on) { return [] }
     state.ext_settings.tab_stop = 0u64
     state.clear_extension_note()
-    state.set_extension_view_state(row_id, "", !new_on)
+    if new_on { state.reset_extension_view_state(row_id) } else { state.apply_extension_view_notice(row_id, .Unavailable) }
     [.SetExtensionEnabled { id: row_id, dir: row_dir, on: new_on }]
 }
 
@@ -632,9 +657,6 @@ pub fn LauncherState.reduce_ext_settings_open_log(
 pub fn LauncherState.apply_reload_plan(mut state: LauncherState, plan: ReloadPlan) {
     for i in 0..plan.view_notices.len() {
         let notice = plan.view_notices[i]
-        match notice.kind {
-            .Changed => state.set_extension_view_state(notice.ext_id, EXT_SETTINGS_CHANGED_NOTICE, false)
-            .Unavailable => state.set_extension_view_state(notice.ext_id, "", true)
-        }
+        state.apply_extension_view_notice(notice.ext_id, notice.kind)
     }
 }

@@ -42,6 +42,7 @@ pub shareable extern service HemeMacSys {
     fn pipe_drain(rd_fd: i32) = "heme_mac_pipe_drain"
     fn pipe_close(fd: i32) = "heme_mac_pipe_close"
     fn decode_image(path: [u8], mut out_rgba: [u8]) -> u64 = "heme_mac_decode_image"
+    fn secure_input(on: i32) = "heme_mac_secure_input"
 }
 
 @derive(Copy, Eq)
@@ -145,6 +146,7 @@ pub shareable service MacPlatform {
     fn pipe_drain(rd_fd: i32)
     fn pipe_close(fd: i32)
     fn decode_image(path: str) -> Option<DecodedImage>
+    fn secure_input(on: bool)
 }
 
 priv fn decode_slice_opt(buf: [u8], off: u32, len: u32) -> Option<str> {
@@ -302,6 +304,9 @@ pub layer MacPlatformLive: MacPlatform needs { HemeMacSys } {
     fn pipe_close(fd: i32) {
         HemeMacSys.pipe_close(fd)
     }
+    fn secure_input(on: bool) {
+        HemeMacSys.secure_input(if on { 1 } else { 0 })
+    }
     fn decode_image(path: str) -> Option<DecodedImage> {
         let pb = std.bytes.of_str(path)
         let buf: Vec<u8> = Vec.filled(64u64 * 64u64 * 4u64, 0u8)
@@ -338,9 +343,16 @@ pub struct FakePlatformConfig {
     pub login_status: LoginItemStatus = .Disabled
     pub app_version: str = ""
     pub decoded_images: Vec<FakeDecodedImage> = []
+    pub secure_input_log: u64 = 0u64
 }
 
-pub layer MacPlatformFake(cfg: FakePlatformConfig): MacPlatform {
+@derive(Copy)
+pub struct FakeSecureInputLog {
+    pub on: u64
+    pub off: u64
+}
+
+pub layer MacPlatformFake(move cfg: FakePlatformConfig): MacPlatform {
     fn frontmost_pid() -> i32 { cfg.frontmost }
     fn system_is_dark() -> bool { cfg.dark }
     fn bundle_meta(path: str) -> Option<BundleMeta> {
@@ -378,6 +390,17 @@ pub layer MacPlatformFake(cfg: FakePlatformConfig): MacPlatform {
     fn pipe_notify(_wr_fd: i32) {}
     fn pipe_drain(_rd_fd: i32) {}
     fn pipe_close(_fd: i32) {}
+    fn secure_input(on: bool) {
+        if cfg.secure_input_log != 0u64 {
+            std.hot.with_box_mut<FakeSecureInputLog, ()>(cfg.secure_input_log, |mut log| {
+                if on {
+                    log.on = log.on + 1u64
+                } else {
+                    log.off = log.off + 1u64
+                }
+            })
+        }
+    }
     fn decode_image(path: str) -> Option<DecodedImage> {
         for entry in cfg.decoded_images {
             if entry.path == path {

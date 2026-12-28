@@ -238,6 +238,7 @@ pub fn draw_extensions_settings_row(
     }) { mut v =>
         let action_id = v.scope_id().child("action")
         let action_st = v.style(ui.Style {
+            font: ui.Font.sized(0.0, 0u8)
             bg: .Some(ui.Color.clear())
             hover_bg: .Some(pal.row_hover_bg)
             radius: 10.0
@@ -309,8 +310,8 @@ pub fn draw_extension_settings_mode(
     v.col("xs_body", ui.Box {
         w: .Fill
         h: .Fill
-        gap: 8.0
-        pad: ui.Insets.xy(12.0, 10.0)
+        gap: 6.0
+        pad: ui.Insets.xy(12.0, 8.0)
     }) { mut v =>
         v.text_box("xs_trust", EXT_SETTINGS_TRUST, .Fill, .Hug, styles.trust)
         let n = app.state.ext_settings.rows.len()

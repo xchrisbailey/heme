@@ -508,6 +508,64 @@ pub fn draw_ext_failure(
     }
 }
 
+pub fn ext_footer_has_failure(view: ExtensionView) -> bool {
+    (view.status is .Failed) && (view.body is .Some(_))
+}
+
+pub fn draw_ext_failure_footer(message: str, pal: HemePalette, theme: ui.tokens.Theme, mut v: ui.View<LauncherMsg>) {
+    let err_st = v.style(ui.Style {
+        color: .Some(ext_tone_color(.Error, pal))
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        text_trim: .Cap
+    })
+    v.text_box("footer_error", message, .Fill, .Hug, err_st)
+    v.describe_live_polite()
+    ui.kit.button(
+        mut v,
+        "retry_btn",
+        "Retry ⌘R",
+        ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+        theme,
+        .Retry,
+    )
+    ui.kit.button(
+        mut v,
+        "log_btn",
+        "Open Log",
+        ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
+        theme,
+        .OpenLog,
+    )
+}
+
+pub fn draw_ext_footer_status(
+    view: ExtensionView,
+    pal: HemePalette,
+    styles: HemeListStyles,
+    mut v: ui.View<LauncherMsg>,
+) {
+    let truncated = match view.body {
+        .Some(.List { truncated, .. }) => truncated
+        _ => false
+    }
+    if truncated {
+        v.text("trunc", "Showing the first 5,000 items", styles.footer_hint)
+    }
+    if view.toast is .Some(t) {
+        let toast_st = v.style(ui.Style {
+            color: .Some(ext_tone_color(t.tone, pal))
+            font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, ui.TextAlign.Right)
+            text_trim: .Cap
+        })
+        v.text_box("toast", t.message, .Fill, .Hug, toast_st)
+        v.describe_live_polite()
+    }
+    let loading_with_body = (view.status is .Loading) && (view.body is .Some(_))
+    if loading_with_body && view.show_spinner {
+        ui.kit.spinner(mut v, "ext_prog", 14.0, pal.accent)
+    }
+}
+
 pub fn draw_ext_loading(pal: HemePalette, styles: HemeListStyles, inner_h: f32, mut v: ui.View<LauncherMsg>) {
     v.row("ext_loading", ui.Box {
         w: .Fill
@@ -521,6 +579,18 @@ pub fn draw_ext_loading(pal: HemePalette, styles: HemeListStyles, inner_h: f32, 
     }
 }
 
+pub fn draw_ext_footer_notice(view: ExtensionView, pal: HemePalette, mut v: ui.View<LauncherMsg>) -> bool {
+    if view.notice.is_empty() { return false }
+    let notice_st = v.style(ui.Style {
+        color: .Some(pal.text_match)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        text_trim: .Cap
+    })
+    v.text_box("view_notice", view.notice, .Fill, .Hug, notice_st)
+    v.describe_live_polite()
+    true
+}
+
 pub fn draw_ext_footer(
     app: LauncherApp,
     view: ExtensionView,
@@ -530,39 +600,13 @@ pub fn draw_ext_footer(
     mut v: ui.View<LauncherMsg>,
 ) {
     v.row("footer", heme_footer_box()) { mut v =>
-        if view.status is .Failed { message, .. } && (view.body is .Some(_)) {
-            let err_st = v.style(ui.Style {
-                color: .Some(ext_tone_color(.Error, pal))
-                font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
-                text_trim: .Cap
-            })
-            v.text_box("footer_error", message, .Fill, .Hug, err_st)
-            v.describe_live_polite()
-            ui.kit.button(
-                mut v,
-                "retry_btn",
-                "Retry ⌘R",
-                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
-                theme,
-                .Retry,
-            )
-            ui.kit.button(
-                mut v,
-                "log_btn",
-                "Open Log",
-                ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
-                theme,
-                .OpenLog,
-            )
+        if ext_footer_has_failure(view) {
+            match view.status {
+                .Failed { message, .. } => draw_ext_failure_footer(message, pal, theme, mut v),
+                _ => ()
+            }
         } else {
-            if !view.notice.is_empty() {
-                let notice_st = v.style(ui.Style {
-                    color: .Some(pal.text_match)
-                    font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
-                    text_trim: .Cap
-                })
-                v.text_box("view_notice", view.notice, .Fill, .Hug, notice_st)
-                v.describe_live_polite()
+            if draw_ext_footer_notice(view, pal, mut v) {
             } else if view.view_kind is .Detail {
                 if view.row_hints.len() > 0u64 {
                     v.text("hints", view.row_hints[0u64], styles.footer_hint)
@@ -590,26 +634,7 @@ pub fn draw_ext_footer(
                 justify: .End
                 gap: 10.0
             }, |mut v| {
-                let truncated = match view.body {
-                    .Some(.List { truncated, .. }) => truncated
-                    _ => false
-                }
-                if truncated {
-                    v.text("trunc", "Showing the first 5,000 items", styles.footer_hint)
-                }
-                if view.toast is .Some(t) {
-                    let toast_st = v.style(ui.Style {
-                        color: .Some(ext_tone_color(t.tone, pal))
-                        font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, ui.TextAlign.Right)
-                        text_trim: .Cap
-                    })
-                    v.text_box("toast", t.message, .Fill, .Hug, toast_st)
-                    v.describe_live_polite()
-                }
-                let loading_with_body = (view.status is .Loading) && (view.body is .Some(_))
-                if loading_with_body && view.show_spinner {
-                    ui.kit.spinner(mut v, "ext_prog", 14.0, pal.accent)
-                }
+                draw_ext_footer_status(view, pal, styles, mut v)
             })
         }
     }
@@ -623,6 +648,10 @@ pub fn draw_extension_mode(app: LauncherApp, pal: HemePalette, mut v: ui.View<La
     let ix = n - 1u64
     let view = app.state.ext_views.views[ix]
     let theme = app.state.effective_theme
+    if view.body is .Some(.Form { .. }) && view.form is .Some(_) {
+        draw_extension_form(app, view, pal, mut v)
+        return
+    }
     let is_detail = view.view_kind is .Detail
     if is_detail {
         attach_detail_shortcuts(mut v)

@@ -755,21 +755,21 @@ test "extensions settings scrolls with thirty extensions by keyboard, wheel and 
     let outline = ui.OutlineText {}
     let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
     assert xst_realized(w, xst_row(0u64))
-    assert xst_realized(w, xst_row(4u64))
-    assert !xst_realized(w, xst_row(5u64))
+    assert xst_realized(w, xst_row(5u64))
+    assert !xst_realized(w, xst_row(6u64))
     assert next_undecoded_image(app) is .Some("/cfg/extensions/ext-0/icon.png")
-    // Five downs move the window by one row.
-    for _ in 0..5u64 {
+    // Six downs move the window by one row.
+    for _ in 0..6u64 {
         let _ = xst_reduce(mut app, .MoveNext)
     }
-    assert app.state.ext_settings.selected == 5u64
+    assert app.state.ext_settings.selected == 6u64
     assert app.state.ext_settings.first_visible == 1u64
     w.invalidate()
     let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
     assert !xst_realized(w, xst_row(0u64))
     assert xst_realized(w, xst_row(1u64))
-    assert xst_realized(w, xst_row(5u64))
-    assert !xst_realized(w, xst_row(6u64))
+    assert xst_realized(w, xst_row(6u64))
+    assert !xst_realized(w, xst_row(7u64))
     assert next_undecoded_image(app) is .Some("/cfg/extensions/ext-1/icon.png")
     // Wheel scrolls the list and clamps selection into view.
     let list = ui.key("root").child("xs_body").child("xs_list")
@@ -781,7 +781,7 @@ test "extensions settings scrolls with thirty extensions by keyboard, wheel and 
         on_launcher_msg,
     )
     assert app.state.ext_settings.first_visible == 2u64
-    assert app.state.ext_settings.selected == 5u64
+    assert app.state.ext_settings.selected == 6u64
     w.input_with(
         mut app,
         ui.Input.Wheel { x: rect.x + rect.w * 0.5, y: rect.y + rect.h * 0.5, dy: -60.0 },
@@ -790,20 +790,18 @@ test "extensions settings scrolls with thirty extensions by keyboard, wheel and 
     )
     assert app.state.ext_settings.first_visible == 1u64
     // Wrap around to the last row and page to the end.
-    for _ in 0..26u64 {
+    for _ in 0..24u64 {
         let _ = xst_reduce(mut app, .MoveNext)
     }
-    assert app.state.ext_settings.selected == 1u64
-    let _ = xst_reduce(mut app, .MovePrev)
     assert app.state.ext_settings.selected == 0u64
     let _ = xst_reduce(mut app, .MovePrev)
     assert app.state.ext_settings.selected == 29u64
-    assert app.state.ext_settings.first_visible == 25u64
+    assert app.state.ext_settings.first_visible == 24u64
     w.invalidate()
     let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
     assert xst_realized(w, xst_row(29u64))
-    assert !xst_realized(w, xst_row(24u64))
-    assert next_undecoded_image(app) is .Some("/cfg/extensions/ext-25/icon.png")
+    assert !xst_realized(w, xst_row(23u64))
+    assert next_undecoded_image(app) is .Some("/cfg/extensions/ext-24/icon.png")
 }
 
 test "changed extension keeps open view readable and offers reload with Cmd+R" {
@@ -2050,4 +2048,134 @@ test "config settings changes stop only the changed extension and unrelated save
             ()
         })
     }
+}
+
+priv fn xst_form_fields() -> Vec<ExtField> {
+    let fields: Vec<ExtField> = [ExtField {
+        id: "name"
+        label: "Name"
+        kind: .Text
+        value: Option<ExtFieldValue>.None
+        placeholder: "Type a name"
+        error: ""
+        required: true
+        options: []
+    }]
+    move fields
+}
+
+priv fn xst_open_form(mut app: LauncherApp, ext_id: str) -> u64 {
+    let ident = ExtViewIdentity {
+        ext_id: ext_id.clone()
+        command_id: "search"
+        title: "Form ${ext_id}"
+        ext_dir: "/cfg/extensions/${ext_id}"
+    }
+    let acts = app.state.start_extension_command(ident, .Form, .Heme, "")
+    let token = xst_token(acts)
+    let fields = xst_form_fields()
+    let reply = ExtReply {
+        view: .Some(.Form { id: "form-1", fields, submit_title: "Create" })
+        effects: []
+    }
+    let _ = xst_reduce(mut app, .ExtReplied { token, reply })
+    token
+}
+
+test "form pages show the changed notice and reload clears typed values" {
+    let scan = xst_scan([xst_manifest("alpha", "Alpha", .Lua)], [])
+    let store = xst_store_enabled(["alpha"])
+    let app = xst_app(scan, store, "/cfg/extensions")
+    let _ = xst_open_form(mut app, "alpha")
+    let view = app.state.ext_views.views[0u64]
+    assert view.body is .Some(.Form { .. })
+    assert view.form is .Some { .. }
+    let .Some(form) = std.mem.take(mut app.state.ext_views.views[0u64].form) else { assert false; return }
+    form.state.fields[0u64].value = ExtFieldValue.Text("typed")
+    app.state.ext_views.views[0u64].form = .Some(move form)
+    let old = xst_snapshot([xst_entry("alpha", false, "1")])
+    let new = xst_snapshot([xst_entry("alpha", false, "2")])
+    let store2 = xst_store_enabled(["alpha"])
+    let plan = plan_extension_reload(old, new, store2, ["alpha"])
+    app.state.apply_reload_plan(plan)
+    assert app.state.ext_views.views[0u64].notice == EXT_SETTINGS_CHANGED_FORM_NOTICE
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let footer = ui.key("root").child("ext_form").child("footer")
+    assert xst_realized(w, footer.child("view_notice"))
+    assert xst_text(w, footer.child("view_notice")) == "Extension changed. ⌘R to reload and clear this form"
+    assert !xst_realized(w, footer.child("hints"))
+    let acts = xst_reduce(mut app, .Retry)
+    let opens = 0u64
+    for act in acts {
+        match act {
+            .SendExtRequest { req, .. } => match req {
+                .Open { .. } => opens = opens + 1u64
+                .Submit { .. } => assert false
+                _ => assert false
+            }
+            .ResizePanel { .. } => ()
+            _ => ()
+        }
+    }
+    assert opens == 1u64
+    assert app.state.ext_views.views[0u64].form is .None
+    assert app.state.ext_views.views[0u64].notice == ""
+}
+
+test "top focus target focuses the selected extension switch or nothing when empty" {
+    let scan = xst_scan([xst_manifest("alpha", "Alpha", .Lua), xst_manifest("beta", "Beta", .Lua)], [])
+    let app = xst_app(scan, xst_store_enabled(["alpha"]), "/cfg/extensions")
+    let _ = xst_open_page(mut app)
+    assert top_focus_target(app.state) == .Some(ext_settings_row_action_id(0u64))
+    let _ = xst_reduce(mut app, .MoveNext)
+    assert top_focus_target(app.state) == .Some(ext_settings_row_action_id(1u64))
+    let empty = xst_app(xst_scan([], []), ExtensionStore.new(), "/cfg/extensions")
+    let _ = xst_open_page(mut empty)
+    assert top_focus_target(empty.state) is .None
+}
+
+test "kept changed form survives blur, restores on summon, and clears when Settings or Extensions opens" {
+    let scan = xst_scan([xst_manifest("alpha", "Alpha", .Lua)], [])
+    let app = xst_app(scan, xst_store_enabled(["alpha"]), "/cfg/extensions")
+    let _ = xst_open_form(mut app, "alpha")
+    let .Some(form) = std.mem.take(mut app.state.ext_views.views[0u64].form) else { assert false; return }
+    form.state.fields[0u64].value = ExtFieldValue.Text("dirty")
+    app.state.ext_views.views[0u64].form = .Some(move form)
+    let blur = app.state.on_blur()
+    assert blur.len() == 1u64 && blur[0u64] is .HidePanel { restore_pid: 0 }
+    assert !app.state.visible
+    assert hidden_changed_form(app.state)
+    assert top_focus_target(app.state) is .Some { .. }
+    // Plain summon restores the changed form, not the Extensions page state.
+    let running: Set<str> = Set.new()
+    let _ = app.state.on_summon(11, true, move running, app.index, mut app.ranker, app.frecency, app.now_s)
+    assert app.state.mode is .Extension
+    assert app.state.ext_views.views.len() == 1u64
+    assert top_focus_target(app.state) is .Some { .. }
+    // Hide again, then opening Settings over the kept form clears it as before.
+    let _ = app.state.on_blur()
+    assert hidden_changed_form(app.state)
+    let running2: Set<str> = Set.new()
+    let _ = app.state.on_summon_settings(12, true, move running2, app.index, mut app.ranker, app.frecency, app.now_s)
+    assert app.state.mode is .Settings { .. }
+    assert app.state.ext_views.views.is_empty()
+    let _ = xst_reduce(mut app, .OpenExtensionSettings)
+    assert app.state.mode is .ExtensionSettings
+    assert app.state.ext_views.views.is_empty()
+    // Opening Settings from a visible dirty form also clears it.
+    let app2 = xst_app(xst_scan([xst_manifest("alpha", "Alpha", .Lua)], []), xst_store_enabled(["alpha"]), "/cfg/extensions")
+    let _ = xst_open_form(mut app2, "alpha")
+    let .Some(form2) = std.mem.take(mut app2.state.ext_views.views[0u64].form) else { assert false; return }
+    form2.state.fields[0u64].value = ExtFieldValue.Text("dirty")
+    app2.state.ext_views.views[0u64].form = .Some(move form2)
+    let _ = xst_reduce(mut app2, .ToggleSettings)
+    assert app2.state.mode is .Settings { .. }
+    assert app2.state.ext_views.views.is_empty()
+    let _ = xst_reduce(mut app2, .OpenExtensionSettings)
+    assert app2.state.mode is .ExtensionSettings
+    assert app2.state.ext_views.views.is_empty()
 }

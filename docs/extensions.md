@@ -52,7 +52,7 @@ end
 ```
 <!-- first-lua-extension:lua:end -->
 
-Turn the extension on in Settings, then search for `Say Hello` and press Enter. <!-- TODO settings --> Typing after the command is open filters its items; press Enter on one to copy the greeting. To get every change of the search text in a `query` function instead, set `filter = "extension"` on the command.
+Turn the extension on in Settings (⌘,) by choosing the Extensions row and switching Hello on, then search for `Say Hello` and press Enter. Typing after the command is open filters its items; press Enter on one to copy the greeting. To get every change of the search text in a `query` function instead, set `filter = "extension"` on the command.
 
 ## Manifest
 
@@ -94,6 +94,8 @@ Every reply is an object with an optional `view` and optional `effects` (an arra
 - **Detail**: `type = "detail"`, `markdown` (required), optional `metadata` (`label`/`value` pairs) and `actions`.
 - **Form**: `type = "form"`, `id`, `fields` and `submit_title` (all required). Each field has `id`, `label` and `type`: `text`, `multiline`, `password`, `checkbox` or `select`. Optional fields are `value`, `placeholder`, `required` and `error`. A `select` needs a non-empty `options` list of `{value, title}` objects with unique values, and its `value` must be one of them. Checkbox values are booleans; other values are strings. Field ids must be unique. Submitting sends the field values as an object keyed by field id.
 
+In a multiline field, a click focuses it but does not move the caret; use the keyboard for that. Password fields have no undo. If Heme is hidden while a form has unsent changes, it keeps them and shows the form again the next time it opens.
+
 An action has `id`, `title` and optional `effects`. Without `effects`, Heme sends an `action` request back to the extension with the command, action and selected item. With `effects`, Heme runs them itself. Action ids must be unique in their list.
 
 Effects have a `type`:
@@ -120,7 +122,7 @@ api_url = "https://api.github.com"
 
 Heme passes that table to the extension as the `settings` object in `initialize`; a missing table is `{}`. TOML strings, numbers, booleans, arrays and tables become JSON values. For example, the TypeScript example reads `api_url` from `[extensions.typescript-github]`; Lua reads `heme.settings`.
 
-Edit these values in `config.toml`; Heme's Settings page only turns extensions on and off. A new extension stays off until it is switched on once. <!-- TODO settings -->
+Edit these values in `config.toml`; Heme's Settings page only turns extensions on and off. A new extension stays off until it is switched on once. In Settings > Extensions, each switch turns that folder's extension on or off; the buttons are Open Extensions Folder, Open Log and Reload. Saved code and settings changes are picked up automatically or with Reload: the extension's next process uses the new code or settings, an open view offers ⌘R (on a form, ⌘R also clears typed values), and a running action or submit finishes on the old process first. Settings changes apply when the extension next starts, not to a running process. Do not have an extension write into its own folder: Heme treats that as a code change; use `data_dir` or `cache_dir` instead.
 
 ## Folders
 

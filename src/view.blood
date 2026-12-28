@@ -393,14 +393,16 @@ priv fn draw_settings_mode(
                 v.text("login_t", "Launch at Login", label_style)
                 v.text("login_s", login_status_caption(app.state.login_status), sub_style)
             }
-            ui.kit.switch(
-                mut v,
-                "login_sw",
-                "Launch at Login",
-                app.state.config.launch_at_login,
-                .ToggleLoginItem,
-                theme,
-            )
+            v.col("login_sw_wrap", ui.Box { w: .Fixed { pt: 76.0 }, h: .Hug }, |mut v| {
+                ui.kit.switch(
+                    mut v,
+                    "login_sw",
+                    "Launch at Login",
+                    app.state.config.launch_at_login,
+                    .ToggleLoginItem,
+                    theme,
+                )
+            })
         }
 
         // Menu Bar Icon row
@@ -414,14 +416,16 @@ priv fn draw_settings_mode(
                 v.text("menubar_t", "Menu Bar Icon", label_style)
                 v.text("menubar_s", "Show Heme icon in the macOS menu bar", sub_style)
             }
-            ui.kit.switch(
-                mut v,
-                "menubar_sw",
-                "Menu Bar Icon",
-                app.state.config.show_menu_bar_icon,
-                .ToggleMenuBarIcon,
-                theme,
-            )
+            v.col("menubar_sw_wrap", ui.Box { w: .Fixed { pt: 76.0 }, h: .Hug }, |mut v| {
+                ui.kit.switch(
+                    mut v,
+                    "menubar_sw",
+                    "Menu Bar Icon",
+                    app.state.config.show_menu_bar_icon,
+                    .ToggleMenuBarIcon,
+                    theme,
+                )
+            })
         }
 
         // Automatic Updates row
@@ -449,14 +453,16 @@ priv fn draw_settings_mode(
                 } else {
                     v.text("upd_busy", app.state.update_button_label, sub_style)
                 }
-                ui.kit.switch(
-                    mut v,
-                    "upd_sw",
-                    "Automatic Updates",
-                    app.state.config.auto_check_updates,
-                    .ToggleAutoCheckUpdates,
-                    theme,
-                )
+                v.col("upd_sw_wrap", ui.Box { w: .Fixed { pt: 76.0 }, h: .Hug }, |mut v| {
+                    ui.kit.switch(
+                        mut v,
+                        "upd_sw",
+                        "Automatic Updates",
+                        app.state.config.auto_check_updates,
+                        .ToggleAutoCheckUpdates,
+                        theme,
+                    )
+                })
             }
         }
 
@@ -569,6 +575,10 @@ pub fn on_launcher_msg(
     for act in move actions {
         if act is .FocusSearch {
             cmds.focus(search_field_id())
+        }
+        if act is .FocusFormField { id } {
+            cmds.focus(id)
+            ext_form_clear_focus_dirty(mut app.state)
         }
         app.pending_actions.push(move act)
     }
