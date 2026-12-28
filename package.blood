@@ -15,6 +15,7 @@ Package {
             caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
             allow_ffi: true
         }
+        Dep { name: "lua", source: .Blood }
     ]
     grants: [
         Grant { via: ["bsparkle", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
