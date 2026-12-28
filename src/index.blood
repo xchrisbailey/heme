@@ -11,6 +11,11 @@ pub enum EntryKind {
         pub bundle_id: str
         pub mtime_ns: i64
     }
+    Command {
+        pub ext_id: str
+        pub command_id: str
+        pub icon: ExtIcon
+    }
 }
 
 pub struct AppEntry {
@@ -255,12 +260,14 @@ priv fn scan_dir(
 pub fn AppEntry.app_path(entry: AppEntry) -> Option<str> {
     match entry.kind {
         .App { path, .. } => .Some(path.clone())
+        .Command { .. } => .None
     }
 }
 
 pub fn AppEntry.app_mtime_ns(entry: AppEntry) -> Option<i64> {
     match entry.kind {
         .App { mtime_ns, .. } => .Some(mtime_ns)
+        .Command { .. } => .None
     }
 }
 

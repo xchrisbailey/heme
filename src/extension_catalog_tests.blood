@@ -1,0 +1,444 @@
+namespace heme
+
+priv fn test_command(id: str, title: str, keyword: str, icon: ExtIcon) -> CommandSpec {
+    CommandSpec {
+        id: id.clone()
+        title: title.clone()
+        subtitle: ""
+        keyword: keyword.clone()
+        icon: icon.clone()
+        view: .List
+        filter: .Heme
+    }
+}
+
+priv fn test_manifest(id: str, name: str, icon: ExtIcon, commands: Vec<CommandSpec>) -> ExtensionManifest {
+    let cloned: Vec<CommandSpec> = Vec.with_capacity(commands.len())
+    for i in 0..commands.len() {
+        cloned.push(commands[i].clone())
+    }
+    ExtensionManifest {
+        id: id.clone()
+        name: name.clone()
+        description: ""
+        icon: icon.clone()
+        runtime: .Lua
+        engine: .Auto
+        entry: "main.lua"
+        args: []
+        build: ""
+        commands: move cloned
+        dir: "/cfg/extensions/${id}"
+    }
+}
+
+priv fn sample_apps() -> AppIndex {
+    AppIndex {
+        apps: [
+            AppEntry.make("Preview", "", "/System/Applications/Preview.app", "/System/Applications/Preview.app", "com.apple.Preview", "Applications", 1i64)
+            AppEntry.make("Safari", "", "/Applications/Safari.app", "/Applications/Safari.app", "com.apple.Safari", "Applications", 2i64)
+            AppEntry.make("Save", "", "/Applications/Save.app", "/Applications/Save.app", "com.example.save", "Applications", 3i64)
+            AppEntry.make("Terminal", "", "/System/Applications/Utilities/Terminal.app", "/System/Applications/Utilities/Terminal.app", "com.apple.Terminal", "Utilities", 4i64)
+        ]
+    }
+}
+
+priv fn demo_scan_and_store() -> (ExtensionScan, ExtensionStore) {
+    let alpha = test_manifest("alpha", "Alpha Tools", .Symbol("star"), [
+        test_command("search", "Search Pull Requests", "pr", .Symbol("arrow.triangle.pull"))
+        test_command("issues", "List Issues", "issue", .Emoji("🚀"))
+    ])
+    let beta = test_manifest("beta", "Beta Tools", .Emoji("🧰"), [
+        test_command("run", "Run Beta", "beta", .File("/cfg/extensions/beta/icon.png"))
+    ])
+    let scan = ExtensionScan { loaded: [alpha, beta], failed: [] }
+    let store = ExtensionStore.new()
+    store.set_enabled("alpha", "/cfg/extensions/alpha", true)
+    move (scan, store)
+}
+
+priv fn decl_text(w: ui.Scene<LauncherMsg>, id: ui.Id) -> str {
+    let .Some(node) = w.slab.v.decl.find(id) else { return "" }
+    let at = w.slab.v.decl.text_at[node].to_u64()
+    let len = w.slab.v.decl.text_len[node].to_u64()
+    std.bytes.to_str(w.slab.v.decl.bytes[at..(at + len)]) ?? ""
+}
+
+priv fn icon_kind_for(w: ui.Scene<LauncherMsg>, id: ui.Id) -> Option<ui.IconKind> {
+    let .Some(node) = w.slab.v.decl.find(id) else { return .None }
+    let decl = w.slab.v.decl
+    for i in 0..decl.icons.len() {
+        if decl.icons[i].node == node {
+            return .Some(decl.icons[i].spec.kind)
+        }
+    }
+    .None
+}
+
+test "catalog adds commands from enabled extensions after apps in stable order" {
+    let apps = sample_apps()
+    let (scan, store) = demo_scan_and_store()
+    let catalog = build_catalog(apps, scan, store)
+    assert catalog.apps.len() == 6u64
+    // Apps keep their order and positions.
+    for i in 0..apps.apps.len() {
+        assert catalog.apps[i].id == apps.apps[i].id
+        assert catalog.apps[i].name == apps.apps[i].name
+        assert catalog.apps[i].kind is .App { .. }
+    }
+    // Only the enabled extension's commands appear, in manifest order.
+    let cmd0 = catalog.apps[4]
+    assert cmd0.id == "ext:alpha/search"
+    assert cmd0.name == "Search Pull Requests"
+    assert cmd0.alt_name == "pr"
+    assert cmd0.label == "Alpha Tools"
+    match cmd0.kind {
+        .Command { ext_id, command_id, icon } => {
+            assert ext_id == "alpha"
+            assert command_id == "search"
+            assert icon is .Symbol { .. }
+        }
+        .App { .. } => assert false
+    }
+    let cmd1 = catalog.apps[5]
+    assert cmd1.id == "ext:alpha/issues"
+    assert cmd1.name == "List Issues"
+    assert cmd1.label == "Alpha Tools"
+    assert cmd1.kind is .Command { .. }
+    // Loaded but switched-off extension stays hidden.
+    let hidden = build_catalog(sample_apps(), scan, ExtensionStore.new())
+    assert hidden.apps.len() == 4u64
+    for entry in hidden.apps {
+        assert entry.kind is .App { .. }
+    }
+}
+
+test "catalog ignores failed manifests and empty extension scans" {
+    let (scan, store) = demo_scan_and_store()
+    let failed = ExtensionScan {
+        loaded: scan.loaded
+        failed: [ManifestError { id: "broken", dir: "/cfg/extensions/broken", message: "bad" }]
+    }
+    let catalog = build_catalog(sample_apps(), failed, store)
+    assert catalog.apps.len() == 6u64
+    let empty = build_catalog(sample_apps(), ExtensionScan { loaded: [], failed: [] }, store)
+    assert empty.apps.len() == 4u64
+}
+
+test "ranker ranks apps and commands together with exact keyword first" {
+    let apps = sample_apps()
+    let (scan, store) = demo_scan_and_store()
+    let catalog = build_catalog(apps, scan, store)
+    let frec = FrecencyStore.new()
+    let now: u64 = 10_000u64
+    for _i in 0..30u64 {
+        frec.record_launch("com.apple.Safari", now - 30u64)
+    }
+    let running: Set<str> = Set.new()
+    let ranker = Ranker.new()
+
+    // Exact keyword match wins over high-frecency apps, even when query case differs or has spaces.
+    let pr = ranker.rank("  PR  ", catalog, frec, running, now, 10u64)
+    assert !pr.is_empty()
+    assert catalog.apps[pr[0].app_idx].id == "ext:alpha/search"
+    assert catalog.apps[pr[0].app_idx].kind is .Command { .. }
+
+    // Commands also match by title.
+    let issues = ranker.rank("issues", catalog, frec, running, now, 10u64)
+    assert !issues.is_empty()
+    assert catalog.apps[issues[0].app_idx].id == "ext:alpha/issues"
+
+    // Keyword prefix still matches as the alternate name.
+    let issue = ranker.rank("issu", catalog, frec, running, now, 10u64)
+    assert !issue.is_empty()
+    assert catalog.apps[issue[0].app_idx].id == "ext:alpha/issues"
+
+    // Adding commands leaves app scores and relative order unchanged for every query.
+    for q in ["s", "sa", "saf", "term"] {
+        let apps_only = ranker.rank(q, apps, frec, running, now, 64u64)
+        let mixed = ranker.rank(q, catalog, frec, running, now, 64u64)
+        let app_results: Vec<RankedResult> = []
+        for i in 0..mixed.len() {
+            if catalog.apps[mixed[i].app_idx].kind is .App { .. } {
+                app_results.push(mixed[i].clone())
+            }
+        }
+        assert app_results.len() == apps_only.len()
+        for i in 0..apps_only.len() {
+            assert app_results[i].app_idx == apps_only[i].app_idx
+            assert app_results[i].score == apps_only[i].score
+            assert app_results[i].match_positions == apps_only[i].match_positions
+        }
+    }
+}
+
+test "duplicate keywords across extensions rank together by normal rules" {
+    let scan = ExtensionScan {
+        loaded: [
+            test_manifest("alpha", "Alpha", .Symbol("a"), [
+                test_command("go", "Search Pull Requests", "pr", .Symbol("a"))
+            ])
+            test_manifest("beta", "Beta", .Symbol("b"), [
+                test_command("go", "Search Pull Requests", "pr", .Symbol("b"))
+                test_command("other", "Other Thing", "other", .Symbol("b"))
+            ])
+        ]
+        failed: []
+    }
+    let store = ExtensionStore.new()
+    store.set_enabled("alpha", "/cfg/extensions/alpha", true)
+    store.set_enabled("beta", "/cfg/extensions/beta", true)
+    let catalog = build_catalog(sample_apps(), scan, store)
+    let frec = FrecencyStore.new()
+    let now: u64 = 10_000u64
+    frec.record_launch("ext:beta/go", now - 10u64)
+    let running: Set<str> = Set.new()
+    let ranker = Ranker.new()
+    let res = ranker.rank("pr", catalog, frec, running, now, 10u64)
+    assert res.len() >= 2u64
+    assert catalog.apps[res[0].app_idx].id == "ext:beta/go"
+    assert catalog.apps[res[1].app_idx].id == "ext:alpha/go"
+}
+
+test "activating a command records frecency and returns OpenCommand without hiding" {
+    let apps = sample_apps()
+    let (scan, store) = demo_scan_and_store()
+    let catalog = build_catalog(apps, scan, store)
+    let frec = FrecencyStore.new()
+    let state = LauncherState.new(Config.default(), true, .RequiresAppBundle)
+    let ranker = Ranker.new()
+    let running: Set<str> = Set.new()
+    let now: u64 = 10_000u64
+    let _ = state.on_summon(42, true, move running, catalog, mut ranker, frec, now)
+    let _ = state.reduce(.QueryChanged("pr"), catalog, mut ranker, mut frec, now)
+    assert !state.results.is_empty()
+    let actions = state.reduce(.ActivateSelected, catalog, mut ranker, mut frec, now)
+    assert state.visible
+    assert actions.len() == 2u64
+    assert actions[1] is .SaveFrecency
+    match actions[0] {
+        .OpenCommand { ext_id, command_id, query } => {
+            assert ext_id == "alpha"
+            assert command_id == "search"
+            assert query == "pr"
+        }
+        _ => assert false
+    }
+    assert frec.score("ext:alpha/search", now) > 0u64
+    assert frec.score("com.apple.Safari", now) == 0u64
+
+    // Reveal in Finder does nothing on a command.
+    let revealed = state.reduce(.RevealSelected, catalog, mut ranker, mut frec, now)
+    assert revealed.is_empty()
+    assert state.visible
+}
+
+test "app rescan keeps commands and diff and prewarm ignore commands" {
+    let apps = sample_apps()
+    let (scan, store) = demo_scan_and_store()
+    let catalog = build_catalog(apps, scan, store)
+    let rescanned = sample_apps()
+    let diff = AppIndex.diff(catalog, rescanned)
+    assert diff.added.is_empty()
+    assert diff.removed.is_empty()
+    assert diff.modified_paths.is_empty()
+    let rebuilt = build_catalog(rescanned, scan, store)
+    assert rebuilt.apps.len() == catalog.apps.len()
+    assert rebuilt.apps[4].id == "ext:alpha/search"
+    assert rebuilt.apps[5].id == "ext:alpha/issues"
+
+    let next_apps = AppIndex {
+        apps: [
+            AppEntry.make("Preview", "", "/System/Applications/Preview.app", "/System/Applications/Preview.app", "com.apple.Preview", "Applications", 1i64)
+            AppEntry.make("Safari", "", "/Applications/Safari.app", "/Applications/Safari.app", "com.apple.Safari", "Applications", 20i64)
+            AppEntry.make("NewApp", "", "/Applications/NewApp.app", "/Applications/NewApp.app", "com.example.new", "Applications", 5i64)
+        ]
+    }
+    let diff2 = AppIndex.diff(catalog, next_apps)
+    assert diff2.added.len() == 1u64
+    assert diff2.added[0] == "/Applications/NewApp.app"
+    assert diff2.removed.len() == 2u64
+    for p in diff2.removed {
+        assert p.ends_with(".app")
+    }
+    assert diff2.modified_paths.len() == 1u64
+    assert diff2.modified_paths[0] == "/Applications/Safari.app"
+
+    let frec = FrecencyStore.new()
+    frec.record_launch("ext:alpha/search", 9_999u64)
+    let paths = build_prewarm_paths(catalog, frec, 10_000u64, 32u64)
+    for p in paths {
+        assert !p.starts_with("ext:")
+        assert p.ends_with(".app")
+    }
+}
+
+priv fn build_command_ui_app() -> LauncherApp {
+    let scan = ExtensionScan {
+        loaded: [
+            test_manifest("emoji", "Emoji Ext", .Emoji("🚀"), [
+                test_command("launch", "Launch Rocket", "rkt", .Emoji("🚀"))
+            ])
+            test_manifest("symbol", "Symbol Ext", .Symbol("star.fill"), [
+                test_command("open", "Open Star", "star", .Symbol("star.fill"))
+            ])
+            test_manifest("file", "File Ext", .Symbol("doc"), [
+                test_command("open", "Open File", "file", .File("/cfg/extensions/file/icon.png"))
+            ])
+        ]
+        failed: []
+    }
+    let store = ExtensionStore.new()
+    store.set_enabled("emoji", "/cfg/extensions/emoji", true)
+    store.set_enabled("symbol", "/cfg/extensions/symbol", true)
+    store.set_enabled("file", "/cfg/extensions/file", true)
+    let catalog = build_catalog(sample_apps(), scan, store)
+    let frec = FrecencyStore.new()
+    let state = LauncherState.new(Config.default(), true, .RequiresAppBundle)
+    let ranker = Ranker.new()
+    let running: Set<str> = Set.new()
+    let _ = state.on_summon(42, true, move running, catalog, mut ranker, frec, 10_000u64)
+    LauncherApp {
+        state: move state
+        index: catalog
+        ranker: move ranker
+        frecency: frec
+        now_s: 10_000u64
+        pending_actions: []
+    }
+}
+
+test "headless UI renders command rows with manifest icons, labels, hints, and No results" {
+    let app = build_command_ui_app()
+    let _ = app.state.reduce(.QueryChanged("rkt"), app.index, mut app.ranker, mut app.frecency, app.now_s)
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let root = ui.key("root")
+    let row0 = root.child("results").index(0u64)
+    assert decl_text(w, row0.child("nm")) == "Launch Rocket"
+    assert decl_text(w, row0.child("dir")) == "Emoji Ext"
+    assert decl_text(w, root.child("footer").child("hints")) == "↵ Open"
+    assert icon_kind_for(w, row0.child("ic")) is .Some(.Emoji)
+
+    // App rows keep the full reveal hint and file icon.
+    let _ = app.state.reduce(.QueryChanged("saf"), app.index, mut app.ranker, mut app.frecency, app.now_s)
+    let h2 = compute_panel_height(app.state)
+    w.input_with(mut app, ui.Input.Resize { width: PANEL_WIDTH_PT, height: h2 }, draw_launcher, on_launcher_msg)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let app_row = root.child("results").index(0u64)
+    assert decl_text(w, app_row.child("nm")) == "Safari"
+    assert decl_text(w, app_row.child("dir")) == "Applications"
+    assert decl_text(w, root.child("footer").child("hints")) == "↵ Open   ⌘↵ Reveal"
+    assert icon_kind_for(w, app_row.child("ic")) is .Some(.File)
+
+    // Symbol and file command icons use their matching kinds.
+    let _ = app.state.reduce(.QueryChanged("star"), app.index, mut app.ranker, mut app.frecency, app.now_s)
+    let h3 = compute_panel_height(app.state)
+    w.input_with(mut app, ui.Input.Resize { width: PANEL_WIDTH_PT, height: h3 }, draw_launcher, on_launcher_msg)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let sym_row = root.child("results").index(0u64)
+    assert decl_text(w, sym_row.child("dir")) == "Symbol Ext"
+    assert icon_kind_for(w, sym_row.child("ic")) is .Some(.Symbol)
+
+    let _ = app.state.reduce(.QueryChanged("file"), app.index, mut app.ranker, mut app.frecency, app.now_s)
+    let h4 = compute_panel_height(app.state)
+    w.input_with(mut app, ui.Input.Resize { width: PANEL_WIDTH_PT, height: h4 }, draw_launcher, on_launcher_msg)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let file_row = root.child("results").index(0u64)
+    assert decl_text(w, file_row.child("dir")) == "File Ext"
+    assert icon_kind_for(w, file_row.child("ic")) is .Some(.File)
+
+    // Empty state wording changed to No results.
+    let _ = app.state.reduce(.QueryChanged("zzzznotfound"), app.index, mut app.ranker, mut app.frecency, app.now_s)
+    let h5 = compute_panel_height(app.state)
+    w.input_with(mut app, ui.Input.Resize { width: PANEL_WIDTH_PT, height: h5 }, draw_launcher, on_launcher_msg)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert decl_text(w, root.child("results").child("empty_row").child("empty_txt")) == "No results"
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mixed_score_zero_alloc_check(
+    mut r: Ranker,
+    query: str,
+    idx: AppIndex,
+    frec: FrecencyStore,
+    running: Set<str>,
+    now_s: u64,
+) -> i64 {
+    r.score_candidates(query, idx, frec, running, now_s)
+    r.candidate_at(0u64).score
+}
+
+priv fn build_mixed_350() -> AppIndex {
+    let entries: Vec<AppEntry> = Vec.with_capacity(350u64)
+    for i in 0..250u64 {
+        entries.push(AppEntry.make(
+            "Bench App ${i}",
+            "",
+            "/Applications/App${i}.app",
+            "/Applications/App${i}.app",
+            "com.heme.bench.app${i}",
+            "Applications",
+            1000i64 + i.to_i64(),
+        ))
+    }
+    for i in 0..100u64 {
+        entries.push(AppEntry.make_command(CommandEntrySpec {
+            ext_id: "bench-ext"
+            ext_name: "Bench Extension"
+            command_id: "cmd${i}"
+            title: "Search Pull Requests ${i}"
+            keyword: if i == 0u64 { "pr" } else { "kw${i}" }
+            icon: .Symbol("star")
+        }))
+    }
+    AppIndex { apps: move entries }
+}
+
+test "ranker warm score_candidates with commands performs zero heap allocations" {
+    let idx = build_mixed_350()
+    let frec = FrecencyStore.new()
+    frec.record_launch("com.heme.bench.app0", 9_950u64)
+    frec.record_launch("ext:bench-ext/cmd0", 9_950u64)
+    let running: Set<str> = Set.new()
+    running.insert("com.heme.bench.app1")
+    let ranker = Ranker.new()
+    ranker.score_candidates("pr", idx, frec, running, 10_000u64)
+    let top = mixed_score_zero_alloc_check(mut ranker, "pr", idx, frec, running, 10_000u64)
+    assert top > EXACT_KEYWORD_BONUS
+    let top2 = mixed_score_zero_alloc_check(mut ranker, "bench", idx, frec, running, 10_000u64)
+    assert top2 > 0i64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn warm_command_frame_zero_alloc(
+    app: LauncherApp,
+    mut w: ui.Scene<LauncherMsg>,
+    mut shell: ui.FakeShell,
+    outline: ui.OutlineText,
+) {
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+}
+
+test "headless UI warm frame with command rows rebuilds with zero heap allocations" {
+    let app = build_command_ui_app()
+    let _ = app.state.reduce(.QueryChanged("s"), app.index, mut app.ranker, mut app.frecency, app.now_s)
+    assert !app.state.results.is_empty()
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    warm_command_frame_zero_alloc(app, mut w, mut shell, outline)
+    assert shell.presented >= 3u64
+}

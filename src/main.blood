@@ -102,6 +102,7 @@ priv fn execute_actions(
             .RevealApp { path } => {
                 let _ = MacPlatform.reveal_in_finder(path)
             }
+            .OpenCommand { .. } => {}
             .ResizePanel { height_pt } => {
                 sync_scene_resize(mut app, mut sh, mut w, height_pt)
             }
@@ -214,7 +215,9 @@ priv fn run_launcher() -> u8 needs {
 
     bsparkle.with_client(upd_cfg, |upd_client| -> u8 {
         let frec = FrecencyStore.load()
-        let index = AppIndex.scan(cfg)
+        let ext_scan = scan_extensions(extensions_root())
+        let ext_store = ExtensionStore.load()
+        let index = build_catalog(AppIndex.scan(cfg), ext_scan, ext_store)
         let now_s = now_epoch_s()
         let sys_dark = MacPlatform.system_is_dark()
         let login_st = MacPlatform.login_item_status()
@@ -372,15 +375,15 @@ priv fn run_launcher() -> u8 needs {
                     if fd_wake is .Some(fw) {
                         let _ = fw.rearm()
                     }
-                    let next_idx = AppIndex.scan(app.state.config)
-                    let diff = AppIndex.diff(app.index, next_idx)
+                    let next_apps = AppIndex.scan(app.state.config)
+                    let diff = AppIndex.diff(app.index, next_apps)
                     for mp in diff.modified_paths {
                         let _ = sh.evict_icon(mp)
                     }
                     for rp in diff.removed {
                         let _ = sh.evict_icon(rp)
                     }
-                    app.index = move next_idx
+                    app.index = build_catalog(next_apps, ext_scan, ext_store)
                     if app.state.visible {
                         app.state.rerank(app.index, mut app.ranker, app.frecency, app.now_s)
                         sync_scene_resize(mut app, mut sh, mut w, compute_panel_height(app.state))

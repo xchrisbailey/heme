@@ -36,6 +36,7 @@ pub enum LauncherAction {
     HidePanel { pub restore_pid: i32 }
     LaunchApp { pub path: str, pub bundle_id: str, pub app_id: str }
     RevealApp { pub path: str }
+    OpenCommand { pub ext_id: str, pub command_id: str, pub query: str }
     ResizePanel { pub height_pt: f32 }
     RebindHotkey { pub chord: HotkeyChord }
     SetLoginItem { pub enabled: bool }
@@ -388,18 +389,32 @@ priv fn launch_action_for(
         return []
     }
     let entry = index.apps[state.results[ix].app_idx]
-    let .App { path, bundle_id, .. } = entry.kind else { return [] }
-    frecency.record_launch(entry.id, now_s)
-    state.visible = false
-    [
-        .LaunchApp {
-            path: path.clone()
-            bundle_id: bundle_id.clone()
-            app_id: entry.id.clone()
+    match entry.kind {
+        .App { path, bundle_id, .. } => {
+            frecency.record_launch(entry.id, now_s)
+            state.visible = false
+            [
+                .LaunchApp {
+                    path: path.clone()
+                    bundle_id: bundle_id.clone()
+                    app_id: entry.id.clone()
+                }
+                .SaveFrecency
+                .HidePanel { restore_pid: 0 }
+            ]
         }
-        .SaveFrecency
-        .HidePanel { restore_pid: 0 }
-    ]
+        .Command { ext_id, command_id, .. } => {
+            frecency.record_launch(entry.id, now_s)
+            [
+                .OpenCommand {
+                    ext_id: ext_id.clone()
+                    command_id: command_id.clone()
+                    query: state.query.clone()
+                }
+                .SaveFrecency
+            ]
+        }
+    }
 }
 
 pub fn LauncherState.reduce(
