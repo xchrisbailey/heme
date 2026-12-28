@@ -95,3 +95,37 @@ pub fn palette_for(theme: ui.tokens.Theme) -> HemePalette {
         }
     }
 }
+
+@derive(Copy, Eq)
+pub enum ThemeId {
+    Glass
+    BloodRush
+    NeonRonin
+    SpiritGrove
+    PixelDungeon
+}
+
+pub fn ThemeId.of(mode: ThemeMode) -> ThemeId {
+    match mode {
+        .System => .Glass
+        .Dark => .Glass
+        .Light => .Glass
+    }
+}
+
+pub fn ThemeId.is_custom(id: ThemeId) -> bool {
+    match id {
+        .Glass => false
+        _ => true
+    }
+}
+
+pub fn ThemeId.slug(id: ThemeId) -> str {
+    match id {
+        .Glass => "glass"
+        .BloodRush => "blood-rush"
+        .NeonRonin => "neon-ronin"
+        .SpiritGrove => "spirit-grove"
+        .PixelDungeon => "pixel-dungeon"
+    }
+}
