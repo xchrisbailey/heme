@@ -145,15 +145,9 @@ priv fn execute_actions(
             }
             .SaveConfig => {
                 try { app.state.config.save()? } catch {
-                    ConfigSaveError.BrokenConfig => {
-                        std.sys.Stdio.eprintln("heme: config.toml has an error, so this change was not saved")
-                        if app.state.note_config_save_error() {
-                            w.invalidate()
-                        }
-                    }
-                    ConfigSaveError.Io => {
-                        std.sys.Stdio.eprintln("heme: failed to save config")
-                        if app.state.note_config_save_error() {
+                    err => {
+                        std.sys.Stdio.eprintln(config_save_error_note(err))
+                        if app.state.note_config_save_error(err) {
                             w.invalidate()
                         }
                     }

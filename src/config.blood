@@ -45,6 +45,7 @@ pub struct Config {
     pub extra_dirs: Vec<str>
     pub excluded_apps: Vec<str>
     pub extension_settings: Map<str, str>
+    pub load_failed: bool
 }
 
 pub fn Config.default() -> Config {
@@ -58,6 +59,7 @@ pub fn Config.default() -> Config {
         extra_dirs: []
         excluded_apps: []
         extension_settings: Map.new()
+        load_failed: false
     }
 }
 
@@ -121,11 +123,9 @@ priv fn toml_value_to_json(move v: toml.Value) -> std.json.Value {
     }
 }
 
-/// Parses a TOML configuration string, falling back field-by-field (or wholly on syntax errors)
-/// to `Config.default()`.
-pub fn Config.parse_toml(text: str) -> Config {
+priv fn parse_toml_checked(text: str) -> Option<Config> {
+    let doc = toml.parse(text) catch { toml.Error { .. } => return .None }
     let cfg = Config.default()
-    let doc = toml.parse(text) catch { toml.Error { .. } => return move cfg }
     if doc.get_str("hotkey") is .Some(hk_str) {
         if HotkeyChord.parse(hk_str) is .Some(chord) {
             cfg.hotkey = chord
@@ -160,7 +160,16 @@ pub fn Config.parse_toml(text: str) -> Config {
             }
         }
     }
-    move cfg
+    .Some(move cfg)
+}
+
+/// Parses a TOML configuration string, falling back field-by-field (or wholly on syntax errors)
+/// to `Config.default()`.
+pub fn Config.parse_toml(text: str) -> Config {
+    match parse_toml_checked(text) {
+        .Some(cfg) => move cfg
+        .None => Config.default()
+    }
 }
 
 priv fn format_str_array_toml(items: [str]) -> str {
@@ -186,16 +195,25 @@ priv fn render_default_toml(cfg: Config) -> str {
     "# Heme configuration\nhotkey = \"${hk}\"\nlaunch_at_login = ${login}\nshow_menu_bar_icon = ${menubar}\nauto_check_updates = ${auto_upd}\ntheme = \"${theme}\"\nmax_results = ${mr}\nextra_dirs = ${extra}\nexcluded_apps = ${excl}\n"
 }
 
+priv fn config_load_failed_default() -> Config {
+    let cfg = Config.default()
+    cfg.load_failed = true
+    cfg
+}
+
 pub fn Config.load_from(path: str) -> Config needs { std.sys.Fs } {
-    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+    let exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => return config_load_failed_default() }
     if !exists {
         return Config.default()
     }
     let text = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => return Config.default()
-        std.Malformed { .. } => return Config.default()
+        std.sys.IoError { .. } => return config_load_failed_default()
+        std.Malformed { .. } => return config_load_failed_default()
     }
-    Config.parse_toml(text)
+    match parse_toml_checked(text) {
+        .Some(cfg) => move cfg
+        .None => config_load_failed_default()
+    }
 }
 
 pub fn Config.load() -> Config needs { std.sys.Env, std.sys.Fs } {
@@ -205,6 +223,8 @@ pub fn Config.load() -> Config needs { std.sys.Env, std.sys.Fs } {
 /// Saves `cfg` atomically to `path`. When `path` already holds valid TOML, uses comment-preserving
 /// `toml.edit` so user comments and formatting stay intact.
 pub fn Config.save_to(cfg: Config, path: str) needs { std.sys.Fs } fails { ConfigSaveError } {
+    // The file was broken at launch and may have been repaired since; in-memory defaults must not overwrite it.
+    if cfg.load_failed { fail ConfigSaveError.BrokenConfig }
     let flavor = std.path.host_flavor()
     let parent_opt: Option<str> = try { .Some(std.path.parent_in(flavor, path)?) } catch { std.NotFound { .. } => .None }
     if parent_opt is .Some(parent) && !parent.is_empty() {

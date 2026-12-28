@@ -11,6 +11,7 @@ test "config defaults and clamping" {
     assert c.extra_dirs.is_empty()
     assert c.excluded_apps.is_empty()
     assert c.extension_settings.len() == 0u64
+    assert !c.load_failed
 
     assert clamp_max_results(0i64) == 4u64
     assert clamp_max_results(-10i64) == 4u64
@@ -188,7 +189,9 @@ test "config save leaves an invalid file byte-for-byte unchanged" {
         }
         assert outcome == "broken"
         assert std.sys.Fs.read_text(path)? == raw
-        assert Config.load_from(path).theme is .System
+        let broken_cfg = Config.load_from(path)
+        assert broken_cfg.theme is .System
+        assert broken_cfg.load_failed
 
         let bad_utf8: [u8] = [104u8, 111u8, 116u8, 255u8]
         std.sys.Fs.write_atomic(path, bad_utf8)?
@@ -219,6 +222,8 @@ test "config save writes defaults when the file is missing or empty" {
         cfg.max_results = 10u64
 
         let missing = "/cfg/heme/missing.toml"
+        let missing_cfg = Config.load_from(missing)
+        assert !missing_cfg.load_failed
         cfg.save_to(missing)?
         let missing_text = std.sys.Fs.read_text(missing)?
         assert missing_text.contains("max_results = 10")
@@ -227,9 +232,47 @@ test "config save writes defaults when the file is missing or empty" {
         let empty = "/cfg/heme/empty.toml"
         std.sys.Fs.make_dir_all("/cfg/heme")?
         std.sys.write_text(empty, "")?
+        let empty_cfg = Config.load_from(empty)
+        assert !empty_cfg.load_failed
         cfg.save_to(empty)?
         let empty_text = std.sys.Fs.read_text(empty)?
         assert empty_text.contains("max_results = 10")
         assert empty_text.contains("hotkey =")
+    }
+}
+
+test "config loaded broken blocks saving after the file is repaired" {
+    provide { std.sys.MemFs } {
+        let path = "/cfg/heme/config.toml"
+        std.sys.Fs.make_dir_all("/cfg/heme")?
+        std.sys.write_text(path, "hotkey = [broken\n")?
+        let cfg = Config.load_from(path)
+        assert cfg.load_failed
+        assert cfg.theme is .System
+
+        let repaired = "hotkey = \"opt+space\"\ntheme = \"dark\"\nmax_results = 12\n"
+        std.sys.write_text(path, repaired)?
+        cfg.theme = .Light
+        let outcome = ""
+        try {
+            cfg.save_to(path)?
+            outcome = "saved"
+        } catch {
+            ConfigSaveError.BrokenConfig => outcome = "broken"
+            ConfigSaveError.Io => outcome = "io"
+        }
+        assert outcome == "broken"
+        assert std.sys.Fs.read_text(path)? == repaired
+
+        let restarted = Config.load_from(path)
+        assert !restarted.load_failed
+        assert restarted.theme is .Dark
+        assert restarted.max_results == 12u64
+        restarted.theme = .Light
+        restarted.save_to(path)?
+        let saved = Config.load_from(path)
+        assert !saved.load_failed
+        assert saved.theme is .Light
+        assert saved.max_results == 12u64
     }
 }
