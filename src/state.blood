@@ -193,7 +193,10 @@ pub fn build_prewarm_paths(
     let ranked = ranker.rank("", index, frecency, empty_run, now_s, limit)
     let out: Vec<str> = Vec.with_capacity(ranked.len())
     for item in ranked {
-        out.push(index.apps[item.app_idx].path.clone())
+        let entry = index.apps[item.app_idx]
+        if entry.kind is .App { path, .. } {
+            out.push(path.clone())
+        }
     }
     move out
 }
@@ -384,14 +387,15 @@ priv fn launch_action_for(
     if ix >= state.results.len() {
         return []
     }
-    let app = index.apps[state.results[ix].app_idx]
-    frecency.record_launch(app.id, now_s)
+    let entry = index.apps[state.results[ix].app_idx]
+    let .App { path, bundle_id, .. } = entry.kind else { return [] }
+    frecency.record_launch(entry.id, now_s)
     state.visible = false
     [
         .LaunchApp {
-            path: app.path.clone()
-            bundle_id: app.bundle_id.clone()
-            app_id: app.id.clone()
+            path: path.clone()
+            bundle_id: bundle_id.clone()
+            app_id: entry.id.clone()
         }
         .SaveFrecency
         .HidePanel { restore_pid: 0 }
@@ -433,10 +437,11 @@ pub fn LauncherState.reduce(
             if state.selected >= state.results.len() {
                 return []
             }
-            let app = index.apps[state.results[state.selected].app_idx]
+            let entry = index.apps[state.results[state.selected].app_idx]
+            let .App { path, .. } = entry.kind else { return [] }
             state.visible = false
             [
-                .RevealApp { path: app.path.clone() }
+                .RevealApp { path: path.clone() }
                 .HidePanel { restore_pid: 0 }
             ]
         }

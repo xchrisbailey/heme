@@ -103,8 +103,12 @@ pub fn Ranker.score_candidates(
         for i in 0..index.apps.len() {
             let app = index.apps[i]
             let frec = frecency.score(app.id, now_s)
-            let run_bonus = if !app.bundle_id.is_empty() && running.contains(app.bundle_id) {
-                1i64
+            let run_bonus = if app.kind is .App { bundle_id, .. } {
+                if !bundle_id.is_empty() && running.contains(bundle_id) {
+                    1i64
+                } else {
+                    0i64
+                }
             } else {
                 0i64
             }
