@@ -1,6 +1,8 @@
 namespace heme
 
 pub const EXTENSION_STORE_VERSION: u64 = 1u64
+pub const BUNDLED_STORE_EXT_ID: str = "store"
+pub const BUNDLED_STORE_DIR: str = "bundled:store"
 
 @derive(std.Json, Eq)
 pub struct ExtensionEntry {
@@ -14,8 +16,16 @@ priv struct ExtensionStoreFile {
     enabled: Vec<ExtensionEntry>
 }
 
+@derive(std.Json)
+priv struct ExtensionStoreFileWithDisabled {
+    version: u64
+    enabled: Vec<ExtensionEntry>
+    disabled_defaults: Vec<str>
+}
+
 pub struct ExtensionStore {
     priv enabled: Vec<ExtensionEntry>
+    priv disabled_defaults: Vec<str>
 }
 
 pub struct ExtensionPaths {
@@ -24,8 +34,13 @@ pub struct ExtensionPaths {
     pub log: str
 }
 
+/// Bundled extensions that ship enabled out of the box unless the user turns them off.
+pub fn is_default_enabled_extension(id: str, dir: str) -> bool {
+    id == BUNDLED_STORE_EXT_ID && dir == BUNDLED_STORE_DIR
+}
+
 pub fn ExtensionStore.new() -> ExtensionStore {
-    ExtensionStore { enabled: [] }
+    ExtensionStore { enabled: [], disabled_defaults: [] }
 }
 
 /// Resolves `~/Library/Application Support/heme/extensions.json`.
@@ -42,11 +57,36 @@ pub fn ExtensionStore.load_from(path: str) -> ExtensionStore needs { std.sys.Fs 
         std.sys.IoError { .. } => return move store
         std.Malformed { .. } => return move store
     }
-    let parsed: ExtensionStoreFile = std.json.decode(text) catch { std.json.Bad { .. } => return move store }
-    if parsed.version != EXTENSION_STORE_VERSION { return move store }
-    for entry in move parsed.enabled {
-        if entry.id.is_empty() || entry.dir.is_empty() { continue }
-        store.set_enabled(entry.id, entry.dir, true)
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return move store }
+    let ver = match root.get_view("version") {
+        .Some(v) => v.as_i64() ?? 0i64
+        .None => 0i64
+    }
+    if ver != EXTENSION_STORE_VERSION.to_i64() { return move store }
+    if root.get_view("enabled") is .Some(arr) && arr.is_array() {
+        for i in 0..arr.len() {
+            let .Some(item) = arr.at_view(i) else { continue }
+            let id = match item.get_view("id") {
+                .Some(v) => v.as_str() ?? ""
+                .None => ""
+            }
+            let dir = match item.get_view("dir") {
+                .Some(v) => v.as_str() ?? ""
+                .None => ""
+            }
+            if id.is_empty() || dir.is_empty() { continue }
+            store.set_enabled(id, dir, true)
+        }
+    }
+    if root.get_view("disabled_defaults") is .Some(arr) && arr.is_array() {
+        for i in 0..arr.len() {
+            let .Some(item) = arr.at_view(i) else { continue }
+            let id = item.as_str() ?? ""
+            if id.is_empty() { continue }
+            if !store.disabled_defaults.contains(id) {
+                store.disabled_defaults.push(id)
+            }
+        }
     }
     move store
 }
@@ -62,13 +102,22 @@ pub fn ExtensionStore.is_enabled(store: ExtensionStore, id: str, dir: str) -> bo
             return true
         }
     }
+    if is_default_enabled_extension(id, dir) && !store.disabled_defaults.contains(id) {
+        return true
+    }
     false
 }
 
 pub fn ExtensionStore.set_enabled(mut store: ExtensionStore, id: str, dir: str, on: bool) {
     if !on {
         store.enabled.retain(|entry: ExtensionEntry| -> bool { !(entry.id == id && entry.dir == dir) })
+        if is_default_enabled_extension(id, dir) && !store.disabled_defaults.contains(id) {
+            store.disabled_defaults.push(id.clone())
+        }
         return
+    }
+    if is_default_enabled_extension(id, dir) {
+        store.disabled_defaults.retain(|entry: str| -> bool { entry != id })
     }
     // An id can move between folders; only the latest folder may stay enabled.
     store.enabled.retain(|entry: ExtensionEntry| -> bool { entry.id != id })
@@ -86,7 +135,19 @@ pub fn ExtensionStore.save_to(store: ExtensionStore, path: str) needs { std.sys.
         let entry = store.enabled[i]
         enabled.push(ExtensionEntry { id: entry.id.clone(), dir: entry.dir.clone() })
     }
-    let encoded = std.json.encode(ExtensionStoreFile { version: EXTENSION_STORE_VERSION, enabled: move enabled })
+    let encoded = if store.disabled_defaults.is_empty() {
+        std.json.encode(ExtensionStoreFile { version: EXTENSION_STORE_VERSION, enabled: move enabled })
+    } else {
+        let disabled: Vec<str> = []
+        for i in 0..store.disabled_defaults.len() {
+            disabled.push(store.disabled_defaults[i].clone())
+        }
+        std.json.encode(ExtensionStoreFileWithDisabled {
+            version: EXTENSION_STORE_VERSION
+            enabled: move enabled
+            disabled_defaults: move disabled
+        })
+    }
     let bytes = std.bytes.of_str(encoded)
     std.sys.Fs.write_atomic(path, bytes.view_of())?
 }

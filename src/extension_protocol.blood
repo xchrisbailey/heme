@@ -22,6 +22,8 @@ pub enum ExtEffect {
     Push { view: Box<ExtViewData> }
     Pop
     Close
+    /// Host-restricted effect honored only from the bundled Extension Store.
+    SetExtensionEnabled { id: str, dir: str, on: bool }
 }
 
 pub struct ExtAction {
@@ -556,6 +558,18 @@ priv fn decode_effect(v: std.json.Value, path: str, depth: u64) -> ExtEffect fai
     }
     if typ == "pop" { return .Pop }
     if typ == "close" { return .Close }
+    if typ == "set_extension_enabled" {
+        let id = req_str(v, "id", path)?
+        let dir = req_str(v, "dir", path)?
+        let on = match v.get_view("on") {
+            .Some(b) => match b.as_bool() {
+                .Some(flag) => flag
+                .None => fail proto_error("${field_path(path, "on")} must be a boolean")
+            }
+            .None => fail proto_error("${field_path(path, "on")} is missing")
+        }
+        return .SetExtensionEnabled { id, dir, on }
+    }
     fail proto_error("${field_path(path, "type")} \"${typ}\" is not known")
 }
 
@@ -839,6 +853,12 @@ priv fn put_effects(mut w: std.json.Writer, effects: Vec<ExtEffect>) {
             }
             .Pop => w.field_str("type", "pop")
             .Close => w.field_str("type", "close")
+            .SetExtensionEnabled { id, dir, on } => {
+                w.field_str("type", "set_extension_enabled")
+                w.field_str("id", id)
+                w.field_str("dir", dir)
+                w.field_bool("on", on)
+            }
         }
         w.end_object()
     }

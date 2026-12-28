@@ -1,0 +1,768 @@
+namespace heme
+
+pub const STORE_DEFAULT_CATALOG_URL: str = "https://raw.githubusercontent.com/xchrisbailey/heme-extensions/main/extensions.json"
+pub const STORE_DEFAULT_ARCHIVE_URL: str = "https://github.com/xchrisbailey/heme-extensions/archive/refs/heads/main.tar.gz"
+pub const STORE_META_FILE: str = ".heme-store.json"
+priv const STORE_CACHE_TTL_NS: i64 = 900_000_000_000i64
+priv const STORE_FETCH_TIMEOUT_MS: u64 = 15_000u64
+priv const STORE_DOWNLOAD_TIMEOUT_MS: u64 = 45_000u64
+priv const STORE_BUILD_TIMEOUT_MS: u64 = 45_000u64
+
+@derive(Eq)
+pub struct StoreCommand {
+    pub id: str
+    pub title: str
+    pub keyword: str
+}
+
+@derive(Eq)
+pub struct StoreEntry {
+    pub id: str
+    pub name: str
+    pub version: str
+    pub icon: str
+    pub description: str
+    pub category: str
+    pub runtime: str
+    pub requirements: str
+    pub download_url: str
+    pub sha256: str
+    pub commands: Vec<StoreCommand>
+}
+
+@derive(Eq)
+pub struct StoreCatalog {
+    pub repo: str
+    pub repo_url: str
+    pub extensions: Vec<StoreEntry>
+}
+
+@derive(std.Json, Eq)
+pub struct StoreInstalledMeta {
+    pub id: str
+    pub version: str
+    pub repo: str
+}
+
+pub struct StoreState {
+    pub loaded: bool
+    pub catalog: StoreCatalog
+    pub installed: Map<str, str>
+    pub catalog_error: str
+}
+
+pub fn StoreState.new() -> StoreState {
+    StoreState {
+        loaded: false
+        catalog: StoreCatalog { repo: "", repo_url: "", extensions: [] }
+        installed: Map.new()
+        catalog_error: ""
+    }
+}
+
+/// Extension ids become folder names and shell arguments, so only lowercase ASCII ids are accepted.
+pub fn is_valid_store_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64u64 || id.starts_with("-") {
+        return false
+    }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_valid_sha256(hex: str) -> bool {
+    if hex.len() != 64u64 { return false }
+    for i in 0..hex.len() {
+        let b = hex.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn store_str(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? ""
+        .None => ""
+    }
+}
+
+pub fn parse_store_catalog(text: str) -> Option<StoreCatalog> {
+    let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    let exts_v = match root.get_view("extensions") {
+        .Some(v) => v
+        .None => return .None
+    }
+    if !exts_v.is_array() { return .None }
+    let repo = store_str(root, "repo")
+    let repo_url = store_str(root, "repo_url")
+    let extensions: Vec<StoreEntry> = []
+    for i in 0..exts_v.len() {
+        let .Some(item) = exts_v.at_view(i) else { continue }
+        let id = store_str(item, "id")
+        let name = store_str(item, "name")
+        if !is_valid_store_id(id) || name.is_empty() { continue }
+        let version = store_str(item, "version")
+        let version_out = if version.is_empty() { "0.1.0" } else { version }
+        let icon = store_str(item, "icon")
+        let icon_out = if icon.is_empty() { "shippingbox" } else { icon }
+        let commands: Vec<StoreCommand> = []
+        if item.get_view("commands") is .Some(cmds_v) && cmds_v.is_array() {
+            for j in 0..cmds_v.len() {
+                let .Some(cv) = cmds_v.at_view(j) else { continue }
+                let cid = store_str(cv, "id")
+                let ctitle = store_str(cv, "title")
+                if cid.is_empty() || ctitle.is_empty() { continue }
+                commands.push(StoreCommand {
+                    id: cid
+                    title: ctitle
+                    keyword: store_str(cv, "keyword")
+                })
+            }
+        }
+        extensions.push(StoreEntry {
+            id
+            name
+            version: version_out
+            icon: icon_out
+            description: store_str(item, "description")
+            category: store_str(item, "category")
+            runtime: store_str(item, "runtime")
+            requirements: store_str(item, "requirements")
+            download_url: store_str(item, "download_url")
+            sha256: store_str(item, "sha256")
+            commands: move commands
+        })
+    }
+    .Some(StoreCatalog { repo, repo_url, extensions: move extensions })
+}
+
+pub fn parse_store_meta(text: str) -> Option<StoreInstalledMeta> {
+    let parsed: StoreInstalledMeta = std.json.decode(text) catch { std.json.Bad { .. } => return .None }
+    if parsed.id.is_empty() { return .None }
+    .Some(parsed)
+}
+
+pub fn encode_store_meta(meta: StoreInstalledMeta) -> str {
+    std.json.encode(meta)
+}
+
+priv fn store_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn store_path_exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+priv fn store_catalog_url() -> str needs { std.sys.Env } {
+    let custom = std.sys.Env.var("HEME_STORE_CATALOG_URL") ?? ""
+    if custom.is_empty() { STORE_DEFAULT_CATALOG_URL.clone() } else { custom }
+}
+
+priv fn store_archive_url() -> str needs { std.sys.Env } {
+    let custom = std.sys.Env.var("HEME_STORE_ARCHIVE_URL") ?? ""
+    if custom.is_empty() { STORE_DEFAULT_ARCHIVE_URL.clone() } else { custom }
+}
+
+priv fn store_local_url_path(url: str) -> Option<str> {
+    if url.starts_with("file://") {
+        let rest = url[7..url.len()].clone()
+        return .Some(rest)
+    }
+    if url.starts_with("/") {
+        return .Some(url.clone())
+    }
+    .None
+}
+
+priv fn store_fetch_text(url: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    if store_local_url_path(url) is .Some(local_path) {
+        return match store_read_text(local_path) {
+            .Some(text) => .Ok(text)
+            .None => .Err("Could not read catalog at ${local_path}")
+        }
+    }
+    let run = run_tool(
+        "/usr/bin/curl",
+        ["-fsSL", "--max-time", "15", url.clone()],
+        STORE_FETCH_TIMEOUT_MS,
+    )
+    if !run.ok {
+        let msg = run.stderr.trim()
+        let reason = if msg.is_empty() { "Could not reach extension catalog" } else { msg }
+        return .Err(reason)
+    }
+    .Ok(run.stdout)
+}
+
+priv fn store_cache_path(ctx: BuiltinContext) -> str {
+    if ctx.cache_dir.is_empty() { "" } else { "${ctx.cache_dir}/catalog.json" }
+}
+
+priv fn store_cache_is_fresh(path: str, now_ns: i64) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    now_ns >= st.modified.ns && (now_ns - st.modified.ns) < STORE_CACHE_TTL_NS
+}
+
+priv fn StoreState.load_catalog(mut state: StoreState, ctx: BuiltinContext, force_refresh: bool) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+} {
+    let cache = store_cache_path(ctx)
+    let now_ns = std.sys.Clock.wall().ns
+    if !force_refresh && store_cache_is_fresh(cache, now_ns) {
+        if store_read_text(cache) is .Some(cached_text) {
+            if parse_store_catalog(cached_text) is .Some(cat) {
+                state.catalog = move cat
+                state.loaded = true
+                state.catalog_error = ""
+                return
+            }
+        }
+    }
+    let url = store_catalog_url()
+    match store_fetch_text(url) {
+        .Ok(text) => {
+            if parse_store_catalog(text) is .Some(cat) {
+                if !cache.is_empty() {
+                    let _ = try {
+                        std.sys.Fs.make_dir_all(ctx.cache_dir)?
+                        std.sys.write_text(cache, text)?
+                    } catch {
+                        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("store: could not save catalog cache: ${kind.message()}")
+                    }
+                }
+                state.catalog = move cat
+                state.loaded = true
+                state.catalog_error = ""
+                return
+            }
+            state.catalog_error = "Extension catalog JSON was malformed"
+        }
+        .Err(err) => {
+            state.catalog_error = err
+        }
+    }
+    // Fall back to a stale cached catalog when offline.
+    if !cache.is_empty() {
+        if store_read_text(cache) is .Some(cached_text) {
+            if parse_store_catalog(cached_text) is .Some(cat) {
+                state.catalog = move cat
+                state.loaded = true
+                return
+            }
+        }
+    }
+}
+
+pub fn store_scan_installed(root: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let entries = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return move out }
+    for entry in entries {
+        if !is_valid_store_id(entry.name) { continue }
+        let dir = join_path(root, entry.name)
+        if !store_path_exists(join_path(dir, "extension.toml")) { continue }
+        let meta_ver = match store_read_text(join_path(dir, STORE_META_FILE)) {
+            .Some(raw) => match parse_store_meta(raw) {
+                .Some(meta) => meta.version
+                .None => ""
+            }
+            .None => ""
+        }
+        out.insert(entry.name.clone(), meta_ver)
+    }
+    move out
+}
+
+priv fn StoreState.refresh_installed(mut state: StoreState) needs { std.sys.Env, std.sys.Fs } {
+    state.installed = store_scan_installed(extensions_root())
+}
+
+priv fn store_find_entry(catalog: StoreCatalog, id: str) -> Option<StoreEntry> {
+    for i in 0..catalog.extensions.len() {
+        if catalog.extensions[i].id == id {
+            return .Some(catalog.extensions[i].clone())
+        }
+    }
+    .None
+}
+
+priv fn store_runtime_label(runtime: str) -> str {
+    if runtime == "blood" { "Blood" } else if runtime == "lua" { "Lua" } else { runtime.clone() }
+}
+
+priv fn store_has_update(installed_ver: str, latest_ver: str) -> bool {
+    !installed_ver.is_empty() && !latest_ver.is_empty() && installed_ver != latest_ver
+}
+
+priv fn store_source_url(catalog: StoreCatalog, id: str) -> str {
+    let base = if catalog.repo_url.is_empty() {
+        "https://github.com/xchrisbailey/heme-extensions"
+    } else {
+        catalog.repo_url.clone()
+    }
+    "${base}/tree/main/extensions/${id}"
+}
+
+priv fn store_list_item(catalog: StoreCatalog, entry: StoreEntry, installed_opt: Option<str>) -> ExtItem {
+    let rt = store_runtime_label(entry.runtime)
+    let is_installed = installed_opt.is_some()
+    let installed_ver = installed_opt ?? ""
+    let has_update = is_installed && store_has_update(installed_ver, entry.version)
+
+    let accessory = if has_update {
+        "Update ${installed_ver} → ${entry.version}"
+    } else if is_installed {
+        "Installed"
+    } else if !entry.category.is_empty() {
+        "${entry.category} · ${rt}"
+    } else {
+        rt.clone()
+    }
+
+    let keywords: Vec<str> = [entry.id.clone(), entry.category.clone(), entry.runtime.clone()]
+    if is_installed { keywords.push("installed") }
+    if has_update { keywords.push("update") }
+    for cmd in entry.commands {
+        keywords.push(cmd.title.clone())
+        if !cmd.keyword.is_empty() { keywords.push(cmd.keyword.clone()) }
+    }
+
+    let install_label = if has_update {
+        "Update to v${entry.version}"
+    } else if is_installed {
+        "Reinstall"
+    } else {
+        "Install & Enable"
+    }
+
+    let actions: Vec<ExtAction> = [
+        builtin_action("detail", "View Details")
+        builtin_action("install", install_label)
+    ]
+    if is_installed {
+        actions.push(builtin_action("uninstall", "Uninstall"))
+    }
+    actions.push(builtin_effect_action("open_source", "Open on GitHub", .Open { target: store_source_url(catalog, entry.id) }))
+    actions.push(builtin_action("refresh", "Refresh Catalog"))
+
+    ExtItem {
+        id: entry.id.clone()
+        title: entry.name.clone()
+        subtitle: entry.description.clone()
+        accessory
+        icon: entry.icon.clone()
+        keywords: move keywords
+        actions: move actions
+    }
+}
+
+priv fn store_list_view(state: StoreState) -> ExtViewData {
+    let items: Vec<ExtItem> = Vec.with_capacity(state.catalog.extensions.len())
+    for i in 0..state.catalog.extensions.len() {
+        let entry = state.catalog.extensions[i]
+        let inst = state.installed.lookup(entry.id)
+        items.push(store_list_item(state.catalog, entry, inst))
+    }
+    let empty = if !state.catalog_error.is_empty() {
+        "Could not load catalog: ${state.catalog_error}"
+    } else {
+        "No matching extensions"
+    }
+    .List {
+        items: move items
+        placeholder: "Search extensions (name, category, lua, blood, installed)…"
+        empty
+        truncated: false
+    }
+}
+
+priv fn store_detail_view(catalog: StoreCatalog, entry: StoreEntry, installed_opt: Option<str>) -> ExtViewData {
+    let is_installed = installed_opt.is_some()
+    let installed_ver = installed_opt ?? ""
+    let has_update = is_installed && store_has_update(installed_ver, entry.version)
+
+    let md = std.text.Builder.new()
+    md.push_str("# ${entry.name}\n\n${entry.description}\n")
+    if !entry.commands.is_empty() {
+        md.push_str("\n## Commands\n\n")
+        for cmd in entry.commands {
+            if cmd.keyword.is_empty() {
+                md.push_str("- **${cmd.title}**\n")
+            } else {
+                md.push_str("- **${cmd.title}** (`${cmd.keyword}`)\n")
+            }
+        }
+    }
+    if !entry.requirements.is_empty() {
+        md.push_str("\n## Requirements\n\n${entry.requirements}\n")
+    }
+
+    let status_text = if has_update {
+        "Update available (${installed_ver} → ${entry.version})"
+    } else if is_installed {
+        if installed_ver.is_empty() { "Installed" } else { "Installed (v${installed_ver})" }
+    } else {
+        "Not installed"
+    }
+    let rt_text = if entry.runtime == "blood" { "Blood (Native)" } else { store_runtime_label(entry.runtime) }
+    let metadata: Vec<ExtMeta> = [
+        ExtMeta { label: "Status", value: status_text }
+        ExtMeta { label: "Version", value: "v${entry.version}" }
+        ExtMeta { label: "Runtime", value: rt_text }
+    ]
+    if !entry.category.is_empty() {
+        metadata.push(ExtMeta { label: "Category", value: entry.category.clone() })
+    }
+    if !catalog.repo.is_empty() {
+        metadata.push(ExtMeta { label: "Source", value: catalog.repo.clone() })
+    }
+
+    let install_label = if has_update {
+        "Update to v${entry.version}"
+    } else if is_installed {
+        "Reinstall"
+    } else {
+        "Install & Enable"
+    }
+    let actions: Vec<ExtAction> = [
+        builtin_action("detail_install:${entry.id}", install_label)
+    ]
+    if is_installed {
+        actions.push(builtin_action("detail_uninstall:${entry.id}", "Uninstall"))
+    }
+    actions.push(builtin_effect_action("open_source", "Open on GitHub", .Open { target: store_source_url(catalog, entry.id) }))
+
+    .Detail {
+        markdown: md.finish()
+        metadata: move metadata
+        actions: move actions
+    }
+}
+
+/// Extracts `key = "value"` from a top-level line of `extension.toml`.
+pub fn store_toml_field(raw: str, key: str) -> str {
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("[") { break }
+        if !trimmed.starts_with(key) { continue }
+        let rest = trimmed[key.len()..trimmed.len()].clone().trim()
+        if !rest.starts_with("=") { continue }
+        let val = rest[1..rest.len()].clone().trim()
+        if val.len() >= 2u64 && val.starts_with("\"") && val.ends_with("\"") {
+            return val[1..(val.len() - 1u64)].clone()
+        }
+    }
+    ""
+}
+
+priv fn store_verify_sha256(archive_path: str, expected_hex: str) -> Result<(), str> needs { std.sys.Process } {
+    if !is_valid_sha256(expected_hex) {
+        return .Err("Catalog SHA-256 checksum is invalid")
+    }
+    let run = run_tool("/usr/bin/shasum", ["-a", "256", archive_path.clone()], 10_000u64)
+    if !run.ok {
+        return .Err("Could not compute SHA-256 checksum")
+    }
+    let parts = run.stdout.trim().split(" ")
+    let actual = if parts.is_empty() { "" } else { parts[0].trim() }
+    if ascii_lower_str(actual) != ascii_lower_str(expected_hex) {
+        return .Err("Checksum mismatch: expected ${expected_hex}, got ${actual}")
+    }
+    .Ok(())
+}
+
+priv fn store_locate_extracted_dir(extract_dir: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    // Per-extension archive: `<extract_dir>/<id>/extension.toml`
+    let direct = join_path(extract_dir, id)
+    if store_path_exists(join_path(direct, "extension.toml")) {
+        return .Some(direct)
+    }
+    // Flat archive: `<extract_dir>/extension.toml`
+    if store_path_exists(join_path(extract_dir, "extension.toml")) {
+        return .Some(extract_dir.clone())
+    }
+    // GitHub repo tarball: `<extract_dir>/<repo>-<ref>/extensions/<id>/extension.toml`
+    let children = std.sys.Fs.list(extract_dir) catch { std.sys.IoError { .. } => return .None }
+    for child in children {
+        let nested = join_path(join_path(join_path(extract_dir, child.name), "extensions"), id)
+        if store_path_exists(join_path(nested, "extension.toml")) {
+            return .Some(nested)
+        }
+    }
+    .None
+}
+
+priv fn store_install_result_dir(
+    ctx: BuiltinContext,
+    catalog: StoreCatalog,
+    entry: StoreEntry,
+    ext_root: str,
+) -> Result<(str, Option<str>), str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    if !is_valid_store_id(entry.id) {
+        return .Err("Invalid extension id: ${entry.id}")
+    }
+    let base_tmp = if ctx.cache_dir.is_empty() { "/tmp" } else { ctx.cache_dir.clone() }
+    let work_dir = "${base_tmp}/store-staging-${entry.id}-${std.sys.Clock.now()}"
+    let extract_dir = join_path(work_dir, "extract")
+    let archive_path = join_path(work_dir, "archive.tar.gz")
+    let _ = try { std.sys.Fs.make_dir_all(extract_dir)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("Could not create staging directory: ${kind.message()}")
+    }
+    defer {
+        let _ = run_tool("/bin/rm", ["-rf", work_dir.clone()], 5_000u64)
+    }
+
+    let url = if !entry.download_url.is_empty() { entry.download_url.clone() } else { store_archive_url() }
+    let used_archive = if store_local_url_path(url) is .Some(local_path) {
+        local_path
+    } else {
+        let dl = run_tool(
+            "/usr/bin/curl",
+            ["-fsSL", "--retry", "2", "--max-time", "45", "-o", archive_path.clone(), url.clone()],
+            STORE_DOWNLOAD_TIMEOUT_MS,
+        )
+        if !dl.ok {
+            let err = dl.stderr.trim()
+            return .Err(if err.is_empty() { "Download failed" } else { "Download failed: ${err}" })
+        }
+        archive_path.clone()
+    }
+
+    if !entry.download_url.is_empty() && !entry.sha256.is_empty() {
+        match store_verify_sha256(used_archive, entry.sha256) {
+            .Ok(()) => ()
+            .Err(err) => return .Err(err)
+        }
+    }
+
+    let untar = run_tool("/usr/bin/tar", ["-xzf", used_archive, "-C", extract_dir.clone()], 15_000u64)
+    if !untar.ok {
+        return .Err("Could not extract archive: ${untar.stderr.trim()}")
+    }
+
+    let .Some(src_dir) = store_locate_extracted_dir(extract_dir, entry.id) else {
+        return .Err("Extension '${entry.id}' was not found in the downloaded archive")
+    }
+
+    let _ = try { std.sys.Fs.make_dir_all(ext_root)? } catch {
+        std.sys.IoError { kind, .. } => return .Err("Could not create extensions folder: ${kind.message()}")
+    }
+
+    let dest = join_path(ext_root, entry.id)
+    let stage = join_path(ext_root, ".${entry.id}.staging-${std.sys.Clock.now()}")
+    let _ = run_tool("/bin/rm", ["-rf", stage.clone()], 5_000u64)
+    let cp = run_tool("/bin/cp", ["-R", src_dir, stage.clone()], 10_000u64)
+    if !cp.ok {
+        let _ = run_tool("/bin/rm", ["-rf", stage.clone()], 5_000u64)
+        return .Err("Could not copy extension files: ${cp.stderr.trim()}")
+    }
+    let meta = StoreInstalledMeta {
+        id: entry.id.clone()
+        version: entry.version.clone()
+        repo: catalog.repo.clone()
+    }
+    let _ = try {
+        std.sys.write_text(join_path(stage, STORE_META_FILE), encode_store_meta(meta))?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("store: could not write metadata: ${kind.message()}")
+    }
+
+    let _ = run_tool("/bin/rm", ["-rf", dest.clone()], 5_000u64)
+    let mv = run_tool("/bin/mv", [stage.clone(), dest.clone()], 5_000u64)
+    if !mv.ok {
+        let _ = run_tool("/bin/rm", ["-rf", stage.clone()], 5_000u64)
+        return .Err("Could not move extension into place: ${mv.stderr.trim()}")
+    }
+
+    // Native Blood extensions without a prebuilt binary need a local build step.
+    let toml = store_read_text(join_path(dest, "extension.toml")) ?? ""
+    let build_cmd = store_toml_field(toml, "build")
+    let entry_rel = store_toml_field(toml, "entry")
+    let needs_build = !build_cmd.is_empty() && (entry_rel.is_empty() || !store_path_exists(join_path(dest, entry_rel)))
+    if needs_build {
+        let cur_path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+        let blood_bin = "${ctx.home}/.blood/bin"
+        let full_path = if store_path_exists(blood_bin) { "${blood_bin}:${cur_path}" } else { cur_path }
+        let check = run_tool(
+            "/bin/sh",
+            ["-c", "PATH=\"$1\" command -v blood >/dev/null 2>&1", "sh", full_path.clone()],
+            3_000u64,
+        )
+        if !check.ok && store_path_exists(join_path(dest, "package.blood")) {
+            return .Ok((dest, .Some("Installed ${entry.name}, but Blood is required to build it locally")))
+        }
+        let build = run_tool(
+            "/bin/sh",
+            ["-c", "cd \"$1\" && mkdir -p bin && PATH=\"$2\" sh -c \"$3\"", "sh", dest.clone(), full_path, build_cmd],
+            STORE_BUILD_TIMEOUT_MS,
+        )
+        if !build.ok {
+            return .Ok((dest, .Some("Installed ${entry.name}, but local build failed")))
+        }
+    }
+
+    .Ok((dest, .None))
+}
+
+priv fn store_handle_install(
+    mut state: StoreState,
+    ctx: BuiltinContext,
+    id: str,
+    from_detail: bool,
+) -> ExtReply needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { RpcErrorOut } {
+    let .Some(entry) = store_find_entry(state.catalog, id) else {
+        fail builtin_fail("Extension '${id}' is not in the catalog")
+    }
+    let ext_root = extensions_root()
+    match store_install_result_dir(ctx, state.catalog, entry, ext_root) {
+        .Ok((dest, warn_opt)) => {
+            state.refresh_installed()
+            let view = if from_detail {
+                store_detail_view(state.catalog, entry, state.installed.lookup(entry.id))
+            } else {
+                store_list_view(state)
+            }
+            if warn_opt is .Some(warning) {
+                return ExtReply {
+                    view: .Some(move view)
+                    effects: [builtin_toast(warning, .Error)]
+                }
+            }
+            ExtReply {
+                view: .Some(move view)
+                effects: [
+                    .SetExtensionEnabled { id: entry.id.clone(), dir: dest, on: true }
+                    builtin_toast("Installed and enabled ${entry.name}", .Success)
+                ]
+            }
+        }
+        .Err(err) => {
+            let view = if from_detail {
+                store_detail_view(state.catalog, entry, state.installed.lookup(entry.id))
+            } else {
+                store_list_view(state)
+            }
+            ExtReply {
+                view: .Some(move view)
+                effects: [builtin_toast(err, .Error)]
+            }
+        }
+    }
+}
+
+priv fn store_handle_uninstall(
+    mut state: StoreState,
+    id: str,
+    from_detail: bool,
+) -> ExtReply needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { RpcErrorOut } {
+    if !is_valid_store_id(id) {
+        fail builtin_fail("Invalid extension id")
+    }
+    let entry_opt = store_find_entry(state.catalog, id)
+    let display_name = match entry_opt {
+        .Some(e) => e.name.clone()
+        .None => id.clone()
+    }
+    let ext_root = extensions_root()
+    let dest = join_path(ext_root, id)
+    if store_path_exists(dest) {
+        let rm = run_tool("/bin/rm", ["-rf", dest.clone()], 5_000u64)
+        if !rm.ok {
+            fail builtin_fail("Could not remove ${display_name}: ${rm.stderr.trim()}")
+        }
+    }
+    state.refresh_installed()
+    let view = if from_detail && entry_opt is .Some(entry) {
+        store_detail_view(state.catalog, entry, state.installed.lookup(id))
+    } else {
+        store_list_view(state)
+    }
+    ExtReply {
+        view: .Some(move view)
+        effects: [
+            .SetExtensionEnabled { id: id.clone(), dir: dest, on: false }
+            builtin_toast("Uninstalled ${display_name}", .Info)
+        ]
+    }
+}
+
+pub fn store_reply(mut state: StoreState, ctx: BuiltinContext, req: ExtRequest) -> ExtReply needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.sys.Process,
+    std.sys.Clock,
+} fails { RpcErrorOut } {
+    match req {
+        .Open { .. } => {
+            if !state.loaded {
+                state.load_catalog(ctx, false)
+            }
+            state.refresh_installed()
+            return builtin_view(store_list_view(state))
+        }
+        .Query { .. } => {
+            if !state.loaded {
+                state.load_catalog(ctx, false)
+            }
+            state.refresh_installed()
+            return builtin_view(store_list_view(state))
+        }
+        .Action { action, item, .. } => {
+            if !state.loaded {
+                state.load_catalog(ctx, false)
+            }
+            state.refresh_installed()
+            if action == "refresh" {
+                state.load_catalog(ctx, true)
+                state.refresh_installed()
+                let toast = if state.catalog_error.is_empty() {
+                    builtin_toast("Extension catalog refreshed", .Info)
+                } else {
+                    builtin_toast("Refresh failed: ${state.catalog_error}", .Error)
+                }
+                return ExtReply { view: .Some(store_list_view(state)), effects: [toast] }
+            }
+            if action == "detail" {
+                let id = item ?? ""
+                let .Some(entry) = store_find_entry(state.catalog, id) else {
+                    fail builtin_fail("Extension '${id}' not found")
+                }
+                let detail = store_detail_view(state.catalog, entry, state.installed.lookup(id))
+                return ExtReply {
+                    view: .None
+                    effects: [.Push { view: std.Box.new(move detail) }]
+                }
+            }
+            if action == "install" {
+                return store_handle_install(mut state, ctx, item ?? "", false)?
+            }
+            if action == "uninstall" {
+                return store_handle_uninstall(mut state, item ?? "", false)?
+            }
+            if action.starts_with("detail_install:") {
+                let id = action[15..action.len()].clone()
+                return store_handle_install(mut state, ctx, id, true)?
+            }
+            if action.starts_with("detail_uninstall:") {
+                let id = action[17..action.len()].clone()
+                return store_handle_uninstall(mut state, id, true)?
+            }
+            fail builtin_fail("Unknown store action: ${action}")
+        }
+        _ => ()
+    }
+    fail builtin_fail("Unknown store request")
+}

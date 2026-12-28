@@ -1,0 +1,11 @@
+api = 1
+id = "store"
+name = "Extension Store"
+description = "Browse, install and update official Heme extensions"
+icon = "bag"
+runtime = "builtin"
+
+[[commands]]
+id = "browse"
+title = "Extension Store"
+keyword = "store"

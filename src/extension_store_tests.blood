@@ -91,3 +91,25 @@ test "extension paths live under Library and ensure creates their folders" {
         assert !(std.sys.Fs.exists(paths.log) catch { std.sys.IoError { .. } => false })
     }
 }
+
+test "bundled store extension is enabled by default and disabling it persists" {
+    provide { std.sys.MemFs } {
+        let path = "/Library/Application Support/heme/extensions.json"
+        let fresh = ExtensionStore.load_from(path)
+        assert fresh.is_enabled(BUNDLED_STORE_EXT_ID, BUNDLED_STORE_DIR)
+        // A user-installed folder named "store" is not auto-enabled.
+        assert !fresh.is_enabled(BUNDLED_STORE_EXT_ID, "/cfg/extensions/store")
+
+        fresh.set_enabled(BUNDLED_STORE_EXT_ID, BUNDLED_STORE_DIR, false)
+        assert !fresh.is_enabled(BUNDLED_STORE_EXT_ID, BUNDLED_STORE_DIR)
+        fresh.save_to(path)?
+
+        let reloaded = ExtensionStore.load_from(path)
+        assert !reloaded.is_enabled(BUNDLED_STORE_EXT_ID, BUNDLED_STORE_DIR)
+
+        reloaded.set_enabled(BUNDLED_STORE_EXT_ID, BUNDLED_STORE_DIR, true)
+        assert reloaded.is_enabled(BUNDLED_STORE_EXT_ID, BUNDLED_STORE_DIR)
+        reloaded.save_to(path)?
+        assert ExtensionStore.load_from(path).is_enabled(BUNDLED_STORE_EXT_ID, BUNDLED_STORE_DIR)
+    }
+}

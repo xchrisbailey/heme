@@ -49,12 +49,12 @@ test "every extension that ships with Heme loads, stays off until chosen and has
         let scan = scan_all_extensions("${bt_root()}/extensions", "/nonexistent")
         for e in scan.failed { std.sys.Stdio.eprintln("${e.id}: ${e.message}") }
         assert scan.failed.is_empty()
-        assert scan.loaded.len() == 9u64
+        assert scan.loaded.len() == 10u64
         let keywords: Set<str> = Set.new()
         let store = ExtensionStore.new()
         for m in scan.loaded {
             assert m.bundled
-            assert !store.is_enabled(m.id, m.store_dir())
+            assert store.is_enabled(m.id, m.store_dir()) == is_default_enabled_extension(m.id, m.store_dir())
             if m.runtime is .Builtin { assert BuiltinHost.open(m.id, "/h").is_some() }
             for cmd in m.commands {
                 if !cmd.keyword.is_empty() { assert keywords.insert(cmd.keyword.clone()) }
@@ -696,5 +696,132 @@ test "apple music shows what plays, searches, plays by id and explains permissio
         assert calls.contains("verb search so'ng \\ $$(x)\n")
         assert calls.contains("verb song AB12\n")
         assert calls.contains("verb volume -10\n")
+    }
+}
+
+// ---- Extension Store
+
+test "store parses catalog JSON, validates ids and rejects malformed input" {
+    let raw = "{\"repo\":\"xchrisbailey/heme-extensions\",\"repo_url\":\"https://github.com/xchrisbailey/heme-extensions\",\"extensions\":[{\"id\":\"emoji\",\"name\":\"Emoji Picker\",\"version\":\"0.2.0\",\"icon\":\"face.smiling\",\"description\":\"Search emoji\",\"category\":\"Productivity\",\"runtime\":\"lua\",\"requirements\":\"None\",\"commands\":[{\"id\":\"search\",\"title\":\"Search Emoji\",\"keyword\":\"emoji\"}]},{\"id\":\"../bad\",\"name\":\"Bad\",\"runtime\":\"lua\"}]}"
+    let .Some(cat) = parse_store_catalog(raw) else { assert false; return }
+    assert cat.repo == "xchrisbailey/heme-extensions"
+    assert cat.extensions.len() == 1u64
+    assert cat.extensions[0].id == "emoji"
+    assert cat.extensions[0].version == "0.2.0"
+    assert cat.extensions[0].icon == "face.smiling"
+    assert cat.extensions[0].commands.len() == 1u64
+    assert is_valid_store_id("file-search")
+    assert !is_valid_store_id("")
+    assert !is_valid_store_id("-bad")
+    assert !is_valid_store_id("../escape")
+    assert !is_valid_store_id("Bad_ID")
+    assert parse_store_catalog("not json").is_none()
+    assert parse_store_catalog("{\"extensions\":{}}").is_none()
+}
+
+test "store browses, installs with auto-enable, detects updates, verifies sha256 and uninstalls" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-store-test-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        let home = "${root}/home"
+        let cache = "${root}/cache"
+        let cfg_home = "${root}/xdg"
+        let pkg_src = "${root}/repo/heme-extensions-main/extensions/demo-ext"
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.make_dir_all(cache)?
+        std.sys.Fs.make_dir_all(pkg_src)?
+
+        let toml = "api = 1\nid = \"demo-ext\"\nname = \"Demo Ext\"\ndescription = \"Demo\"\nicon = \"star\"\nruntime = \"lua\"\nentry = \"main.lua\"\n[[commands]]\nid = \"run\"\ntitle = \"Run Demo\"\nkeyword = \"demo\"\n"
+        std.sys.write_text("${pkg_src}/extension.toml", toml)?
+        std.sys.write_text("${pkg_src}/main.lua", "return {}\n")?
+
+        let tarball = "${root}/repo.tar.gz"
+        assert run_tool("/usr/bin/tar", ["-czf", tarball.clone(), "-C", "${root}/repo", "heme-extensions-main"], 5_000u64).ok
+
+        let sum_run = run_tool("/usr/bin/shasum", ["-a", "256", tarball.clone()], 5_000u64)
+        assert sum_run.ok
+        let good_sha = sum_run.stdout.trim().split(" ")[0].trim()
+
+        let catalog_path = "${root}/extensions.json"
+        let catalog_v1 = "{\"repo\":\"xchrisbailey/heme-extensions\",\"repo_url\":\"https://github.com/xchrisbailey/heme-extensions\",\"extensions\":[{\"id\":\"demo-ext\",\"name\":\"Demo Ext\",\"version\":\"0.1.0\",\"icon\":\"star\",\"description\":\"Demo extension\",\"category\":\"Utilities\",\"runtime\":\"lua\",\"requirements\":\"None\",\"download_url\":\"${tarball}\",\"sha256\":\"${good_sha}\",\"commands\":[{\"id\":\"run\",\"title\":\"Run Demo\",\"keyword\":\"demo\"}]}]}"
+        std.sys.write_text(catalog_path, catalog_v1)?
+
+        let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+        let env_map = try {
+            std.sys.EnvMap.empty()
+                .set("HOME", home)?
+                .set("XDG_CONFIG_HOME", cfg_home)?
+                .set("HEME_STORE_CATALOG_URL", catalog_path)?
+                .set("HEME_STORE_ARCHIVE_URL", tarball)?
+        } catch {
+            std.Malformed { .. } => std.sys.EnvMap.empty()
+        }
+
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let host = bt_host("store", home, cache)
+            let open_r = bt_call(mut host, "open", "{\"command\":\"browse\",\"query\":\"\"}")?
+            let items = bt_items(open_r)
+            assert items.len() == 1u64
+            assert items[0].id == "demo-ext"
+            assert items[0].accessory == "Utilities · Lua"
+
+            // Detail view pushes with Install & Enable action.
+            let det_r = bt_call(mut host, "action", "{\"command\":\"browse\",\"action\":\"detail\",\"item\":\"demo-ext\"}")?
+            assert det_r.effects.len() == 1u64
+            assert det_r.effects[0] is .Push { .. }
+
+            // Install writes files, writes .heme-store.json, and emits SetExtensionEnabled(true).
+            let inst_r = bt_call(mut host, "action", "{\"command\":\"browse\",\"action\":\"install\",\"item\":\"demo-ext\"}")?
+            let inst_dir = "${cfg_home}/heme/extensions/demo-ext"
+            assert std.sys.Fs.exists("${inst_dir}/extension.toml")?
+            assert std.sys.Fs.exists("${inst_dir}/.heme-store.json")?
+            let enabled_emitted = false
+            for ef in inst_r.effects {
+                if ef is .SetExtensionEnabled { id, dir, on } {
+                    assert id == "demo-ext"
+                    assert dir == inst_dir
+                    assert on
+                    enabled_emitted = true
+                }
+            }
+            assert enabled_emitted
+            let after_items = bt_items(inst_r)
+            assert after_items[0].accessory == "Installed"
+
+            // Bump catalog version to 0.2.0 and refresh -> shows update badge.
+            let catalog_v2 = catalog_v1.replace("\"0.1.0\"", "\"0.2.0\"")
+            std.sys.write_text(catalog_path, catalog_v2)?
+            let ref_r = bt_call(mut host, "action", "{\"command\":\"browse\",\"action\":\"refresh\",\"item\":\"demo-ext\"}")?
+            let ref_items = bt_items(ref_r)
+            assert ref_items[0].accessory == "Update 0.1.0 → 0.2.0"
+
+            // Bad SHA-256 refuses install and leaves no error crash.
+            let catalog_bad = catalog_v2.replace(good_sha, bad_sha)
+            std.sys.write_text(catalog_path, catalog_bad)?
+            let _ = bt_call(mut host, "action", "{\"command\":\"browse\",\"action\":\"refresh\",\"item\":\"demo-ext\"}")?
+            let bad_r = bt_call(mut host, "action", "{\"command\":\"browse\",\"action\":\"install\",\"item\":\"demo-ext\"}")?
+            let saw_err = false
+            for ef in bad_r.effects {
+                if ef is .Toast { message, tone: .Error } && message.contains("Checksum mismatch") {
+                    saw_err = true
+                }
+            }
+            assert saw_err
+
+            // Uninstall removes files and emits SetExtensionEnabled(false).
+            let uninst_r = bt_call(mut host, "action", "{\"command\":\"browse\",\"action\":\"uninstall\",\"item\":\"demo-ext\"}")?
+            assert !(std.sys.Fs.exists(inst_dir) catch { std.sys.IoError { .. } => false })
+            let disabled_emitted = false
+            for ef in uninst_r.effects {
+                if ef is .SetExtensionEnabled { id, dir, on } {
+                    assert id == "demo-ext"
+                    assert dir == inst_dir
+                    assert !on
+                    disabled_emitted = true
+                }
+            }
+            assert disabled_emitted
+        }
     }
 }
