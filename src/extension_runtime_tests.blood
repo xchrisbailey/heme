@@ -195,14 +195,12 @@ test "runtime falls through failed and too-old candidates" {
         std.sys.Fs.make_dir_all(ext_dir)?
         let entry = "${ext_dir}/main.ts"
 
-        let dir_broken_bun = "${root}/broken-bun"
-        rt_add_engine(dir_broken_bun, "bun", "not-run")?
         // Exit 1 on --version should make this candidate unusable.
+        let dir_broken_bun = "${root}/broken-bun"
         rt_write_file("${dir_broken_bun}/bun", "#!/bin/sh\necho broken >&2\nexit 1\n")?
         assert rt_chmod_exec("${dir_broken_bun}/bun")
 
         let dir_broken2 = "${root}/broken-bun-2"
-        rt_add_engine(dir_broken2, "bun", "1.0.0")?
         rt_write_file("${dir_broken2}/bun", "#!/bin/sh\nexit 1\n")?
         assert rt_chmod_exec("${dir_broken2}/bun")
 
@@ -365,10 +363,7 @@ test "runtime child_env replaces PATH and keeps other variables" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("PATH", "/old/bin")
         std.sys.Env.Test.set("FOO", "bar")
-        let entries: Vec<str> = match child_env("/new/path") {
-            .Some(items) => items
-            .None => []
-        }
+        let entries = child_env("/new/path")
         let saw_path = false
         let saw_foo = false
         let saw_old = false
@@ -388,10 +383,7 @@ test "runtime child_env replaces PATH and keeps other variables" {
         assert !saw_old
 
         std.sys.Env.Test.unset("PATH")
-        let entries2: Vec<str> = match child_env("/fresh/path") {
-            .Some(items) => items
-            .None => []
-        }
+        let entries2 = child_env("/fresh/path")
         let added_path = false
         for entry in entries2 {
             if entry == "PATH=/fresh/path" {
@@ -422,6 +414,13 @@ test "runtime discovers PATH from noisy login shell output" {
         assert discovered.contains("/etc/profiles/per-user/tester/bin")
         assert !discovered.contains("Welcome")
         assert !discovered.contains("__heme_path")
+
+        let exit_script = "#!/bin/sh\necho \"noise before\"\necho \"profile noise\" >&2\nfor last; do :; done\nPATH='${shell_path}' /bin/sh -c \"$$last\"\necho \"logout noise\"\nexit 1\n"
+        let exit_shell = "${root}/exit-shell"
+        rt_add_shell(exit_shell, exit_script)?
+        std.sys.Env.Test.set("SHELL", exit_shell)
+        let discovered_exit = discover_path_within(2_000_000_000u64)
+        assert discovered_exit == merge_path(shell_path, "/Users/tester", "tester")
     }
 }
 

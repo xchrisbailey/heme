@@ -12,25 +12,24 @@ pub struct LaunchError {
 }
 
 @derive(Copy, Eq)
-pub enum EngineKind {
+priv enum EngineKind {
     Bun
     Node
     Deno
 }
 
 @derive(Copy, Eq)
-pub struct EngineVersion {
-    pub major: u64
-    pub minor: u64
-    pub patch: u64
+priv struct EngineVersion {
+    major: u64
+    minor: u64
+    patch: u64
 }
 
-pub const ENGINE_PROBE_TIMEOUT_NS: u64 = 3_000_000_000u64
-
+priv const ENGINE_PROBE_TIMEOUT_NS: u64 = 3_000_000_000u64
 priv const RUNTIME_PATH_BEGIN: str = "__heme_path_begin_5d8c1a__"
 priv const RUNTIME_PATH_END: str = "__heme_path_end_5d8c1a__"
 
-pub fn choose_shell(shell: Option<str>) -> str {
+priv fn choose_shell(shell: Option<str>) -> str {
     if shell is .Some(path) {
         if !path.is_empty() && std.path.is_abs(path) {
             return path.clone()
@@ -39,7 +38,7 @@ pub fn choose_shell(shell: Option<str>) -> str {
     "/bin/zsh"
 }
 
-pub fn extract_between_markers(output: str, begin_marker: str, end_marker: str) -> Option<str> {
+priv fn extract_between_markers(output: str, begin_marker: str, end_marker: str) -> Option<str> {
     let start = try {
         std.text.find(output, begin_marker)?
     } catch {
@@ -58,7 +57,7 @@ pub fn extract_between_markers(output: str, begin_marker: str, end_marker: str) 
     .Some(raw.trim())
 }
 
-pub fn parse_leading_u64(text: str) -> Option<u64> {
+priv fn parse_leading_u64(text: str) -> Option<u64> {
     let n = text.len()
     let end: u64 = 0u64
     while end < n {
@@ -80,7 +79,7 @@ pub fn parse_leading_u64(text: str) -> Option<u64> {
     }
 }
 
-pub fn parse_engine_version(output: str) -> Option<EngineVersion> {
+priv fn parse_engine_version(output: str) -> Option<EngineVersion> {
     let trimmed = output.trim()
     if trimmed.is_empty() {
         return .None
@@ -108,7 +107,7 @@ pub fn parse_engine_version(output: str) -> Option<EngineVersion> {
     .Some(EngineVersion { major, minor, patch })
 }
 
-pub fn node_version_ok(version: EngineVersion) -> bool {
+priv fn node_version_ok(version: EngineVersion) -> bool {
     if version.major >= 24u64 {
         return true
     }
@@ -121,11 +120,11 @@ pub fn node_version_ok(version: EngineVersion) -> bool {
     false
 }
 
-pub fn format_engine_version(version: EngineVersion) -> str {
+priv fn format_engine_version(version: EngineVersion) -> str {
     "v${version.major}.${version.minor}.${version.patch}"
 }
 
-pub fn usual_dirs(home: str, user: str) -> Vec<str> {
+priv fn usual_dirs(home: str, user: str) -> Vec<str> {
     let out: Vec<str> = []
     if !home.is_empty() {
         out.push("${home}/.bun/bin")
@@ -143,30 +142,7 @@ pub fn usual_dirs(home: str, user: str) -> Vec<str> {
     move out
 }
 
-pub fn merge_path(raw_path: str, home: str, user: str) -> str {
-    let out: Vec<str> = []
-    let seen: Set<str> = Set.new()
-    let parts = std.path.split_paths(raw_path)
-    for part in parts {
-        if part.is_empty() || !std.path.is_abs(part) {
-            continue
-        }
-        if !seen.contains(part.clone()) {
-            seen.insert(part.clone())
-            out.push(part.clone())
-        }
-    }
-    let extras = usual_dirs(home, user)
-    for extra in extras {
-        if !seen.contains(extra.clone()) {
-            seen.insert(extra.clone())
-            out.push(extra.clone())
-        }
-    }
-    std.text.join(out, ":")
-}
-
-pub fn path_entries(path: str) -> Vec<str> {
+priv fn path_entries(path: str) -> Vec<str> {
     let out: Vec<str> = []
     let parts = std.path.split_paths(path)
     for part in parts {
@@ -178,7 +154,25 @@ pub fn path_entries(path: str) -> Vec<str> {
     move out
 }
 
-pub fn executable_name(engine: EngineKind) -> str {
+priv fn merge_path(raw_path: str, home: str, user: str) -> str {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for part in path_entries(raw_path) {
+        if !seen.contains(part.clone()) {
+            seen.insert(part.clone())
+            out.push(part.clone())
+        }
+    }
+    for extra in usual_dirs(home, user) {
+        if !seen.contains(extra.clone()) {
+            seen.insert(extra.clone())
+            out.push(extra.clone())
+        }
+    }
+    std.text.join(out, ":")
+}
+
+priv fn executable_name(engine: EngineKind) -> str {
     match engine {
         .Bun => "bun"
         .Node => "node"
@@ -186,22 +180,16 @@ pub fn executable_name(engine: EngineKind) -> str {
     }
 }
 
-pub fn engine_order(choice: EngineChoice) -> Vec<EngineKind> {
-    let out: Vec<EngineKind> = []
+priv fn engine_order(choice: EngineChoice) -> Vec<EngineKind> {
     match choice {
-        .Auto => {
-            out.push(.Bun)
-            out.push(.Node)
-            out.push(.Deno)
-        }
-        .Bun => out.push(.Bun)
-        .Node => out.push(.Node)
-        .Deno => out.push(.Deno)
+        .Auto => [.Bun, .Node, .Deno]
+        .Bun => [.Bun]
+        .Node => [.Node]
+        .Deno => [.Deno]
     }
-    move out
 }
 
-pub fn child_env_entries(path: str) -> Vec<str> needs { std.sys.Env } {
+pub fn child_env(path: str) -> Vec<str> needs { std.sys.Env } {
     let pairs = std.sys.Env.vars()
     let out: Vec<str> = Vec.with_capacity(pairs.len() + 1u64)
     let replaced = false
@@ -218,10 +206,6 @@ pub fn child_env_entries(path: str) -> Vec<str> needs { std.sys.Env } {
         out.push("PATH=${path}")
     }
     move out
-}
-
-pub fn child_env(path: str) -> Option<Vec<str>> needs { std.sys.Env } {
-    .Some(child_env_entries(path))
 }
 
 priv enum EngineSearch {
@@ -281,15 +265,13 @@ priv fn is_executable_file(path: str) -> bool needs { std.sys.Fs } {
 
 priv fn find_engine(engine: EngineKind, path: str, timeout_ns: u64) -> EngineSearch needs { std.sys.Fs, std.sys.Process } {
     let exe = executable_name(engine)
-    let dirs = path_entries(path)
     let old_version: Option<EngineVersion> = .None
-    for dir in dirs {
+    for dir in path_entries(path) {
         let candidate = std.path.join(dir, exe)
         if !is_executable_file(candidate) {
             continue
         }
-        let args: Vec<str> = []
-        args.push("--version")
+        let args: Vec<str> = ["--version"]
         let out_opt = run_capture(candidate, move args, timeout_ns)
         let .Some(out) = out_opt else { continue }
         if !exit_success(out.status) {
@@ -320,37 +302,34 @@ priv fn launch_error(message: str) -> LaunchError {
 }
 
 priv fn ts_launch_spec(engine: EngineKind, program: str, entry_path: str, manifest: ExtensionManifest, path: str) -> LaunchSpec {
-    let args: Vec<str> = []
-    match engine {
-        .Bun => {
-            args.push("run")
-            args.push(entry_path.clone())
-        }
-        .Node => args.push(entry_path.clone())
-        .Deno => {
-            args.push("run")
-            args.push("-A")
-            args.push(entry_path.clone())
-        }
+    let args: Vec<str> = match engine {
+        .Bun => ["run", entry_path.clone()]
+        .Node => [entry_path.clone()]
+        .Deno => ["run", "-A", entry_path.clone()]
     }
     LaunchSpec { program: program.clone(), args: move args, cwd: manifest.dir.clone(), path: path.clone() }
 }
 
-pub fn resolve_launch(manifest: ExtensionManifest, path: str) -> LaunchSpec needs { std.sys.Fs, std.sys.Process } fails { LaunchError } {
-    resolve_launch_within(manifest, path, ENGINE_PROBE_TIMEOUT_NS)?
+priv fn launch_failure_message(choice: EngineChoice, too_old: Option<EngineVersion>) -> str {
+    match choice {
+        .Auto => "This extension needs Bun, Node 22.18 or later, or Deno."
+        .Bun => "This extension needs Bun, but Bun was not found on PATH."
+        .Deno => "This extension needs Deno, but Deno was not found on PATH."
+        .Node => match too_old {
+            .Some(version) => "This extension needs Node 22.18 or later, but found Node ${format_engine_version(version)}."
+            .None => "This extension needs Node 22.18 or later, but Node was not found on PATH."
+        }
+    }
 }
 
-pub fn resolve_launch_within(manifest: ExtensionManifest, path: str, timeout_ns: u64) -> LaunchSpec needs { std.sys.Fs, std.sys.Process } fails { LaunchError } {
+priv fn resolve_launch_within(manifest: ExtensionManifest, path: str, timeout_ns: u64) -> LaunchSpec needs { std.sys.Fs, std.sys.Process } fails { LaunchError } {
     let entry_path = std.path.join(manifest.dir, manifest.entry)
     match manifest.runtime {
         .Lua => {
             let self_program = std.sys.Process.self_path() catch {
                 std.sys.IoError { .. } => fail launch_error("Could not find Heme's own executable to start the Lua extension.")
             }
-            let args: Vec<str> = []
-            args.push("--extension-host")
-            args.push("lua")
-            args.push(manifest.dir.clone())
+            let args: Vec<str> = ["--extension-host", "lua", manifest.dir.clone()]
             LaunchSpec { program: self_program, args: move args, cwd: manifest.dir.clone(), path: path.clone() }
         }
         .Exec => LaunchSpec {
@@ -359,40 +338,33 @@ pub fn resolve_launch_within(manifest: ExtensionManifest, path: str, timeout_ns:
             cwd: manifest.dir.clone()
             path: path.clone()
         }
-        .TypeScript => match manifest.engine {
-            .Auto => {
-                let order = engine_order(.Auto)
-                for engine in order {
-                    match find_engine(engine, path, timeout_ns) {
-                        .Found { program } => return ts_launch_spec(engine, program, entry_path, manifest, path)
-                        .TooOld { .. } => {}
-                        .NotFound => {}
+        .TypeScript => {
+            let too_old: Option<EngineVersion> = .None
+            for engine in engine_order(manifest.engine) {
+                match find_engine(engine, path, timeout_ns) {
+                    .Found { program } => return ts_launch_spec(engine, program, entry_path, manifest, path)
+                    .TooOld { version } => {
+                        if too_old.is_none() {
+                            too_old = .Some(version)
+                        }
                     }
+                    .NotFound => {}
                 }
-                fail launch_error("This extension needs Bun, Node 22.18 or later, or Deno.")
             }
-            .Bun => match find_engine(.Bun, path, timeout_ns) {
-                .Found { program } => ts_launch_spec(.Bun, program, entry_path, manifest, path)
-                _ => fail launch_error("This extension needs Bun, but Bun was not found on PATH.")
-            }
-            .Node => match find_engine(.Node, path, timeout_ns) {
-                .Found { program } => ts_launch_spec(.Node, program, entry_path, manifest, path)
-                .TooOld { version } => fail launch_error("This extension needs Node 22.18 or later, but found Node ${format_engine_version(version)}.")
-                .NotFound => fail launch_error("This extension needs Node 22.18 or later, but Node was not found on PATH.")
-            }
-            .Deno => match find_engine(.Deno, path, timeout_ns) {
-                .Found { program } => ts_launch_spec(.Deno, program, entry_path, manifest, path)
-                _ => fail launch_error("This extension needs Deno, but Deno was not found on PATH.")
-            }
+            fail launch_error(launch_failure_message(manifest.engine, too_old))
         }
     }
+}
+
+pub fn resolve_launch(manifest: ExtensionManifest, path: str) -> LaunchSpec needs { std.sys.Fs, std.sys.Process } fails { LaunchError } {
+    resolve_launch_within(manifest, path, ENGINE_PROBE_TIMEOUT_NS)?
 }
 
 pub fn discover_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     discover_path_within(ENGINE_PROBE_TIMEOUT_NS)
 }
 
-pub fn discover_path_within(timeout_ns: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+priv fn discover_path_within(timeout_ns: u64) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let shell = choose_shell(std.sys.Env.var("SHELL"))
     let shell_exists_opt: Option<bool> = try {
         .Some(std.sys.Fs.exists(shell)?)
@@ -402,19 +374,13 @@ pub fn discover_path_within(timeout_ns: u64) -> str needs { std.sys.Env, std.sys
     let shell_exists = shell_exists_opt ?? false
     let probe = "printf '%s' '${RUNTIME_PATH_BEGIN}'; printenv PATH; printf '%s' '${RUNTIME_PATH_END}'"
     let out_opt: Option<std.sys.Output> = if shell_exists {
-        let args: Vec<str> = []
-        args.push("-ilc")
-        args.push(probe)
+        let args: Vec<str> = ["-ilc", probe]
         run_capture(shell, move args, timeout_ns)
     } else {
         .None
     }
     let discovered: Option<str> = match out_opt {
-        .Some(out) => if exit_success(out.status) {
-            extract_between_markers(out.stdout, RUNTIME_PATH_BEGIN, RUNTIME_PATH_END)
-        } else {
-            .None
-        }
+        .Some(out) => extract_between_markers(out.stdout, RUNTIME_PATH_BEGIN, RUNTIME_PATH_END)
         .None => .None
     }
     let raw_path: str = match discovered {
