@@ -294,6 +294,112 @@ priv fn update_action_msg(
     }
 }
 
+priv fn theme_tile_key(id: ThemeId) -> str {
+    match id {
+        .BloodRush => "tile_blood_rush"
+        .NeonRonin => "tile_neon_ronin"
+        .SpiritGrove => "tile_spirit_grove"
+        .PixelDungeon => "tile_pixel_dungeon"
+        .Glass => "tile_glass"
+    }
+}
+
+priv fn theme_tile_name(id: ThemeId) -> str {
+    match id {
+        .BloodRush => "Blood Rush"
+        .NeonRonin => "Neon Ronin"
+        .SpiritGrove => "Spirit Grove"
+        .PixelDungeon => "Pixel Dungeon"
+        .Glass => "Glass"
+    }
+}
+
+priv fn theme_tile_msg_index(id: ThemeId) -> u64 {
+    match id {
+        .BloodRush => 3u64
+        .NeonRonin => 4u64
+        .SpiritGrove => 5u64
+        .PixelDungeon => 6u64
+        .Glass => 0u64
+    }
+}
+
+priv fn draw_theme_tile(mut v: ui.View<LauncherMsg>, id: ThemeId, active: bool) {
+    let tile = palette_for(id, .Dark)
+    let key = theme_tile_key(id)
+    let name = theme_tile_name(id)
+    v.stack(key, ui.Box { w: .Fill, h: .Fixed { pt: 56.0 } }) { mut v =>
+        let action_id = v.scope_id().child("action")
+        let tile_bg = ui.Color.with_alpha(tile.panel_bg, 1.0)
+        let hover_bg = ui.Color.mix_srgb(tile_bg, tile.text_primary, 0.07)
+        let pressed_bg = ui.Color.mix_srgb(tile_bg, tile.text_primary, 0.14)
+        let border = if active {
+            tile.running_dot
+        } else {
+            ui.Color.with_alpha(tile.panel_border, 0.4)
+        }
+        let st = v.style(ui.Style {
+            bg: .Some(tile_bg)
+            hover_bg: .Some(hover_bg)
+            pressed_bg: .Some(pressed_bg)
+            border_w: if active { 2.0 } else { 1.0 }
+            border: .Some(border)
+            radius: panel_radius(id)
+            focus_for: action_id
+        })
+        v.button_box(
+            "action",
+            name,
+            ui.Sizing.Fill,
+            ui.Sizing.Fill,
+            st,
+            LauncherMsg.SelectTheme(theme_tile_msg_index(id)),
+        )
+        v.describe(if active { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
+        let content_st = v.style(ui.Style { pad: ui.Insets.xy(10.0, 8.0) })
+        v.col("content", ui.Box {
+            w: .Fill
+            h: .Fill
+            justify: .SpaceBetween
+            style: content_st
+        }) { mut v =>
+            v.decorative()
+            v.row("top", ui.Box {
+                w: .Fill
+                h: .Hug
+                align: .Center
+                justify: .SpaceBetween
+            }) { mut v =>
+                let name_st = v.style(ui.Style {
+                    color: .Some(tile.text_primary)
+                    font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+                })
+                v.text("name", name, name_st)
+                if active {
+                    v.icon(
+                        "check",
+                        "checkmark",
+                        ui.Size { w: 11.0, h: 11.0 },
+                        ui.IconSpec {
+                            kind: .Symbol
+                            pt_size: 11.0
+                            tint: .Color { color: tile.running_dot }
+                        },
+                    )
+                }
+            }
+            v.row("dots", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                let dot_a = v.style(ui.Style { bg: .Some(tile.accent), radius: 4.0 })
+                let dot_b = v.style(ui.Style { bg: .Some(tile.running_dot), radius: 4.0 })
+                let dot_c = v.style(ui.Style { bg: .Some(tile.row_selected_bg), radius: 4.0 })
+                v.rect("dot_a", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_a })
+                v.rect("dot_b", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_b })
+                v.rect("dot_c", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: dot_c })
+            }
+        }
+    }
+}
+
 priv fn draw_settings_mode(
     app: LauncherApp,
     pal: HemePalette,
@@ -302,6 +408,7 @@ priv fn draw_settings_mode(
     mut v: ui.View<LauncherMsg>,
 ) {
     let theme = app.state.effective_theme
+    let theme_id = app.state.theme_id()
     let no_mods = ui.Mods {}
     let cmd = ui.Mods { cmd: true }
     v.key(.Escape, no_mods, .EscapePressed)
@@ -342,12 +449,14 @@ priv fn draw_settings_mode(
         pad: ui.Insets.xy(18.0, 0.0)
     }) { mut v =>
         v.text("st_title", "Settings", title_style)
-        ui.kit.button(
+        heme_button(
             mut v,
             "back_btn",
             "Esc Back",
             ui.kit.ButtonStyle { kind: .Ghost, size: .Sm },
             theme,
+            theme_id,
+            pal,
             .EscapePressed,
         )
     }
@@ -382,21 +491,25 @@ priv fn draw_settings_mode(
                     pill_style,
                 )
                 if recording {
-                    ui.kit.button(
+                    heme_button(
                         mut v,
                         "hk_cancel",
                         "Cancel",
                         ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
                         theme,
+                        theme_id,
+                        pal,
                         .CancelRecordHotkey,
                     )
                 } else {
-                    ui.kit.button(
+                    heme_button(
                         mut v,
                         "hk_rec",
                         "Record Shortcut",
                         ui.kit.ButtonStyle { kind: .Primary, size: .Sm },
                         theme,
+                        theme_id,
+                        pal,
                         .StartRecordHotkey,
                     )
                 }
@@ -414,13 +527,15 @@ priv fn draw_settings_mode(
                 v.text("login_t", "Launch at Login", label_style)
                 v.text("login_s", login_status_caption(app.state.login_status), sub_style)
             }
-            ui.kit.switch(
+            heme_switch(
                 mut v,
                 "login_sw",
                 "Launch at Login",
                 app.state.config.launch_at_login,
                 .ToggleLoginItem,
                 theme,
+                theme_id,
+                pal,
             )
         }
 
@@ -435,13 +550,15 @@ priv fn draw_settings_mode(
                 v.text("menubar_t", "Menu Bar Icon", label_style)
                 v.text("menubar_s", "Show Heme icon in the macOS menu bar", sub_style)
             }
-            ui.kit.switch(
+            heme_switch(
                 mut v,
                 "menubar_sw",
                 "Menu Bar Icon",
                 app.state.config.show_menu_bar_icon,
                 .ToggleMenuBarIcon,
                 theme,
+                theme_id,
+                pal,
             )
         }
 
@@ -459,24 +576,28 @@ priv fn draw_settings_mode(
             v.row("upd_ctrls", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
                 let btn_kind = update_action_button_kind(app.state.update_state)
                 if update_action_msg(app.state.install_capability, app.state.update_state) is .Some(act_msg) {
-                    ui.kit.button(
+                    heme_button(
                         mut v,
                         "upd_act_btn",
                         app.state.update_button_label,
                         ui.kit.ButtonStyle { kind: btn_kind, size: .Sm },
                         theme,
+                        theme_id,
+                        pal,
                         move act_msg,
                     )
                 } else {
                     v.text("upd_busy", app.state.update_button_label, sub_style)
                 }
-                ui.kit.switch(
+                heme_switch(
                     mut v,
                     "upd_sw",
                     "Automatic Updates",
                     app.state.config.auto_check_updates,
                     .ToggleAutoCheckUpdates,
                     theme,
+                    theme_id,
+                    pal,
                 )
             }
         }
@@ -493,15 +614,35 @@ priv fn draw_settings_mode(
                 v.text("theme_t", "Appearance", label_style)
                 v.text("theme_s", "Follow macOS or pin Dark / Light glass", sub_style)
             }
-            ui.kit.segments(
+            heme_segments(
                 mut v,
                 "theme_seg",
                 theme_labels.view_of(),
                 theme_to_segment_index(app.state.config.theme),
                 210.0,
                 theme,
+                theme_id,
+                pal,
                 |ix| LauncherMsg.SelectTheme(ix),
             )
+        }
+
+        // Themes block
+        v.col("themes_block", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+            v.col("themes_lbls", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                v.text("themes_t", "Themes", label_style)
+                v.text(
+                    "themes_s",
+                    "Art, colors and all. Pick System, Dark or Light to go back.",
+                    sub_style,
+                )
+            }
+            v.row("themes_row", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+                draw_theme_tile(mut v, .BloodRush, theme_id == .BloodRush)
+                draw_theme_tile(mut v, .NeonRonin, theme_id == .NeonRonin)
+                draw_theme_tile(mut v, .SpiritGrove, theme_id == .SpiritGrove)
+                draw_theme_tile(mut v, .PixelDungeon, theme_id == .PixelDungeon)
+            }
         }
 
         if status_note is .Some(note) {
@@ -519,12 +660,14 @@ priv fn draw_settings_mode(
         pad: ui.Insets.xy(18.0, 0.0)
     }) { mut v =>
         v.text("cfg_hint", app.state.settings_footer_text, sub_style)
-        ui.kit.button(
+        heme_button(
             mut v,
             "quit_btn",
             "Quit Heme",
             ui.kit.ButtonStyle { kind: .Danger, size: .Sm },
             theme,
+            theme_id,
+            pal,
             .QuitRequested,
         )
     }
