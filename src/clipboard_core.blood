@@ -71,6 +71,8 @@ pub fn clipboard_rebuild_view(mut app: LauncherApp, token: u64) -> Vec<LauncherA
         enabled: app.state.config.clipboard_history
         access: MacPlatform.clipboard_behavior()
         trusted: MacPlatform.accessibility_trusted()
+        // Only the types are looked at here, and only while recording is on.
+        secure: app.state.config.clipboard_history && MacPlatform.clipboard_probe().skip is .SecureInput
     }
     let dir = clipboard_dir_for(app.state.home)
     let data = clip_build_view(app.state.clip_store, dir, vs, app.now_s)
@@ -79,6 +81,15 @@ pub fn clipboard_rebuild_view(mut app: LauncherApp, token: u64) -> Vec<LauncherA
     let notice = clip_view_notice(vs)
     clipboard_set_top_notice(mut app, notice)
     move actions
+}
+
+priv fn clipboard_rebuild_after(mut app: LauncherApp, token: u64, saved: bool) -> Vec<LauncherAction> needs {
+    std.sys.Fs,
+    MacPlatform,
+} {
+    let out = clipboard_rebuild_view(mut app, token)
+    if !saved { clipboard_set_top_notice(mut app, CLIP_SAVE_FAILED_NOTICE) }
+    move out
 }
 
 pub fn clipboard_refresh_open_view(mut app: LauncherApp) -> Vec<LauncherAction> needs {
@@ -200,25 +211,25 @@ priv fn clipboard_handle_action(
         return clipboard_hide_with_target(mut app, token, 0i32, .OpenTarget { target: CLIP_PASTE_PRIVACY_URL.clone() })
     }
     if action_id == CLIP_ACTION_CLEAR {
-        let _ = app.state.clip_store.clear(dir)
-        return clipboard_rebuild_view(mut app, token)
+        let saved = app.state.clip_store.clear(dir)
+        return clipboard_rebuild_after(mut app, token, saved)
     }
     let .Some(id) = item else { return clipboard_rebuild_view(mut app, token) }
     let entry_opt = app.state.clip_store.find(id)
     let .Some(entry) = entry_opt else { return clipboard_rebuild_view(mut app, token) }
     if action_id == CLIP_ACTION_PIN || action_id == CLIP_ACTION_UNPIN {
         let pin_on = action_id == CLIP_ACTION_PIN
-        let _ = app.state.clip_store.set_pinned(dir, entry.id, pin_on)
-        return clipboard_rebuild_view(mut app, token)
+        let saved = app.state.clip_store.set_pinned(dir, entry.id, pin_on)
+        return clipboard_rebuild_after(mut app, token, saved)
     }
     if action_id == CLIP_ACTION_DELETE {
-        let _ = app.state.clip_store.delete(dir, entry.id)
-        return clipboard_rebuild_view(mut app, token)
+        let saved = app.state.clip_store.delete(dir, entry.id)
+        return clipboard_rebuild_after(mut app, token, saved)
     }
     if action_id == CLIP_ACTION_OPEN_LINK {
         let text = clip_entry_full_text(entry, dir)
         let target = text.trim()
-        if target.is_empty() || !is_single_scheme_url(target) {
+        if !clip_is_single_url(target) {
             return clipboard_rebuild_view(mut app, token)
         }
         return clipboard_hide_with_target(mut app, token, 0i32, .OpenTarget { target: target.clone() })
@@ -228,55 +239,18 @@ priv fn clipboard_handle_action(
         let .Some(path) = path_opt else { return clipboard_rebuild_view(mut app, token) }
         return clipboard_hide_with_target(mut app, token, 0i32, .RevealPath { path })
     }
-    if action_id == CLIP_ACTION_COPY {
+    if action_id == CLIP_ACTION_COPY || action_id == CLIP_ACTION_PASTE {
         if !clipboard_write_entry(entry, dir) {
             return clipboard_rebuild_view(mut app, token)
         }
-        let restore_pid = app.state.prev_app_pid
-        return clipboard_hide_panel(mut app, token, restore_pid)
-    }
-    if action_id == CLIP_ACTION_PASTE {
-        if !MacPlatform.accessibility_trusted() {
-            if !clipboard_write_entry(entry, dir) {
-                return clipboard_rebuild_view(mut app, token)
-            }
-            let restore_pid = app.state.prev_app_pid
-            return clipboard_hide_panel(mut app, token, restore_pid)
+        let target_pid = app.state.prev_app_pid
+        let out = clipboard_hide_panel(mut app, token, target_pid)
+        if action_id == CLIP_ACTION_PASTE && target_pid > 0i32 && MacPlatform.accessibility_trusted() {
+            out.push(.PasteKey { target_pid })
         }
-        let restore_pid = app.state.prev_app_pid
-        if restore_pid <= 0i32 {
-            if !clipboard_write_entry(entry, dir) {
-                return clipboard_rebuild_view(mut app, token)
-            }
-            return clipboard_hide_panel(mut app, token, 0i32)
-        }
-        if !clipboard_write_entry(entry, dir) {
-            return clipboard_rebuild_view(mut app, token)
-        }
-        let out = clipboard_hide_panel(mut app, token, restore_pid)
-        out.push(.PasteKey { target_pid: restore_pid })
         return move out
     }
     clipboard_rebuild_view(mut app, token)
-}
-
-fn is_single_scheme_url(t: str) -> bool {
-    let sep_opt: Option<u64> = try { .Some(std.text.find(t, "://")?) } catch { std.NotFound { .. } => .None }
-    let .Some(sep) = sep_opt else { return false }
-    if sep == 0u64 || sep + 3u64 >= t.len() { return false }
-    for i in 0..t.len() {
-        let b = t.byte(i)
-        if b <= 32u8 || b == 127u8 { return false }
-    }
-    let first = t.byte(0u64)
-    if !((first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8)) { return false }
-    for i in 1..sep {
-        let b = t.byte(i)
-        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
-            || b == 43u8 || b == 45u8 || b == 46u8
-        if !ok { return false }
-    }
-    true
 }
 
 pub fn clipboard_handle_request(

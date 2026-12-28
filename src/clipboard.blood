@@ -22,11 +22,14 @@ pub const CLIP_PASTE_PRIVACY_URL: str = "x-apple.systempreferences:com.apple.pre
 pub const CLIP_MAX_TEXT_BYTES: u64 = 1048576u64
 pub const CLIP_MAX_IMAGE_BYTES: u64 = 20971520u64
 pub const CLIP_MAX_FILES_BYTES: u64 = 262144u64
+// The index holds this much of every text, so listing and searching never open the content files.
 pub const CLIP_INLINE_TEXT_MAX: u64 = 4096u64
 pub const CLIP_PREVIEW_MAX_BYTES: u64 = 120u64
-pub const CLIP_SEARCH_TEXT_LIMIT: u64 = 16384u64
 pub const CLIP_INDEX_VERSION: u64 = 1u64
 pub const CLIP_NOT_TRUSTED_NOTICE: str = "Accessibility off: Return copies instead of pastes."
+pub const CLIP_SECURE_NOTICE: str = "Not recording: an app has secure keyboard entry on."
+pub const CLIP_ASK_NOTICE: str = "macOS asks about each copy. Press ⌘K to change that."
+pub const CLIP_SAVE_FAILED_NOTICE: str = "Could not update the stored history."
 
 @derive(Copy, Eq)
 pub enum ClipAccess {
@@ -236,12 +239,15 @@ priv fn clip_quarantine_index(dir: str, now_s: u64) needs { std.sys.Fs } {
     }
 }
 
-priv fn clip_cleanup_orphans(dir: str, store: ClipStore) needs { std.sys.Fs } {
-    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+// Removes content files that no item uses, and unreadable indexes set aside earlier. Both hold copied text,
+// so they must not outlive the history. Returns whether everything it wanted to remove is gone.
+priv fn clip_cleanup_orphans(dir: str, store: ClipStore) -> bool needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return !clip_fs_exists(dir) }
+    let ok = true
     for entry in entries {
         let name = entry.name
-        if name == "index.json" || name.starts_with("index.json.corrupt") { continue }
-        if !(name.ends_with(".txt") || name.ends_with(".png")) { continue }
+        let content = name.ends_with(".txt") || name.ends_with(".png")
+        if !content && !name.starts_with("index.json.corrupt") { continue }
         let referenced = for i in 0..store.items.len() {
             if store.items[i].content_file == name { break true }
         } else {
@@ -249,9 +255,11 @@ priv fn clip_cleanup_orphans(dir: str, store: ClipStore) needs { std.sys.Fs } {
         }
         if !referenced {
             let path = clipboard_content_path(dir, name)
-            let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+            let removed = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+            if !removed { ok = false }
         }
     }
+    ok
 }
 
 pub fn ClipStore.load_from(dir: str, now_s: u64) -> ClipStore needs { std.sys.Fs } {
@@ -265,7 +273,11 @@ pub fn ClipStore.load_from(dir: str, now_s: u64) -> ClipStore needs { std.sys.Fs
         return move store
     }
     let text = try { std.sys.Fs.read_text(index_path)? } catch {
-        std.sys.IoError { .. } => return move store
+        // The next copy writes a new index, so an unreadable one is set aside like a corrupt one.
+        std.sys.IoError { .. } => {
+            clip_quarantine_index(dir, now_s)
+            return move store
+        }
         std.Malformed { .. } => {
             clip_quarantine_index(dir, now_s)
             return move store
@@ -286,7 +298,7 @@ pub fn ClipStore.load_from(dir: str, now_s: u64) -> ClipStore needs { std.sys.Fs
         if !entry.content_file.is_empty() && !clip_safe_content_name(entry.content_file) { continue }
         store.items.push(move entry)
     }
-    clip_cleanup_orphans(dir, store)
+    let _ = clip_cleanup_orphans(dir, store)
     move store
 }
 
@@ -448,9 +460,9 @@ pub fn ClipStore.apply_limits(mut store: ClipStore, dir: str, now_s: u64, max_it
     } else {
         false
     }
-    let pinned = clip_pinned_count(store)
-    let has_unpinned = pinned < store.items.len()
-    let needs_trim = max_items > 0u64 && store.items.len() > max_items && has_unpinned
+    // Pinned items do not use up the limit, or enough of them would push out every new copy.
+    let limit = clip_pinned_count(store) + max_items
+    let needs_trim = max_items > 0u64 && store.items.len() > limit
     if !needs_expire && !needs_trim {
         return false
     }
@@ -465,7 +477,7 @@ pub fn ClipStore.apply_limits(mut store: ClipStore, dir: str, now_s: u64, max_it
         }
     }
     store.items = move keep
-    while max_items > 0u64 && store.items.len() > max_items {
+    while max_items > 0u64 && store.items.len() > limit {
         let n = store.items.len()
         if n == 0u64 || store.items[n - 1u64].pinned { break }
         let removed = try { store.items.pop()? } catch { std.NotFound { .. } => break }
@@ -491,7 +503,6 @@ pub fn ClipStore.add_capture(
         .Text => if clip_is_single_url(cap.text) { "link" } else { "text" }
     }
     let text = ""
-    let image_bytes: Vec<u8> = []
     let files: Vec<str> = []
     let width = cap.width
     let height = cap.height
@@ -513,8 +524,7 @@ pub fn ClipStore.add_capture(
         }
     } else if kind == "image" {
         if cap.png.is_empty() || cap.png.len() > CLIP_MAX_IMAGE_BYTES { return false }
-        image_bytes = cap.png.clone()
-        fp = clip_fingerprint_bytes("image", image_bytes.view_of())
+        fp = clip_fingerprint_bytes("image", cap.png.view_of())
         preview = if width > 0u64 && height > 0u64 {
             "Image ${width}×${height}"
         } else {
@@ -547,9 +557,8 @@ pub fn ClipStore.add_capture(
     }
     if existing_ix is .Some(ix) {
         let entry = try { store.items.remove(ix)? } catch { std.NotFound { .. } => return false }
+        // The source stays as it was: pasting from Heme copies the item again while another app is in front.
         entry.created_s = now_s
-        entry.source_app = source_app.clone()
-        entry.source_name = source_name.clone()
         let at = if entry.pinned { 0u64 } else { clip_pinned_count(store) }
         clip_insert_at(mut store, at, move entry)
         let _ = store.apply_limits(dir, now_s, max_items, max_days)
@@ -567,7 +576,7 @@ pub fn ClipStore.add_capture(
         if !clip_ensure_dir(dir) { return false }
         if !clip_write_text(clipboard_content_path(dir, content_name), content_text) { return false }
     }
-    let stored_text = if content_name.is_empty() { text.clone() } else { "" }
+    let stored_text = clip_cut_text(text, CLIP_INLINE_TEXT_MAX)
     let entry = ClipEntry {
         id: id.clone()
         kind: kind.clone()
@@ -603,8 +612,7 @@ pub fn ClipStore.set_pinned(mut store: ClipStore, dir: str, id: str, pinned: boo
     entry.pinned = pinned
     let at = if pinned { 0u64 } else { clip_pinned_count(store) }
     clip_insert_at(mut store, at, move entry)
-    let _ = store.save_to(dir)
-    true
+    store.save_to(dir)
 }
 
 pub fn ClipStore.delete(mut store: ClipStore, dir: str, id: str) -> bool needs { std.sys.Fs } {
@@ -618,17 +626,17 @@ pub fn ClipStore.delete(mut store: ClipStore, dir: str, id: str) -> bool needs {
     let .Some(ix) = ix_opt else { return false }
     let entry = try { store.items.remove(ix)? } catch { std.NotFound { .. } => return false }
     clip_remove_content(dir, entry)
-    let _ = store.save_to(dir)
-    true
+    store.save_to(dir)
 }
 
+/// Forgets everything and removes every file holding copied content, including ones an unreadable index
+/// left behind. Returns false when a file could not be removed.
 pub fn ClipStore.clear(mut store: ClipStore, dir: str) -> bool needs { std.sys.Fs } {
-    while store.items.len() > 0u64 {
-        let entry = try { store.items.pop()? } catch { std.NotFound { .. } => break }
-        clip_remove_content(dir, entry)
-    }
-    let _ = store.save_to(dir)
-    true
+    store.items = []
+    let index_path = clipboard_index_path(dir)
+    let gone = !clip_fs_exists(index_path)
+        || try { std.sys.Fs.remove(index_path)?; true } catch { std.sys.IoError { .. } => false }
+    clip_cleanup_orphans(dir, store) && gone
 }
 
 pub fn ClipStore.find(store: ClipStore, id: str) -> Option<ClipEntry> {
@@ -640,40 +648,10 @@ pub fn ClipStore.find(store: ClipStore, id: str) -> Option<ClipEntry> {
     .None
 }
 
-fn clip_valid_utf8_prefix(bytes: [u8]) -> u64 {
-    let n = bytes.len()
-    if n == 0u64 { return 0u64 }
-    let cut = n
-    let back: u64 = 0u64
-    while cut > 0u64 && back < 4u64 && (bytes[cut - 1u64] & 0xC0u8) == 0x80u8 {
-        cut = cut - 1u64
-        back = back + 1u64
-    }
-    if cut == 0u64 { return n }
-    let lead = bytes[cut - 1u64]
-    let need = if lead < 0x80u8 {
-        1u64
-    } else if lead >= 0xF0u8 {
-        4u64
-    } else if lead >= 0xE0u8 {
-        3u64
-    } else if lead >= 0xC0u8 {
-        2u64
-    } else {
-        1u64
-    }
-    let have = n - (cut - 1u64)
-    if have < need {
-        cut - 1u64
-    } else {
-        n
-    }
-}
-
 pub fn clip_entry_full_text(entry: ClipEntry, dir: str) -> str needs { std.sys.Fs } {
     if entry.kind != "text" && entry.kind != "link" { return "" }
-    if !entry.text.is_empty() { return entry.text.clone() }
-    if entry.content_file.is_empty() || !clip_safe_content_name(entry.content_file) { return "" }
+    if entry.content_file.is_empty() { return entry.text.clone() }
+    if !clip_safe_content_name(entry.content_file) { return "" }
     let path = clipboard_content_path(dir, entry.content_file)
     try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { .. } => return ""
@@ -689,30 +667,12 @@ pub fn clip_entry_image(entry: ClipEntry, dir: str) -> Vec<u8> needs { std.sys.F
     try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => [] }
 }
 
-pub fn clip_entry_search_text(entry: ClipEntry, dir: str) -> str needs { std.sys.Fs } {
-    if entry.kind == "files" {
-        let b = std.text.Builder.new()
-        for i in 0..entry.files.len() {
-            if i > 0u64 { b.push_str(" ") }
-            b.push_str(entry.files[i])
-        }
-        return b.finish()
+pub fn clip_entry_search_text(entry: ClipEntry) -> str {
+    match entry.kind {
+        "files" => std.text.join(entry.files, " ")
+        "image" => entry.preview.clone()
+        _ => entry.text.clone()
     }
-    if entry.kind == "image" {
-        return entry.preview.clone()
-    }
-    if !entry.text.is_empty() {
-        return clip_cut_text(entry.text, CLIP_SEARCH_TEXT_LIMIT)
-    }
-    if entry.content_file.is_empty() || !clip_safe_content_name(entry.content_file) {
-        return ""
-    }
-    let path = clipboard_content_path(dir, entry.content_file)
-    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "" }
-    let view = bytes.view_of()
-    let capped = if view.len() > CLIP_SEARCH_TEXT_LIMIT { view[0u64..CLIP_SEARCH_TEXT_LIMIT] } else { view }
-    let len = clip_valid_utf8_prefix(capped)
-    try { std.text.from_utf8_slice(capped[0u64..len])? } catch { std.Malformed { .. } => return "" }
 }
 
 pub fn clip_store_entry_has_file(entry: ClipEntry) -> bool needs { std.sys.Fs } {
@@ -739,8 +699,9 @@ priv fn clip_action(id: str, title: str) -> ExtAction {
     ExtAction { id: id.clone(), title: title.clone(), effects: .None }
 }
 
-pub fn clip_item_actions(entry: ClipEntry, trusted: bool) -> Vec<ExtAction> needs { std.sys.Fs } {
+pub fn clip_item_actions(entry: ClipEntry, vs: ClipViewState) -> Vec<ExtAction> needs { std.sys.Fs } {
     let acts: Vec<ExtAction> = []
+    let trusted = vs.trusted
     if trusted {
         acts.push(clip_action(CLIP_ACTION_PASTE, "Paste"))
     }
@@ -759,6 +720,9 @@ pub fn clip_item_actions(entry: ClipEntry, trusted: bool) -> Vec<ExtAction> need
     }
     if !trusted {
         acts.push(clip_action(CLIP_ACTION_OPEN_ACCESSIBILITY, "Open System Settings"))
+    }
+    if vs.access is .Ask {
+        acts.push(clip_action(CLIP_ACTION_OPEN_PASTE_PRIVACY, "Open Privacy & Security"))
     }
     acts.push(clip_action(CLIP_ACTION_CLEAR, "Clear History"))
     acts.push(clip_action(CLIP_ACTION_TURN_OFF, "Turn Off"))
@@ -789,6 +753,9 @@ fn clip_off_markdown(store: ClipStore, access: ClipAccess) -> str {
     md.push("- Not encrypted: anyone with access to your account can read the stored files\n")
     md.push("- Passwords and other items marked private by password managers are skipped\n")
     md.push("- Nothing is recorded until you turn it on\n")
+    if !(access is .AlwaysAllow) && !(access is .AlwaysDeny) {
+        md.push("- macOS may ask whether Heme can paste from other apps. To record without being asked each time, allow Heme in System Settings > Privacy & Security > Paste from Other Apps\n")
+    }
     if store.items.len() > 0u64 {
         if store.items.len() == 1u64 {
             md.push("\n1 stored item from before is kept on this Mac until you clear it.")
@@ -839,6 +806,7 @@ pub struct ClipViewState {
     pub enabled: bool
     pub access: ClipAccess
     pub trusted: bool
+    pub secure: bool = false
 }
 
 pub fn clip_build_view(
@@ -896,8 +864,8 @@ pub fn clip_build_view(
         } else {
             entry.source_name.clone()
         }
-        let actions = clip_item_actions(entry, trusted)
-        let search_text = clip_entry_search_text(entry, dir)
+        let actions = clip_item_actions(entry, vs)
+        let search_text = clip_entry_search_text(entry)
         let keywords: Vec<str> = []
         if !search_text.is_empty() && search_text != entry.preview {
             keywords.push(search_text)
@@ -922,7 +890,11 @@ pub fn clip_build_view(
 
 pub fn clip_view_notice(vs: ClipViewState) -> str {
     if !vs.enabled || vs.access is .AlwaysDeny { return "" }
-    if !vs.trusted {
+    if vs.secure {
+        CLIP_SECURE_NOTICE.clone()
+    } else if vs.access is .Ask {
+        CLIP_ASK_NOTICE.clone()
+    } else if !vs.trusted {
         CLIP_NOT_TRUSTED_NOTICE.clone()
     } else {
         ""

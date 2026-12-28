@@ -122,6 +122,25 @@ static void test_image_round_trip(void) {
     }
 }
 
+static uint32_t kind_with_types(NSArray<NSPasteboardType> *types) {
+    NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
+    [pb declareTypes:types owner:nil];
+    for (NSPasteboardType type in types) {
+        [pb setData:[@"https://example.com" dataUsingEncoding:NSUTF8StringEncoding] forType:type];
+    }
+    uint32_t kind = (uint32_t)((probe_name(pb.name) >> 8) & 0xffu);
+    [pb releaseGlobally];
+    return kind;
+}
+
+static void test_text_with_a_picture_of_itself_is_text(void) {
+    @autoreleasepool {
+        CHECK(kind_with_types(@[NSPasteboardTypeString, NSPasteboardTypeTIFF]) == HEME_CLIP_KIND_TEXT);
+        CHECK(kind_with_types(@[NSPasteboardTypeURL, NSPasteboardTypeString, NSPasteboardTypeTIFF]) == HEME_CLIP_KIND_IMAGE);
+        CHECK(kind_with_types(@[NSPasteboardTypeTIFF]) == HEME_CLIP_KIND_IMAGE);
+    }
+}
+
 static void test_files_round_trip(void) {
     @autoreleasepool {
         NSPasteboard *pb = [NSPasteboard pasteboardWithUniqueName];
@@ -269,6 +288,7 @@ int main(void) {
         test_text_round_trip();
         test_image_round_trip();
         test_files_round_trip();
+        test_text_with_a_picture_of_itself_is_text();
         test_private_types_are_not_read();
         test_secure_input_is_skipped();
         test_watch_timer_and_paste_guards();

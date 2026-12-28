@@ -127,8 +127,6 @@ test "clipboard storage round-trip, deletes content files and cleans orphans" {
         let delete_id = loaded.items[2u64].id.clone()
         assert loaded.delete(dir, delete_id)
         assert !clip_test_exists(clipboard_content_path(dir, image_file))
-        let big_file = loaded.items[0u64].content_file // shifted after delete? use loaded items before? re-find big
-        let _ = big_file
         let after = ClipStore.load_from(dir, 2002u64)
         assert after.items.len() == 4u64
         assert after.clear(dir)
@@ -159,14 +157,14 @@ test "clipboard dedupe moves to top, pins stay at top and limits expire and trim
         assert store.items[0u64].id == alpha
         assert store.items[0u64].pinned
 
-        // Copying an existing item moves it to the top of its group and updates time/source.
+        // Copying an existing item moves it to the top of its group and keeps where it first came from.
         assert store.add_capture(dir, clip_cap_text("beta"), "app.x", "X", 103u64, 3u64, 30u64)
         assert store.items.len() == 3u64
         assert store.items[0u64].id == alpha
         assert store.items[0u64].pinned
         assert store.items[1u64].id == beta
         assert store.items[1u64].created_s == 103u64
-        assert store.items[1u64].source_name == "X"
+        assert store.items[1u64].source_name == "B"
 
         // Pinned item copied also moves to the top and updates time.
         assert store.add_capture(dir, clip_cap_text("alpha"), "app.y", "Y", 104u64, 3u64, 30u64)
@@ -175,8 +173,9 @@ test "clipboard dedupe moves to top, pins stay at top and limits expire and trim
         assert store.items[0u64].created_s == 104u64
         assert store.items[0u64].pinned
 
-        // Trim max 2: unpinned large text is dropped and its content file removed.
-        let changed = store.apply_limits(dir, 105u64, 2u64, 30u64)
+        // The limit counts unpinned items only: the older one is dropped with its content file.
+        assert !store.apply_limits(dir, 105u64, 2u64, 30u64)
+        let changed = store.apply_limits(dir, 105u64, 1u64, 30u64)
         assert changed
         assert store.items.len() == 2u64
         assert store.items[0u64].pinned
@@ -222,6 +221,10 @@ test "clipboard corrupt index is moved aside without deleting content files" {
         let missing = ClipStore.load_from(dir, 1000u64)
         assert missing.items.is_empty()
         assert clip_test_exists(content_path)
+
+        // Clearing removes copied text that no index mentions any more.
+        assert missing.clear(dir)
+        assert std.sys.Fs.list(dir)?.is_empty()
     }
 }
 
@@ -257,18 +260,17 @@ test "clipboard search text includes large text up to the chosen limit" {
         let dir = clipboard_dir_for("/home")
         let store = ClipStore.new()
         let text = "prefix "
-        for _ in 0..7000u64 { text.push("a") }
-        // Unique token around byte 8000 (within 16 KiB) and another past the limit.
+        for _ in 0..3000u64 { text.push("a") }
         text.push(" insideword ")
         for _ in 0..10000u64 { text.push("b") }
         text.push(" beyondword ")
-        for _ in 0..5000u64 { text.push("c") }
         assert store.add_capture(dir, clip_cap_text(text), "app.a", "A", 100u64, 500u64, 30u64)
         assert store.items[0u64].content_file != ""
-        let search = clip_entry_search_text(store.items[0u64], dir)
+        // Searching must not depend on the content file, but copying the item needs all of it.
+        let search = clip_entry_search_text(store.items[0u64])
         assert search.contains("insideword")
         assert !search.contains("beyondword")
-        assert search.len() <= CLIP_SEARCH_TEXT_LIMIT
+        assert clip_entry_full_text(store.items[0u64], dir) == text
         let data = clip_build_view(store, dir, ClipViewState { enabled: true, access: .Default, trusted: true }, 160u64)
         match data {
             .List { items, .. } => {
@@ -562,5 +564,15 @@ test "clipboard folder is 0700 and index and content files are 0600" {
         let _ = store.save_to(dir)
         let index_stat2 = std.sys.Fs.stat(clipboard_index_path(dir))?
         assert (index_stat2.mode & 511u16) == 384u16
+    }
+}
+
+test "long keywords need every word of the query, not a fuzzy match" {
+    let long = "The quick brown Fox jumps over the lazy dog. "
+    while long.len() <= EXT_FILTER_LONG_KEYWORD { long.push("The quick brown Fox jumps over the lazy dog. ") }
+    let hay = std.bytes.of_str(long)
+    for (query, found) in [("brown fox", true), ("dog quick", true), ("bwnfx", false), ("dog cat", false), ("cat", false)] {
+        let needle = std.bytes.of_str(query)
+        assert ext_filter_score_long(hay.view_of(), needle.view_of(), true) is .Some(_) == found
     }
 }

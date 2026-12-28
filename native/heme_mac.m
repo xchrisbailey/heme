@@ -1191,8 +1191,12 @@ static uint64_t heme_clipboard_probe_pb(NSPasteboard *pb) {
     } else if (heme_clipboard_has_type(pb, NSPasteboardTypeFileURL) ||
                heme_clipboard_has_type(pb, @"NSFilenamesPboardType")) {
         kind = (uint32_t)HEME_CLIP_KIND_FILES;
-    } else if (heme_clipboard_has_type(pb, NSPasteboardTypePNG) ||
-               heme_clipboard_has_type(pb, NSPasteboardTypeTIFF)) {
+    } else if ((heme_clipboard_has_type(pb, NSPasteboardTypePNG) ||
+                heme_clipboard_has_type(pb, NSPasteboardTypeTIFF)) &&
+               // Spreadsheets and slides add a picture of the copied text, so text wins. Browsers add an
+               // image's address as text, but mark it as a URL.
+               (!heme_clipboard_has_type(pb, NSPasteboardTypeString) ||
+                heme_clipboard_has_type(pb, NSPasteboardTypeURL))) {
         kind = (uint32_t)HEME_CLIP_KIND_IMAGE;
     } else if (heme_clipboard_has_type(pb, NSPasteboardTypeString) ||
                heme_clipboard_has_type(pb, @"public.utf8-plain-text") ||
@@ -1216,6 +1220,12 @@ uint64_t heme_mac_clipboard_probe(const uint8_t *name, size_t name_len) {
     }
 }
 
+// If something else was copied since the types were checked, what was read may be private. The watcher
+// reports the newer copy separately.
+static bool heme_clip_replaced(NSPasteboard *pb, NSInteger before) {
+    return pb.changeCount != before;
+}
+
 static uint64_t heme_clip_pack(uint32_t status, size_t len) {
     return ((uint64_t)status << 32) | (uint64_t)(uint32_t)len;
 }
@@ -1227,6 +1237,7 @@ uint64_t heme_mac_clipboard_capture_text(const uint8_t *name, size_t name_len,
         if (!pb) {
             return heme_clip_pack((uint32_t)HEME_CLIP_SKIP_ERROR, 0u);
         }
+        NSInteger before = pb.changeCount;
         uint64_t probe = heme_clipboard_probe_pb(pb);
         uint32_t skip = (uint32_t)(probe & 0xffu);
         uint32_t kind = (uint32_t)((probe >> 8) & 0xffu);
@@ -1252,6 +1263,9 @@ uint64_t heme_mac_clipboard_capture_text(const uint8_t *name, size_t name_len,
         }
         if (!out_buf || out_cap < utf8.length) {
             return heme_clip_pack((uint32_t)HEME_CLIP_SKIP_TOO_LARGE, 0u);
+        }
+        if (heme_clip_replaced(pb, before)) {
+            return heme_clip_pack((uint32_t)HEME_CLIP_SKIP_ERROR, 0u);
         }
         memcpy(out_buf, utf8.bytes, utf8.length);
         return heme_clip_pack((uint32_t)HEME_CLIP_SKIP_NONE, utf8.length);
@@ -1295,6 +1309,7 @@ uint64_t heme_mac_clipboard_capture_image(const uint8_t *name, size_t name_len,
         if (!pb) {
             return heme_clip_pack((uint32_t)HEME_CLIP_SKIP_ERROR, 0u);
         }
+        NSInteger before = pb.changeCount;
         uint64_t probe = heme_clipboard_probe_pb(pb);
         uint32_t skip = (uint32_t)(probe & 0xffu);
         uint32_t kind = (uint32_t)((probe >> 8) & 0xffu);
@@ -1313,7 +1328,8 @@ uint64_t heme_mac_clipboard_capture_image(const uint8_t *name, size_t name_len,
             heme_clip_png_dims(png, &w, &h);
         } else {
             NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
-            if (tiff && tiff.length > (NSUInteger)(20u * 1024u * 1024u)) {
+            // TIFF is usually uncompressed, so it may be far larger than the PNG that gets stored.
+            if (tiff && tiff.length > (NSUInteger)(64u * 1024u * 1024u)) {
                 return heme_clip_pack((uint32_t)HEME_CLIP_SKIP_TOO_LARGE, 0u);
             }
             if (tiff && tiff.length > 0u) {
@@ -1340,6 +1356,9 @@ uint64_t heme_mac_clipboard_capture_image(const uint8_t *name, size_t name_len,
         if (!out_buf || out_cap < chosen.length) {
             return heme_clip_pack((uint32_t)HEME_CLIP_SKIP_TOO_LARGE, 0u);
         }
+        if (heme_clip_replaced(pb, before)) {
+            return heme_clip_pack((uint32_t)HEME_CLIP_SKIP_ERROR, 0u);
+        }
         memcpy(out_buf, chosen.bytes, chosen.length);
         if (out_w) *out_w = w;
         if (out_h) *out_h = h;
@@ -1354,6 +1373,7 @@ uint64_t heme_mac_clipboard_capture_files(const uint8_t *name, size_t name_len,
         if (!pb) {
             return heme_clip_pack((uint32_t)HEME_CLIP_SKIP_ERROR, 0u);
         }
+        NSInteger before = pb.changeCount;
         uint64_t probe = heme_clipboard_probe_pb(pb);
         uint32_t skip = (uint32_t)(probe & 0xffu);
         uint32_t kind = (uint32_t)((probe >> 8) & 0xffu);
@@ -1409,6 +1429,9 @@ uint64_t heme_mac_clipboard_capture_files(const uint8_t *name, size_t name_len,
         }
         if (!out_buf || out_cap < total) {
             return heme_clip_pack((uint32_t)HEME_CLIP_SKIP_TOO_LARGE, 0u);
+        }
+        if (heme_clip_replaced(pb, before)) {
+            return heme_clip_pack((uint32_t)HEME_CLIP_SKIP_ERROR, 0u);
         }
         size_t cursor = 0u;
         for (NSString *path in paths) {
@@ -1630,6 +1653,65 @@ int32_t heme_mac_accessibility_trusted(void) {
     return AXIsProcessTrusted() ? 1 : 0;
 }
 
+// The key that types "v" while Command is held. It moves with the layout, for example on Dvorak.
+static CGKeyCode heme_paste_keycode(void) {
+    CGKeyCode found = (CGKeyCode)kVK_ANSI_V;
+    TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
+    if (!source) {
+        return found;
+    }
+    CFDataRef data = (CFDataRef)TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+    if (data) {
+        const UCKeyboardLayout *layout = (const UCKeyboardLayout *)CFDataGetBytePtr(data);
+        for (UInt16 key = 0; key < 128; key++) {
+            UInt32 dead = 0;
+            UniCharCount len = 0;
+            UniChar chars[4] = {0};
+            OSStatus status = UCKeyTranslate(layout, key, kUCKeyActionDown, (cmdKey >> 8) & 0xFF, LMGetKbdType(),
+                                             kUCKeyTranslateNoDeadKeysMask, &dead, 4, &len, chars);
+            if (status == noErr && len == 1 && chars[0] == 'v') {
+                found = (CGKeyCode)key;
+                break;
+            }
+        }
+    }
+    CFRelease(source);
+    return found;
+}
+
+static void heme_post_paste(void) {
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    if (!src) {
+        return;
+    }
+    CGKeyCode key = heme_paste_keycode();
+    CGEventRef down = CGEventCreateKeyboardEvent(src, key, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(src, key, false);
+    if (down && up) {
+        CGEventSetFlags(down, kCGEventFlagMaskCommand);
+        CGEventSetFlags(up, kCGEventFlagMaskCommand);
+        CGEventPost(kCGHIDEventTap, down);
+        CGEventPost(kCGHIDEventTap, up);
+    }
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+    CFRelease(src);
+}
+
+// frontmostApplication only updates while the main run loop runs, so this checks between turns of the loop
+// instead of sleeping. The first check also comes a moment later, once the panel has given up the keyboard.
+static void heme_paste_when_frontmost(pid_t target, uint32_t left_ms) {
+    const uint32_t step_ms = 20u;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)step_ms * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (front && front.processIdentifier == target && !NSApp.keyWindow.visible) {
+            heme_post_paste();
+        } else if (left_ms > step_ms) {
+            heme_paste_when_frontmost(target, left_ms - step_ms);
+        }
+    });
+}
+
 int32_t heme_mac_paste_if_frontmost(int32_t target_pid, uint32_t timeout_ms) {
     if (target_pid <= 0) {
         return 0;
@@ -1637,45 +1719,8 @@ int32_t heme_mac_paste_if_frontmost(int32_t target_pid, uint32_t timeout_ms) {
     if (!AXIsProcessTrusted()) {
         return -1;
     }
-    @autoreleasepool {
-        NSWorkspace *ws = [NSWorkspace sharedWorkspace];
-        NSRunningApplication *front = [ws frontmostApplication];
-        if (!front || front.processIdentifier != (pid_t)target_pid) {
-            uint32_t waited = 0u;
-            bool reached = false;
-            while (waited < timeout_ms) {
-                usleep(10000u);
-                waited += 10u;
-                front = [ws frontmostApplication];
-                if (front && front.processIdentifier == (pid_t)target_pid) {
-                    reached = true;
-                    break;
-                }
-            }
-            if (!reached) {
-                return 0;
-            }
-        }
-        CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-        if (!src) {
-            return -1;
-        }
-        CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)kVK_ANSI_V, true);
-        CGEventRef up = CGEventCreateKeyboardEvent(src, (CGKeyCode)kVK_ANSI_V, false);
-        int32_t result = -1;
-        if (down && up) {
-            CGEventSetFlags(down, kCGEventFlagMaskCommand);
-            CGEventSetFlags(up, kCGEventFlagMaskCommand);
-            CGEventPost(kCGHIDEventTap, down);
-            usleep(1000u);
-            CGEventPost(kCGHIDEventTap, up);
-            result = 1;
-        }
-        if (down) CFRelease(down);
-        if (up) CFRelease(up);
-        CFRelease(src);
-        return result;
-    }
+    heme_paste_when_frontmost((pid_t)target_pid, timeout_ms);
+    return 1;
 }
 
 int32_t heme_mac_exclude_from_backup(const uint8_t *path, size_t path_len) {
