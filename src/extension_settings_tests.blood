@@ -1,0 +1,994 @@
+namespace heme
+
+priv fn xst_cmd(id: str, title: str) -> CommandSpec {
+    CommandSpec {
+        id: id.clone()
+        title: title.clone()
+        subtitle: ""
+        keyword: ""
+        icon: .Symbol("star")
+        view: .List
+        filter: .Heme
+    }
+}
+
+priv fn xst_manifest(id: str, name: str, runtime: RuntimeKind) -> ExtensionManifest {
+    let commands: Vec<CommandSpec> = [xst_cmd("search", "Search ${name}")]
+    ExtensionManifest {
+        id: id.clone()
+        name: name.clone()
+        description: "Find things"
+        icon: .Symbol("puzzlepiece.extension")
+        runtime
+        engine: .Auto
+        entry: "main.lua"
+        args: []
+        build: ""
+        commands
+        dir: "/cfg/extensions/${id}"
+    }
+}
+
+priv fn xst_error(id: str, message: str) -> ManifestError {
+    ManifestError {
+        id: id.clone()
+        dir: "/cfg/extensions/${id}"
+        message: message.clone()
+    }
+}
+
+priv fn xst_fp(id: str, digest: str) -> ExtFingerprint {
+    ExtFingerprint {
+        id: id.clone()
+        dir: "/cfg/extensions/${id}"
+        digest: digest.clone()
+        file_count: 1u64
+        truncated: false
+    }
+}
+
+priv fn xst_scan(move loaded: Vec<ExtensionManifest>, move failed: Vec<ManifestError>) -> ExtensionScan {
+    ExtensionScan { loaded, failed }
+}
+
+priv fn xst_snapshot(move loaded: Vec<ExtensionManifest>, move failed: Vec<ManifestError>, move fps: Vec<ExtFingerprint>) -> ExtScanSnapshot {
+    ExtScanSnapshot { scan: ExtensionScan { loaded, failed }, fingerprints: fps }
+}
+
+priv fn xst_store_enabled(ids: Vec<str>) -> ExtensionStore {
+    let store = ExtensionStore.new()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        store.set_enabled(id, "/cfg/extensions/${id}", true)
+    }
+    move store
+}
+
+priv fn xst_app(scan: ExtensionScan, store: ExtensionStore, root: str) -> LauncherApp {
+    let idx = AppIndex { apps: [] }
+    let frec = FrecencyStore.new()
+    let state = LauncherState.new(Config.default(), true, .RequiresAppBundle)
+    let ranker = Ranker.new()
+    let running: Set<str> = Set.new()
+    let _ = state.on_summon(42, true, move running, idx, mut ranker, frec, 10_000u64)
+    state.set_extension_settings(scan, store, root.clone())
+    LauncherApp {
+        state: move state
+        index: idx
+        ranker
+        frecency: frec
+        now_s: 10_000u64
+        pending_actions: []
+    }
+}
+
+priv fn xst_reduce(mut app: LauncherApp, move msg: LauncherMsg) -> Vec<LauncherAction> {
+    app.state.reduce(move msg, app.index, mut app.ranker, mut app.frecency, app.now_s)
+}
+
+priv fn xst_open_page(mut app: LauncherApp) -> Vec<LauncherAction> {
+    let _ = xst_reduce(mut app, .ToggleSettings)
+    xst_reduce(mut app, .OpenExtensionSettings)
+}
+
+priv fn xst_text(w: ui.Scene<LauncherMsg>, id: ui.Id) -> str {
+    let .Some(node) = w.slab.v.decl.find(id) else { return "" }
+    let at = w.slab.v.decl.text_at[node].to_u64()
+    let len = w.slab.v.decl.text_len[node].to_u64()
+    std.bytes.to_str(w.slab.v.decl.bytes[at..(at + len)]) ?? ""
+}
+
+priv fn xst_realized(w: ui.Scene<LauncherMsg>, id: ui.Id) -> bool {
+    w.slab.v.decl.find(id).is_some()
+}
+
+priv fn xst_row_action(row: u64) -> ui.Id {
+    ui.key("root").child("xs_body").child("xs_list").child("xs_row").index(row).child("xs_sw").child("action")
+}
+
+priv fn xst_row(row: u64) -> ui.Id {
+    ui.key("root").child("xs_body").child("xs_list").child("xs_row").index(row)
+}
+
+priv fn xst_click(mut w: ui.Scene<LauncherMsg>, mut app: LauncherApp, x: f32, y: f32) {
+    w.input_with(mut app, .Move { x, y }, draw_launcher, on_launcher_msg)
+    w.input_with(mut app, .Down { x, y }, draw_launcher, on_launcher_msg)
+    w.input_with(mut app, .Up { x, y }, draw_launcher, on_launcher_msg)
+}
+
+priv fn xst_actions_contain_enabled(actions: Vec<LauncherAction>, id: str, dir: str, on: bool) -> bool {
+    for act in actions {
+        match act {
+            .SetExtensionEnabled { id: a_id, dir: a_dir, on: a_on } => {
+                if a_id == id && a_dir == dir && a_on == on { return true }
+            }
+            _ => ()
+        }
+    }
+    false
+}
+
+pub fn xst_sample_scan() -> ExtensionScan {
+    xst_scan(
+        [
+            xst_manifest("alpha", "Alpha Extension", .Lua)
+            xst_manifest("beta", "Beta Extension", .TypeScript)
+        ],
+        [xst_error("broken", "extension.toml is not valid TOML at line 1, column 1: bad")]
+    )
+}
+
+test "extensions settings rows build from scan and store with on count and broken errors" {
+    let scan = xst_sample_scan()
+    let store = xst_store_enabled(["alpha"])
+    let state = ExtSettingsState.from_scan(scan, store, "/cfg/extensions")
+    assert state.rows.len() == 3u64
+    assert state.rows[0u64].id == "alpha"
+    assert state.rows[0u64].name == "Alpha Extension"
+    assert state.rows[0u64].runtime_label == "Lua"
+    assert state.rows[0u64].enabled
+    assert !state.rows[0u64].broken
+    assert state.rows[1u64].id == "beta"
+    assert state.rows[1u64].runtime_label == "TypeScript"
+    assert !state.rows[1u64].enabled
+    assert state.rows[2u64].id == "broken"
+    assert state.rows[2u64].broken
+    assert !state.rows[2u64].enabled
+    assert state.rows[2u64].error.contains("not valid TOML")
+    assert state.count_label == "1 on"
+    assert state.selected_id == "alpha"
+    assert ext_runtime_label(.Exec) == "Executable"
+    // A new extension is off until switched on even when another folder is enabled.
+    let other_store = xst_store_enabled(["broken"])
+    let scan2 = xst_scan([xst_manifest("alpha", "Alpha Extension", .Lua)], [])
+    let state2 = ExtSettingsState.from_scan(scan2, other_store, "/cfg/extensions")
+    assert !state2.rows[0u64].enabled
+    assert state2.count_label == "0 on"
+}
+
+test "extensions settings toggle is keyed by id and folder and emits set enabled actions" {
+    let scan = xst_sample_scan()
+    let store = xst_store_enabled([])
+    let app = xst_app(scan, store, "/cfg/extensions")
+    let _ = xst_open_page(mut app)
+    assert app.state.mode is .ExtensionSettings
+    assert app.state.ext_settings.rows[0u64].enabled == false
+    let acts = xst_reduce(mut app, .ToggleExtension { id: "alpha" })
+    assert xst_actions_contain_enabled(acts, "alpha", "/cfg/extensions/alpha", true)
+    assert app.state.ext_settings.rows[0u64].enabled
+    assert app.state.ext_settings.count_label == "1 on"
+    let acts_off = xst_reduce(mut app, .ToggleExtension { id: "alpha" })
+    assert xst_actions_contain_enabled(acts_off, "alpha", "/cfg/extensions/alpha", false)
+    assert !app.state.ext_settings.rows[0u64].enabled
+    assert app.state.ext_settings.count_label == "0 on"
+    // Broken extensions cannot be toggled.
+    let bad_acts = xst_reduce(mut app, .ToggleExtension { id: "broken" })
+    assert bad_acts.is_empty()
+    assert !app.state.ext_settings.rows[2u64].enabled
+    // Store enabled at a different folder does not mark this folder on.
+    let other = ExtensionStore.new()
+    other.set_enabled("alpha", "/other/extensions/alpha", true)
+    let scan2 = xst_scan([xst_manifest("alpha", "Alpha Extension", .Lua)], [])
+    let state2 = ExtSettingsState.from_scan(scan2, other, "/cfg/extensions")
+    assert !state2.rows[0u64].enabled
+}
+
+test "switching off removes commands from search at once while frecency entries stay" {
+    let scan = xst_sample_scan()
+    let store = xst_store_enabled(["alpha"])
+    let apps = AppIndex { apps: [AppEntry.make("Safari", "", "/Applications/Safari.app", "/Applications/Safari.app", "com.apple.Safari", "Applications", 1i64)] }
+    let catalog_on = build_catalog(apps, scan, store)
+    assert catalog_on.apps.len() == 2u64
+    assert catalog_on.apps[1u64].id == "ext:alpha/search"
+    let frec = FrecencyStore.new()
+    frec.record_launch("ext:alpha/search", 10_000u64)
+    let score_before = frec.score("ext:alpha/search", 10_000u64)
+    assert score_before > 0u64
+    // The toggle action updates state immediately and tells the host to persist off.
+    let scan2 = xst_sample_scan()
+    let app = xst_app(scan2, store, "/cfg/extensions")
+    let _ = xst_open_page(mut app)
+    let acts = xst_reduce(mut app, .ToggleExtension { id: "alpha" })
+    assert xst_actions_contain_enabled(acts, "alpha", "/cfg/extensions/alpha", false)
+    assert app.state.ext_settings.count_label == "0 on"
+    store.set_enabled("alpha", "/cfg/extensions/alpha", false)
+    let catalog_off = build_catalog(apps, scan, store)
+    assert catalog_off.apps.len() == 1u64
+    assert catalog_off.apps[0u64].id == "com.apple.Safari"
+    assert frec.score("ext:alpha/search", 10_000u64) == score_before
+}
+
+test "extensions settings rescans keep selection by id and update rows and count" {
+    let scan1 = xst_scan(
+        [
+            xst_manifest("alpha", "Alpha", .Lua)
+            xst_manifest("beta", "Beta", .Lua)
+            xst_manifest("gamma", "Gamma", .Lua)
+        ],
+        []
+    )
+    let store = xst_store_enabled([])
+    let state = ExtSettingsState.from_scan(scan1, store, "/cfg/extensions")
+    state.move_selection(true)
+    assert state.selected_id == "beta"
+    assert state.selected == 1u64
+    // Remove alpha: beta moves to index 0 but stays selected.
+    let scan2 = xst_scan(
+        [
+            xst_manifest("beta", "Beta Renamed", .Lua)
+            xst_manifest("delta", "Delta", .Lua)
+            xst_manifest("gamma", "Gamma", .Lua)
+        ],
+        []
+    )
+    state.rebuild(scan2, store)
+    assert state.rows.len() == 3u64
+    assert state.rows[0u64].id == "beta"
+    assert state.rows[0u64].name == "Beta Renamed"
+    assert state.selected == 0u64
+    assert state.selected_id == "beta"
+    // Selecting a row that disappears falls back within range.
+    state.move_selection(false)
+    assert state.selected_id == "gamma"
+    let scan3 = xst_scan([xst_manifest("beta", "Beta Renamed", .Lua)], [])
+    state.rebuild(scan3, store)
+    assert state.selected == 0u64
+    assert state.selected_id == "beta"
+    assert state.count_label == "0 on"
+    // Broken errors replace old rows.
+    let scan4 = xst_scan([], [xst_error("beta", "entry was not found")])
+    state.rebuild(scan4, store)
+    assert state.rows[0u64].broken
+    assert state.rows[0u64].error == "entry was not found"
+    assert state.selected_id == "beta"
+}
+
+test "reload plan reports added removed changed broken stops and open view notices" {
+    let old_man_a = xst_manifest("alpha", "Alpha", .Lua)
+    let old_scan = xst_snapshot(
+        [
+            old_man_a
+            xst_manifest("beta", "Beta", .Lua)
+            xst_manifest("delta", "Delta", .Lua)
+        ],
+        [xst_error("bad", "bad manifest")],
+        [
+            xst_fp("alpha", "a1")
+            xst_fp("bad", "b1")
+            xst_fp("beta", "be1")
+            xst_fp("delta", "d1")
+        ]
+    )
+    let new_scan = xst_snapshot(
+        [
+            xst_manifest("alpha", "Alpha", .Lua)
+            xst_manifest("delta", "Delta", .Lua)
+            xst_manifest("gamma", "Gamma", .Lua)
+        ],
+        [
+            xst_error("bad", "bad manifest")
+            xst_error("newbad", "missing entry")
+        ],
+        [
+            xst_fp("alpha", "a2")
+            xst_fp("bad", "b1")
+            xst_fp("delta", "d1")
+        ]
+    )
+    let store = xst_store_enabled(["alpha", "beta", "delta", "gamma"])
+    let busy: Set<str> = Set.new()
+    busy.insert("alpha")
+    let open_views: Vec<str> = ["alpha", "beta", "gamma", "bad"]
+    let plan = plan_extension_reload(old_scan, new_scan, store, busy, open_views)
+    assert plan.added.len() == 2u64
+    assert plan.added[0u64] == "gamma" && plan.added[1u64] == "newbad"
+    assert plan.removed.len() == 1u64 && plan.removed[0u64] == "beta"
+    assert plan.changed.len() == 1u64 && plan.changed[0u64] == "alpha"
+    assert plan.became_broken.is_empty()
+    assert plan.stop_now.len() == 1u64 && plan.stop_now[0u64] == "beta"
+    assert plan.stop_deferred.len() == 1u64 && plan.stop_deferred[0u64] == "alpha"
+    // Open views: alpha changed, beta removed, gamma added (no notice), bad disabled -> unavailable.
+    assert plan.view_notices.len() == 3u64
+    assert plan.view_notices[0u64].ext_id == "alpha" && plan.view_notices[0u64].kind is .Changed
+    assert plan.view_notices[1u64].ext_id == "beta" && plan.view_notices[1u64].kind is .Unavailable
+    assert plan.view_notices[2u64].ext_id == "bad" && plan.view_notices[2u64].kind is .Unavailable
+
+    // Code changes alone (same manifest, different fingerprint) are changes.
+    let old2 = xst_snapshot([xst_manifest("alpha", "Alpha", .Lua)], [], [xst_fp("alpha", "one")])
+    let new2 = xst_snapshot([xst_manifest("alpha", "Alpha", .Lua)], [], [xst_fp("alpha", "two")])
+    let store2 = xst_store_enabled(["alpha"])
+    let empty_busy: Set<str> = Set.new()
+    let plan2 = plan_extension_reload(old2, new2, store2, empty_busy, ["alpha"])
+    assert plan2.changed.len() == 1u64 && plan2.changed[0u64] == "alpha"
+    assert plan2.stop_now.len() == 1u64 && plan2.stop_now[0u64] == "alpha"
+    assert plan2.stop_deferred.is_empty()
+    assert plan2.view_notices[0u64].kind is .Changed
+}
+
+test "broken extension that worked removes commands and shows its error with a disabled switch" {
+    let old = xst_snapshot(
+        [xst_manifest("alpha", "Alpha Extension", .Lua)],
+        [],
+        [xst_fp("alpha", "good")]
+    )
+    let broken_msg = "extension.toml is not valid TOML at line 2, column 1: oops"
+    let new = xst_snapshot(
+        [],
+        [xst_error("alpha", broken_msg)],
+        [xst_fp("alpha", "bad")]
+    )
+    let store = xst_store_enabled(["alpha"])
+    let busy: Set<str> = Set.new()
+    let plan = plan_extension_reload(old, new, store, busy, ["alpha"])
+    assert plan.became_broken.len() == 1u64 && plan.became_broken[0u64] == "alpha"
+    assert plan.changed.is_empty()
+    assert plan.stop_now.len() == 1u64 && plan.stop_now[0u64] == "alpha"
+    assert plan.stop_deferred.is_empty()
+    assert plan.view_notices.len() == 1u64 && plan.view_notices[0u64].kind is .Unavailable
+
+    let new_scan = xst_scan([], [xst_error("alpha", broken_msg)])
+    let store2 = xst_store_enabled(["alpha"])
+    let apps = AppIndex { apps: [AppEntry.make("Safari", "", "/Applications/Safari.app", "/Applications/Safari.app", "com.apple.Safari", "Applications", 1i64)] }
+    let catalog = build_catalog(apps, new_scan, store2)
+    assert catalog.apps.len() == 1u64
+    assert catalog.apps[0u64].id == "com.apple.Safari"
+
+    let scan_page = xst_scan([], [xst_error("alpha", broken_msg)])
+    let store_page = xst_store_enabled(["alpha"])
+    let app = xst_app(scan_page, store_page, "/cfg/extensions")
+    let _ = xst_open_page(mut app)
+    assert app.state.ext_settings.rows.len() == 1u64
+    assert app.state.ext_settings.rows[0u64].broken
+    assert app.state.ext_settings.rows[0u64].error == broken_msg
+    assert !app.state.ext_settings.rows[0u64].enabled
+    assert app.state.ext_settings.count_label == "0 on"
+    let h = compute_panel_height(app.state)
+    assert h == SETTINGS_H_PT
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert xst_text(w, xst_row(0u64).child("xs_sw").child("xs_visual").child("xs_txt").child("err")) == broken_msg
+    let a11y_opt = w.a11y.node(xst_row_action(0u64))
+    let .Some(node) = a11y_opt else { assert false; return }
+    assert node.role is .Switch
+    assert (node.flags & ui.DISABLED) != 0u8
+    assert (node.flags & ui.CHECKED) == 0u8
+}
+
+test "reload plan defers stopping busy extensions and never stops running actions" {
+    let old = xst_snapshot([xst_manifest("alpha", "Alpha", .Lua)], [], [xst_fp("alpha", "1")])
+    let new = xst_snapshot([xst_manifest("alpha", "Alpha", .Lua)], [], [xst_fp("alpha", "2")])
+    let store = xst_store_enabled(["alpha"])
+    let busy: Set<str> = Set.new()
+    busy.insert("alpha")
+    let plan = plan_extension_reload(old, new, store, busy, ["alpha"])
+    assert plan.changed[0u64] == "alpha"
+    assert plan.stop_now.is_empty()
+    assert plan.stop_deferred.len() == 1u64 && plan.stop_deferred[0u64] == "alpha"
+    assert plan.view_notices[0u64].kind is .Changed
+
+    // A busy extension that broke or was deleted is also stopped only after its action ends.
+    let old_b = xst_snapshot([xst_manifest("alpha", "Alpha", .Lua)], [], [xst_fp("alpha", "1")])
+    let new_b = xst_snapshot([], [xst_error("alpha", "broken now")], [xst_fp("alpha", "2")])
+    let store_b = xst_store_enabled(["alpha"])
+    let busy_b: Set<str> = Set.new()
+    busy_b.insert("alpha")
+    let plan_b = plan_extension_reload(old_b, new_b, store_b, busy_b, ["alpha"])
+    assert plan_b.became_broken[0u64] == "alpha"
+    assert plan_b.stop_now.is_empty()
+    assert plan_b.stop_deferred[0u64] == "alpha"
+
+    let old_r = xst_snapshot([xst_manifest("alpha", "Alpha", .Lua)], [], [xst_fp("alpha", "1")])
+    let new_r = xst_snapshot([], [], [])
+    let store_r = xst_store_enabled(["alpha"])
+    let plan_r = plan_extension_reload(old_r, new_r, store_r, busy_b, ["alpha"])
+    assert plan_r.removed[0u64] == "alpha"
+    assert plan_r.stop_now.is_empty()
+    assert plan_r.stop_deferred[0u64] == "alpha"
+}
+
+test "fingerprint detects edits additions removals skips ignored folders and follows symlinked roots" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-fp-")?
+        defer { tmp.close_quiet() }
+        let dir = "${tmp.path()}/extensions/demo"
+        std.sys.Fs.make_dir_all("${dir}/sub")?
+        std.sys.Fs.make_dir_all("${dir}/.git")?
+        std.sys.Fs.make_dir_all("${dir}/.hidden")?
+        std.sys.Fs.make_dir_all("${dir}/node_modules/pkg")?
+        std.sys.write_text("${dir}/extension.toml", "api = 1\n")?
+        std.sys.write_text("${dir}/main.lua", "return 1\n")?
+        std.sys.write_text("${dir}/sub/helper.lua", "return 2\n")?
+        std.sys.write_text("${dir}/.git/config", "git")?
+        std.sys.write_text("${dir}/.hidden/secret", "secret")?
+        std.sys.write_text("${dir}/.secret", "dotfile")?
+        std.sys.write_text("${dir}/node_modules/pkg/index.js", "js")?
+        let fp0 = fingerprint_extension_folder("demo", dir)
+        assert fp0.file_count == 3u64
+        assert !fp0.truncated
+        assert fp0.digest != "missing"
+        let fp0_again = fingerprint_extension_folder("demo", dir)
+        assert fp0.digest == fp0_again.digest
+
+        std.sys.write_text("${dir}/main.lua", "return 123456789\n")?
+        let fp_edit = fingerprint_extension_folder("demo", dir)
+        assert fp_edit.file_count == 3u64
+        assert fp_edit.digest != fp0.digest
+
+        std.sys.write_text("${dir}/extra.lua", "return 3\n")?
+        let fp_add = fingerprint_extension_folder("demo", dir)
+        assert fp_add.file_count == 4u64
+        assert fp_add.digest != fp_edit.digest
+
+        let _ = std.sys.Fs.remove("${dir}/extra.lua")?
+        let fp_remove = fingerprint_extension_folder("demo", dir)
+        assert fp_remove.file_count == 3u64
+        assert fp_remove.digest != fp_add.digest
+
+        let real = "${tmp.path()}/real/demo"
+        std.sys.Fs.make_dir_all(real)?
+        std.sys.write_text("${real}/extension.toml", "api = 1\n")?
+        std.sys.write_text("${real}/main.lua", "return 1\n")?
+        let link_root = "${tmp.path()}/links"
+        std.sys.Fs.make_dir_all(link_root)?
+        std.sys.Fs.symlink(real, "${link_root}/demo")?
+        let fp_real = fingerprint_extension_folder("demo", real)
+        let fp_link = fingerprint_extension_folder("demo", "${link_root}/demo")
+        assert fp_link.file_count == 2u64
+        assert fp_link.digest == fp_real.digest
+        std.sys.write_text("${real}/main.lua", "return changed longer\n")?
+        let fp_link_after = fingerprint_extension_folder("demo", "${link_root}/demo")
+        assert fp_link_after.digest != fp_link.digest
+
+        // Limit: stops at max_files, marks truncated and still responds to folder changes.
+        let lim_dir = "${tmp.path()}/limit/demo"
+        std.sys.Fs.make_dir_all(lim_dir)?
+        std.sys.write_text("${lim_dir}/a.txt", "a")?
+        std.sys.write_text("${lim_dir}/b.txt", "b")?
+        std.sys.write_text("${lim_dir}/c.txt", "c")?
+        let fp_lim = fingerprint_extension_folder_limited("demo", lim_dir, 2u64)
+        assert fp_lim.file_count == 2u64
+        assert fp_lim.truncated
+        let fp_full = fingerprint_extension_folder("demo", lim_dir)
+        assert fp_full.file_count == 3u64 && !fp_full.truncated
+        assert fp_lim.digest != fp_full.digest
+        let missing = fingerprint_extension_folder("demo", "${tmp.path()}/nope")
+        assert missing.digest == "missing" && missing.file_count == 0u64
+    }
+}
+
+test "fingerprint walks a folder with 2000 files well under the limit" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-fp2000-")?
+        defer { tmp.close_quiet() }
+        let dir = "${tmp.path()}/extensions/many"
+        std.sys.Fs.make_dir_all(dir)?
+        for i in 0..2000u64 {
+            let pad = if i < 10u64 { "000${i}" } else if i < 100u64 { "00${i}" } else if i < 1000u64 { "0${i}" } else { "${i}" }
+            std.sys.write_text("${dir}/f${pad}.txt", "x")?
+        }
+        let fp = fingerprint_extension_folder("many", dir)
+        assert fp.file_count == 2000u64
+        assert !fp.truncated
+        assert fp.digest != "missing"
+    }
+}
+priv fn xst_icon_kind(w: ui.Scene<LauncherMsg>, id: ui.Id) -> Option<ui.IconKind> {
+    let .Some(node) = w.slab.v.decl.find(id) else { return .None }
+    let decl = w.slab.v.decl
+    for i in 0..decl.icons.len() {
+        if decl.icons[i].node == node {
+            return .Some(decl.icons[i].spec.kind)
+        }
+    }
+    .None
+}
+
+priv fn xst_token(actions: Vec<LauncherAction>) -> u64 {
+    let token = 0u64
+    for act in actions {
+        match act {
+            .SendExtRequest { token: t, .. } => token = t
+            .ScheduleExtQuery { token: t, .. } => token = t
+            _ => ()
+        }
+    }
+    token
+}
+
+priv fn xst_open_view(mut app: LauncherApp, ext_id: str) -> u64 {
+    let ident = ExtViewIdentity {
+        ext_id: ext_id.clone()
+        command_id: "search"
+        title: "Search ${ext_id}"
+        ext_dir: "/cfg/extensions/${ext_id}"
+    }
+    let actions = app.state.start_extension_command(ident, .List, .Heme, "")
+    let token = xst_token(actions)
+    let action_list: Vec<ExtAction> = [ExtAction { id: "open", title: "Open", effects: .None }]
+    let items: Vec<ExtItem> = [ExtItem {
+        id: "item-1"
+        title: "First item"
+        subtitle: "sub"
+        accessory: ""
+        icon: ""
+        keywords: []
+        actions: action_list
+    }]
+    let reply = ExtReply {
+        view: .Some(.List { items, placeholder: "Search", empty: "Empty", truncated: false })
+        effects: []
+    }
+    let _ = xst_reduce(mut app, .ExtReplied { token, reply })
+    token
+}
+
+priv fn xst_has_action_send_request(actions: Vec<LauncherAction>) -> bool {
+    for act in actions {
+        match act {
+            .SendExtRequest { .. } => return true
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn xst_pending_has_open_folder(app: LauncherApp) -> bool {
+    for i in 0..app.pending_actions.len() {
+        if app.pending_actions[i] is .OpenExtensionsFolder {
+            return true
+        }
+    }
+    false
+}
+
+priv fn xst_pending_rescan_count(app: LauncherApp) -> u64 {
+    let n = 0u64
+    for i in 0..app.pending_actions.len() {
+        if app.pending_actions[i] is .RescanExtensions {
+            n = n + 1u64
+        }
+    }
+    n
+}
+
+test "extensions settings page renders rows, trust text, counts, icons, switches and broken errors" {
+    let alpha = xst_manifest("alpha", "Alpha Extension", .Lua)
+    alpha.icon = .File("/cfg/extensions/alpha/icon.png")
+    alpha.description = "Alpha does things"
+    let beta = xst_manifest("beta", "Beta Extension", .TypeScript)
+    let broken_msg = "extension.toml is not valid TOML at line 1, column 1: bad"
+    let scan = xst_scan([alpha, beta], [xst_error("broken", broken_msg)])
+    let store = xst_store_enabled(["alpha"])
+    let app = xst_app(scan, store, "/cfg/extensions")
+    let _ = xst_open_page(mut app)
+    assert app.state.mode is .ExtensionSettings
+    assert compute_panel_height(app.state) == SETTINGS_H_PT
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let root = ui.key("root")
+    assert xst_text(w, root.child("xs_hdr").child("xs_hdr_left").child("xs_title")) == "Extensions"
+    assert xst_text(w, root.child("xs_hdr").child("xs_hdr_left").child("xs_count")) == "1 on"
+    assert xst_realized(w, root.child("xs_hdr").child("xs_back"))
+    assert xst_text(w, root.child("xs_body").child("xs_trust")) == "Extensions run with full access to your files and apps. Turn on only ones you trust."
+    let log_acts = xst_reduce(mut app, .OpenLog)
+    assert log_acts.len() == 1u64
+    match log_acts[0u64] {
+        .OpenLog { ext_id } => assert ext_id == "alpha"
+        _ => assert false
+    }
+    assert xst_realized(w, root.child("xs_ftr").child("xs_actions").child("xs_open_folder"))
+    assert xst_realized(w, root.child("xs_ftr").child("xs_actions").child("xs_open_log"))
+    assert xst_realized(w, root.child("xs_ftr").child("xs_actions").child("xs_reload"))
+    assert xst_text(w, xst_row(0u64).child("xs_sw").child("xs_visual").child("xs_txt").child("nm")) == "Alpha Extension"
+    assert xst_text(w, xst_row(0u64).child("xs_sw").child("xs_visual").child("xs_txt").child("desc")) == "Alpha does things"
+    assert xst_text(w, xst_row(0u64).child("xs_sw").child("xs_visual").child("xs_rt")) == "Lua"
+    assert xst_text(w, xst_row(1u64).child("xs_sw").child("xs_visual").child("xs_rt")) == "TypeScript"
+    assert xst_text(w, xst_row(2u64).child("xs_sw").child("xs_visual").child("xs_rt")) == ""
+    assert xst_text(w, xst_row(2u64).child("xs_sw").child("xs_visual").child("xs_txt").child("err")) == broken_msg
+    assert !xst_realized(w, xst_row(2u64).child("xs_sw").child("xs_visual").child("xs_txt").child("desc"))
+    assert xst_icon_kind(w, xst_row(0u64).child("xs_sw").child("xs_visual").child("ic")) is .Some(.File)
+    assert xst_icon_kind(w, xst_row(1u64).child("xs_sw").child("xs_visual").child("ic")) is .Some(.Symbol)
+    // VoiceOver roles, labels and on/off state; broken switch is disabled.
+    let .Some(n0) = w.a11y.node(xst_row_action(0u64)) else { assert false; return }
+    assert n0.role is .Switch
+    let speak0 = w.a11y.speak(xst_row_action(0u64))
+    assert std.text.contains(speak0, "Alpha Extension")
+    assert std.text.contains(speak0, "switch")
+    assert std.text.contains(speak0, "checked")
+    assert (n0.flags & ui.CHECKED) != 0u8
+    assert (n0.flags & ui.SELECTED) != 0u8
+    let speak1 = w.a11y.speak(xst_row_action(1u64))
+    assert std.text.contains(speak1, "Beta Extension")
+    assert std.text.contains(speak1, "TypeScript")
+    let .Some(n2) = w.a11y.node(xst_row_action(2u64)) else { assert false; return }
+    assert n2.role is .Switch
+    assert (n2.flags & ui.DISABLED) != 0u8
+    assert (n2.flags & ui.CHECKED) == 0u8
+    // Image paths on this page feed the next-undecoded queue.
+    assert next_undecoded_image(app) is .Some("/cfg/extensions/alpha/icon.png")
+
+    // Pointer click on a row switch toggles it immediately and emits the action.
+    let .Some(rect) = w.rect_of(xst_row_action(0u64)) else { assert false; return }
+    xst_click(mut w, mut app, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+    assert !app.state.ext_settings.rows[0u64].enabled
+    assert app.state.ext_settings.count_label == "0 on"
+    let found_off = false
+    for i in 0..app.pending_actions.len() {
+        match app.pending_actions[i] {
+            .SetExtensionEnabled { id, on, .. } => {
+                if id == "alpha" && !on { found_off = true }
+            }
+            _ => ()
+        }
+    }
+    assert found_off
+    // Broken rows ignore clicks.
+    let .Some(brect) = w.rect_of(xst_row_action(2u64)) else { assert false; return }
+    let before_pending = app.pending_actions.len()
+    xst_click(mut w, mut app, brect.x + brect.w * 0.5, brect.y + brect.h * 0.5)
+    assert app.pending_actions.len() == before_pending
+}
+
+test "extensions settings empty state shows the folder path and open folder button" {
+    let scan = xst_scan([], [])
+    let store = xst_store_enabled([])
+    let app = xst_app(scan, store, "/cfg/extensions")
+    let _ = xst_open_page(mut app)
+    let h = compute_panel_height(app.state)
+    assert h == SETTINGS_H_PT
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let body = ui.key("root").child("xs_body")
+    assert xst_text(w, body.child("xs_trust")) == EXT_SETTINGS_TRUST
+    assert xst_text(w, body.child("xs_empty").child("xs_path")) == "/cfg/extensions"
+    let empty_btn = body.child("xs_empty").child("xs_empty_open")
+    assert xst_realized(w, empty_btn)
+    let .Some(rect) = w.rect_of(empty_btn) else { assert false; return }
+    xst_click(mut w, mut app, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5)
+    assert xst_pending_has_open_folder(app)
+    let acts = xst_reduce(mut app, .OpenExtensionsFolder)
+    assert acts.len() == 1u64
+    assert acts[0] is .OpenExtensionsFolder
+    let reload_acts = xst_reduce(mut app, .ReloadExtensions)
+    assert reload_acts.len() == 1u64
+    assert reload_acts[0] is .RescanExtensions
+    let no_log = xst_reduce(mut app, .OpenLog)
+    assert no_log.is_empty()
+    // Empty page draw never shows a row.
+    assert !xst_realized(w, xst_row(0u64))
+}
+
+test "settings page shows an Extensions row with the count and opens the page" {
+    let scan = xst_scan(
+        [
+            xst_manifest("alpha", "Alpha", .Lua)
+            xst_manifest("beta", "Beta", .Lua)
+            xst_manifest("gamma", "Gamma", .Lua)
+        ],
+        []
+    )
+    let store = xst_store_enabled(["alpha", "beta", "gamma"])
+    let app = xst_app(scan, store, "/cfg/extensions")
+    let _ = xst_reduce(mut app, .ToggleSettings)
+    assert app.state.mode is .Settings { .. }
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let row = ui.key("root").child("settings_body").child("extensions_row")
+    assert xst_realized(w, row)
+    assert xst_text(w, row.child("extensions_visual").child("extensions_lbls").child("extensions_title")) == "Extensions"
+    assert xst_text(w, row.child("extensions_visual").child("extensions_count")) == "3 on"
+    let spoke = w.a11y.speak(row.child("action"))
+    assert std.text.contains(spoke, "Extensions")
+    let .Some(rect) = w.rect_of(row.child("action")) else { assert false; return }
+    xst_click(mut w, mut app, rect.x + 10.0, rect.y + rect.h * 0.5)
+    assert app.state.mode is .ExtensionSettings
+    assert xst_pending_rescan_count(app) >= 1u64
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert xst_realized(w, ui.key("root").child("xs_hdr"))
+}
+
+test "extensions settings keyboard only navigation toggles, tabs to buttons, reloads and escapes" {
+    let scan = xst_scan(
+        [
+            xst_manifest("alpha", "Alpha", .Lua)
+            xst_manifest("beta", "Beta", .Lua)
+        ],
+        []
+    )
+    let store = xst_store_enabled([])
+    let app = xst_app(scan, store, "/cfg/extensions")
+    let _ = xst_reduce(mut app, .ToggleSettings)
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    ui.dispatch_with(mut w, mut app, .OpenExtensionSettings, draw_launcher, on_launcher_msg)
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert app.state.mode is .ExtensionSettings
+    assert w.eph.focus == xst_row_action(0u64)
+    // Down moves selection and focus to row 1; selected state is spoken and painted.
+    w.input_with(mut app, ui.Input.Key { key: .Down }, draw_launcher, on_launcher_msg)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert app.state.ext_settings.selected == 1u64
+    assert app.state.ext_settings.selected_id == "beta"
+    assert w.eph.focus == xst_row_action(1u64)
+    assert std.text.contains(w.a11y.speak(xst_row_action(1u64)), "selected")
+    assert w.focus_visible()
+    // Space toggles the selected row; focus stays on its switch.
+    w.input_with(mut app, ui.Input.Key { key: .Space }, draw_launcher, on_launcher_msg)
+    assert app.state.ext_settings.rows[1u64].enabled
+    assert app.state.ext_settings.count_label == "1 on"
+    // Up then Enter toggles row 0 too.
+    w.input_with(mut app, ui.Input.Key { key: .Up }, draw_launcher, on_launcher_msg)
+    assert app.state.ext_settings.selected == 0u64
+    assert w.eph.focus == xst_row_action(0u64)
+    w.input_with(mut app, ui.Input.Key { key: .Enter }, draw_launcher, on_launcher_msg)
+    assert app.state.ext_settings.rows[0u64].enabled
+    assert app.state.ext_settings.count_label == "2 on"
+    // Tab reaches row 1 and then the footer buttons; Space activates the focused button.
+    w.input_with(mut app, ui.Input.Key { key: .Tab }, draw_launcher, on_launcher_msg)
+    assert w.eph.focus == xst_row_action(1u64)
+    w.input_with(mut app, ui.Input.Key { key: .Tab }, draw_launcher, on_launcher_msg)
+    let open_folder_id = ui.key("root").child("xs_ftr").child("xs_actions").child("xs_open_folder")
+    assert w.eph.focus == open_folder_id
+    w.input_with(mut app, ui.Input.Key { key: .Space }, draw_launcher, on_launcher_msg)
+    assert xst_pending_has_open_folder(app)
+    // Shift+Tab walks backward to row 1, then Tab twice reaches Reload.
+    let shift = ui.Mods { shift: true }
+    w.input_with(mut app, ui.Input.Key { key: .Tab, mods: shift }, draw_launcher, on_launcher_msg)
+    assert w.eph.focus == xst_row_action(1u64)
+    w.input_with(mut app, ui.Input.Key { key: .Tab }, draw_launcher, on_launcher_msg)
+    w.input_with(mut app, ui.Input.Key { key: .Tab }, draw_launcher, on_launcher_msg)
+    w.input_with(mut app, ui.Input.Key { key: .Tab }, draw_launcher, on_launcher_msg)
+    let reload_id = ui.key("root").child("xs_ftr").child("xs_actions").child("xs_reload")
+    assert w.eph.focus == reload_id
+    let before_rescan = xst_pending_rescan_count(app)
+    w.input_with(mut app, ui.Input.Key { key: .Enter }, draw_launcher, on_launcher_msg)
+    assert xst_pending_rescan_count(app) == before_rescan + 1u64
+    // Cmd+R reloads and Escape returns to Settings, not Search.
+    w.input_with(mut app, ui.Input.Key { key: .Char { ch: 114u32 }, mods: ui.Mods { cmd: true } }, draw_launcher, on_launcher_msg)
+    assert xst_pending_rescan_count(app) == before_rescan + 2u64
+    w.input_with(mut app, ui.Input.Key { key: .Escape }, draw_launcher, on_launcher_msg)
+    assert app.state.mode is .Settings { .. }
+}
+
+test "extensions settings scrolls with thirty extensions by keyboard, wheel and model" {
+    let loaded: Vec<ExtensionManifest> = []
+    for i in 0..30u64 {
+        let id = "ext-${i}"
+        let m = xst_manifest(id, "Extension ${i}", .Lua)
+        m.icon = .File("/cfg/extensions/${id}/icon.png")
+        loaded.push(m)
+    }
+    let scan = xst_scan(move loaded, [])
+    let store = xst_store_enabled([])
+    let app = xst_app(scan, store, "/cfg/extensions")
+    let _ = xst_open_page(mut app)
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert xst_realized(w, xst_row(0u64))
+    assert xst_realized(w, xst_row(4u64))
+    assert !xst_realized(w, xst_row(5u64))
+    assert next_undecoded_image(app) is .Some("/cfg/extensions/ext-0/icon.png")
+    // Five downs move the window by one row.
+    for _ in 0..5u64 {
+        let _ = xst_reduce(mut app, .MoveNext)
+    }
+    assert app.state.ext_settings.selected == 5u64
+    assert app.state.ext_settings.first_visible == 1u64
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert !xst_realized(w, xst_row(0u64))
+    assert xst_realized(w, xst_row(1u64))
+    assert xst_realized(w, xst_row(5u64))
+    assert !xst_realized(w, xst_row(6u64))
+    assert next_undecoded_image(app) is .Some("/cfg/extensions/ext-1/icon.png")
+    // Wheel scrolls the list and clamps selection into view.
+    let list = ui.key("root").child("xs_body").child("xs_list")
+    let .Some(rect) = w.rect_of(list) else { assert false; return }
+    w.input_with(
+        mut app,
+        ui.Input.Wheel { x: rect.x + rect.w * 0.5, y: rect.y + rect.h * 0.5, dy: 60.0 },
+        draw_launcher,
+        on_launcher_msg,
+    )
+    assert app.state.ext_settings.first_visible == 2u64
+    assert app.state.ext_settings.selected == 5u64
+    w.input_with(
+        mut app,
+        ui.Input.Wheel { x: rect.x + rect.w * 0.5, y: rect.y + rect.h * 0.5, dy: -60.0 },
+        draw_launcher,
+        on_launcher_msg,
+    )
+    assert app.state.ext_settings.first_visible == 1u64
+    // Wrap around to the last row and page to the end.
+    for _ in 0..26u64 {
+        let _ = xst_reduce(mut app, .MoveNext)
+    }
+    assert app.state.ext_settings.selected == 1u64
+    let _ = xst_reduce(mut app, .MovePrev)
+    assert app.state.ext_settings.selected == 0u64
+    let _ = xst_reduce(mut app, .MovePrev)
+    assert app.state.ext_settings.selected == 29u64
+    assert app.state.ext_settings.first_visible == 25u64
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert xst_realized(w, xst_row(29u64))
+    assert !xst_realized(w, xst_row(24u64))
+    assert next_undecoded_image(app) is .Some("/cfg/extensions/ext-25/icon.png")
+}
+
+test "changed extension keeps open view readable and offers reload with Cmd+R" {
+    let scan = xst_scan([xst_manifest("alpha", "Alpha", .Lua)], [])
+    let store = xst_store_enabled(["alpha"])
+    let app = xst_app(scan, store, "/cfg/extensions")
+    let token = xst_open_view(mut app, "alpha")
+    assert token > 0u64
+    assert app.state.mode is .Extension
+    let old = xst_snapshot([xst_manifest("alpha", "Alpha", .Lua)], [], [xst_fp("alpha", "1")])
+    let new = xst_snapshot([xst_manifest("alpha", "Alpha", .Lua)], [], [xst_fp("alpha", "2")])
+    let store2 = xst_store_enabled(["alpha"])
+    let busy: Set<str> = Set.new()
+    let plan = plan_extension_reload(old, new, store2, busy, ["alpha"])
+    assert plan.changed[0u64] == "alpha"
+    app.state.apply_reload_plan(plan)
+    let view = app.state.ext_views.views[0u64]
+    assert view.notice == EXT_SETTINGS_CHANGED_NOTICE
+    assert !view.unavailable
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    let root = ui.key("root")
+    assert xst_realized(w, ui.key("root").child("ext_body").child("ext_list"))
+    let txt = xst_text(w, root.child("footer").child("view_notice"))
+    assert txt == "Extension changed. ⌘R to reload"
+    // The body and its rows are still there.
+    assert xst_realized(w, root.child("ext_body"))
+    let footer = root.child("footer")
+    assert xst_realized(w, footer.child("view_notice"))
+    // Cmd+R sends a reload request and clears the notice.
+    w.input_with(
+        mut app,
+        ui.Input.Key { key: .Char { ch: 114u32 }, mods: ui.Mods { cmd: true } },
+        draw_launcher,
+        on_launcher_msg,
+    )
+    let view2 = app.state.ext_views.views[0u64]
+    assert view2.notice == ""
+    assert xst_has_action_send_request(std.mem.take(mut app.pending_actions))
+}
+
+test "deleted or switched off extension keeps open view readable, blocks actions and escapes" {
+    let scan = xst_scan([xst_manifest("alpha", "Alpha", .Lua)], [])
+    let store = xst_store_enabled(["alpha"])
+    let app = xst_app(scan, store, "/cfg/extensions")
+    let _ = xst_open_view(mut app, "alpha")
+    let old = xst_snapshot([xst_manifest("alpha", "Alpha", .Lua)], [], [xst_fp("alpha", "1")])
+    let new = xst_snapshot([], [], [])
+    let store2 = xst_store_enabled(["alpha"])
+    let busy: Set<str> = Set.new()
+    let plan = plan_extension_reload(old, new, store2, busy, ["alpha"])
+    assert plan.removed[0u64] == "alpha"
+    assert plan.view_notices[0u64].kind is .Unavailable
+    app.state.apply_reload_plan(plan)
+    assert app.state.ext_views.views[0u64].unavailable
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    // Rows remain drawn.
+    assert xst_realized(w, ui.key("root").child("ext_body").child("ext_list"))
+    let before_actions = app.pending_actions.len()
+    let acts = xst_reduce(mut app, .ActivateSelected)
+    assert acts.is_empty()
+    assert app.pending_actions.len() == before_actions
+    let view = app.state.ext_views.views[0u64]
+    assert view.toast is .Some { .. }
+    match view.toast {
+        .Some(t) => {
+            assert t.message == "This extension is no longer available"
+            assert t.tone is .Error
+        }
+        .None => assert false
+    }
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    assert xst_text(w, ui.key("root").child("footer").child("footer_right").child("toast")) == "This extension is no longer available"
+    // Extension-filtered typing is blocked too.
+    app.state.ext_views.views[0u64].filter = .Extension
+    let q_acts = xst_reduce(mut app, .QueryChanged("abc"))
+    assert q_acts.is_empty()
+    // Escape clears the query without sending to the dead extension, then returns to search.
+    let clear_acts = xst_reduce(mut app, .EscapePressed)
+    assert clear_acts.is_empty()
+    assert app.state.ext_views.views[0u64].query == ""
+    let _ = xst_reduce(mut app, .EscapePressed)
+    assert app.state.mode is .Search
+
+    // Switching off from the settings page marks an open view unavailable.
+    let scan2 = xst_scan([xst_manifest("alpha", "Alpha", .Lua)], [])
+    let store3 = xst_store_enabled(["alpha"])
+    let app2 = xst_app(scan2, store3, "/cfg/extensions")
+    let _ = xst_open_view(mut app2, "alpha")
+    app2.state.mode = .ExtensionSettings
+    let off_acts = xst_reduce(mut app2, .ToggleExtension { id: "alpha" })
+    assert xst_actions_contain_enabled(off_acts, "alpha", "/cfg/extensions/alpha", false)
+    assert app2.state.ext_views.views[0u64].unavailable
+    // Pressing Reload asks the host to rescan.
+    let reload_acts = xst_reduce(mut app2, .ReloadExtensions)
+    assert reload_acts[0u64] is .RescanExtensions
+}
+
+@budget(max_heap_allocs: 0)
+priv fn xst_warm_page_frame(
+    app: LauncherApp,
+    mut w: ui.Scene<LauncherMsg>,
+    mut shell: ui.FakeShell,
+    outline: ui.OutlineText,
+) {
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+}
+
+test "extensions settings warm page frame makes zero heap allocations" {
+    let alpha = xst_manifest("alpha", "Alpha", .Lua)
+    alpha.icon = .File("/cfg/extensions/alpha/icon.png")
+    let beta = xst_manifest("beta", "Beta", .TypeScript)
+    let broken_msg = "extension.toml is not valid TOML"
+    let scan = xst_scan([alpha, beta], [xst_error("broken", broken_msg)])
+    let store = xst_store_enabled(["alpha"])
+    let app = xst_app(scan, store, "/cfg/extensions")
+    let _ = xst_open_page(mut app)
+    app.ext_images.mark_ready("/cfg/extensions/alpha/icon.png", ui.ImageId { raw: 11u32 })
+    let h = compute_panel_height(app.state)
+    let w = ui.Scene.open<LauncherMsg>(2048u64, PANEL_WIDTH_PT, h)
+    let shell = ui.FakeShell {}
+    let outline = ui.OutlineText {}
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    w.invalidate()
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
+    xst_warm_page_frame(app, mut w, mut shell, outline)
+    assert shell.presented >= 3u64
+    assert xst_realized(w, xst_row(0u64))
+    assert !xst_realized(w, xst_row(5u64))
+    assert w.slab.v.decl.len() < 160u64
+}
