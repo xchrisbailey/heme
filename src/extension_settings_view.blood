@@ -34,6 +34,7 @@ pub fn ext_settings_tab_id(stop: u64, selected_row: u64) -> ui.Id {
         2u64 => ui.key("root").child("xs_ftr").child("xs_actions").child("xs_open_log")
         3u64 => ui.key("root").child("xs_ftr").child("xs_actions").child("xs_reload")
         4u64 => ui.key("root").child("xs_hdr").child("xs_back")
+        5u64 => ui.key("root").child("xs_hdr").child("xs_browse_store")
         _ => ext_settings_row_action_id(selected_row)
     }
 }
@@ -320,13 +321,23 @@ pub fn draw_extension_settings_mode(
         w: .Fill
         h: .Fixed { pt: 52.0 }
         align: .Center
-        justify: .SpaceBetween
+        gap: 8.0
         pad: ui.Insets.xy(18.0, 0.0)
     }) { mut v =>
-        v.row("xs_hdr_left", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+        v.row("xs_hdr_left", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
             v.text("xs_title", "Extensions", styles.title)
             v.text("xs_count", app.state.ext_settings.count_label, styles.count)
         }
+        heme_button(
+            mut v,
+            "xs_browse_store",
+            "Browse Store",
+            ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
+            theme,
+            app.state.theme_id(),
+            pal,
+            .OpenExtensionStore,
+        )
         heme_button(
             mut v,
             "xs_back",

@@ -1028,8 +1028,23 @@ priv fn LauncherState.apply_effects(
                     hidden = state.hide_for_effect(state.prev_app_pid, hidden, mut out)
                 }
             }
+            .SetExtensionEnabled { id, dir, on } => {
+                if ext_id == BUNDLED_STORE_EXT_ID && state.has_bundled_store() {
+                    out.push(.SetExtensionEnabled { id, dir, on })
+                }
+            }
         }
     }
+}
+
+priv fn LauncherState.has_bundled_store(state: LauncherState) -> bool {
+    for i in 0..state.ext_scan.loaded.len() {
+        let m = state.ext_scan.loaded[i]
+        if m.id == BUNDLED_STORE_EXT_ID && m.bundled {
+            return true
+        }
+    }
+    false
 }
 
 priv fn LauncherState.finish_panel_resize(

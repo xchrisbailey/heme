@@ -130,11 +130,11 @@ pub fn ExtSettingsState.select_row(mut state: ExtSettingsState, row: u64) {
 
 pub fn ExtSettingsState.tab(mut state: ExtSettingsState, backward: bool) {
     let steps = 0u64
-    while steps < 5u64 {
+    while steps < 6u64 {
         if backward {
-            state.tab_stop = if state.tab_stop == 0u64 { 4u64 } else { state.tab_stop - 1u64 }
+            state.tab_stop = if state.tab_stop == 0u64 { 5u64 } else { state.tab_stop - 1u64 }
         } else {
-            state.tab_stop = (state.tab_stop + 1u64) % 5u64
+            state.tab_stop = (state.tab_stop + 1u64) % 6u64
         }
         steps = steps + 1u64
         let valid = if state.tab_stop == 0u64 || state.tab_stop == 2u64 {

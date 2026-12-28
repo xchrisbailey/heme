@@ -13,12 +13,14 @@ pub enum BuiltinKind {
     KillProcess
     Chrome
     Brew
+    Store
 }
 
 pub struct BuiltinHost {
     pub kind: BuiltinKind
     pub processes: KillProcessState
     pub brew: BrewState
+    pub store: StoreState
     pub ctx: BuiltinContext
     pub initialized: bool
     pub should_exit: bool
@@ -31,6 +33,8 @@ pub fn BuiltinHost.open(id: str, home: str) -> Option<BuiltinHost> {
         .Chrome
     } else if id == "brew" {
         .Brew
+    } else if id == "store" {
+        .Store
     } else {
         return .None
     }
@@ -38,6 +42,7 @@ pub fn BuiltinHost.open(id: str, home: str) -> Option<BuiltinHost> {
         kind
         processes: KillProcessState.new()
         brew: BrewState.new()
+        store: StoreState.new()
         ctx: BuiltinContext { home: home.clone(), cache_dir: "" }
         initialized: false
         should_exit: false
@@ -90,6 +95,7 @@ priv fn BuiltinHost.handle_request(mut host: BuiltinHost, method: str, params: O
         .KillProcess => kill_process_reply(mut host.processes, req)?
         .Chrome => chrome_reply(host.ctx, req)?
         .Brew => brew_reply(mut host.brew, host.ctx, req)?
+        .Store => store_reply(mut host.store, host.ctx, req)?
     }
     if reply.view is .Some(.List { items, .. }) {
         let keep = items_that_fit(items, REPLY_ITEMS_BUDGET)
