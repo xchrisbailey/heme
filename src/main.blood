@@ -181,18 +181,7 @@ pub fn execute_extension_action(
             }
             .None
         }
-        .LaunchApp { path, bundle_id, app_id } => .Some(.LaunchApp { path, bundle_id, app_id })
-        .RevealApp { path } => .Some(.RevealApp { path })
-        .RebindHotkey { chord } => .Some(.RebindHotkey { chord })
-        .SetLoginItem { enabled } => .Some(.SetLoginItem { enabled })
-        .SetMenuBarIcon { visible } => .Some(.SetMenuBarIcon { visible })
-        .SetAutoCheckUpdates { enabled } => .Some(.SetAutoCheckUpdates { enabled })
-        .CheckForUpdates => .Some(.CheckForUpdates)
-        .DownloadUpdate => .Some(.DownloadUpdate)
-        .InstallUpdate => .Some(.InstallUpdate)
-        .SaveConfig => .Some(.SaveConfig)
-        .SaveFrecency => .Some(.SaveFrecency)
-        .UpdateTheme { theme } => .Some(.UpdateTheme { theme })
+        other => .Some(move other)
     }
 }
 
@@ -306,6 +295,7 @@ priv fn execute_actions(
     }
     keep_running
 }
+
 priv fn build_updater_config(auto_check: bool) -> (bsparkle.Config, str) needs { MacPlatform } {
     let ver = MacPlatform.app_version()
     let bundle_id = MacPlatform.info_string("CFBundleIdentifier")
