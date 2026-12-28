@@ -92,9 +92,9 @@ if [[ "$NOTARIZE" == "1" ]]; then
     xcrun stapler staple "$DMG_PATH"
 fi
 
-if [[ -n "${SPARKLE_ED_PRIVATE_KEY:-}" || -n "${SPARKLE_ED_KEY_FILE:-}" || "${GENERATE_APPCAST:-0}" == "1" ]]; then
+if [[ -n "${BSPARKLE_PRIVATE_KEY:-}" || -n "${SPARKLE_ED_PRIVATE_KEY:-}" || -n "${BSPARKLE_KEY_FILE:-}" || -n "${SPARKLE_ED_KEY_FILE:-}" || "${GENERATE_MANIFEST:-0}" == "1" ]]; then
     VERSION="$VERSION" BUILD_VERSION="$BUILD_VERSION" ARCHIVE_PATH="$ZIP_PATH" \
-        "$ROOT/scripts/generate-appcast.sh"
+        "$ROOT/scripts/generate-update-manifest.sh"
 fi
 
 echo "==> Writing SHA-256 checksums to $SUMS_PATH"

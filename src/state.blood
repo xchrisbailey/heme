@@ -24,6 +24,9 @@ pub enum LauncherMsg {
     ToggleMenuBarIcon
     ToggleAutoCheckUpdates
     CheckForUpdates
+    DownloadUpdate
+    InstallUpdate
+    RevealStagedUpdate
     SelectTheme(u64)
     QuitRequested
 }
@@ -39,6 +42,8 @@ pub enum LauncherAction {
     SetMenuBarIcon { pub visible: bool }
     SetAutoCheckUpdates { pub enabled: bool }
     CheckForUpdates
+    DownloadUpdate
+    InstallUpdate
     SaveConfig
     SaveFrecency
     UpdateTheme { pub theme: ui.tokens.Theme }
@@ -58,7 +63,10 @@ pub struct LauncherState {
     pub effective_theme: ui.tokens.Theme
     pub config: Config
     pub login_status: LoginItemStatus
-    pub updater_status: UpdaterStatus
+    pub install_capability: bsparkle.InstallCapability
+    pub update_state: bsparkle.UpdateState
+    pub update_caption: str
+    pub update_button_label: str
     pub app_version: str
     pub settings_footer_text: str
     pub prewarm_paths: Vec<str>
@@ -66,14 +74,48 @@ pub struct LauncherState {
     pub hotkey_display: str
 }
 
-pub fn updater_unavailable_note(st: UpdaterStatus) -> str {
+priv fn format_update_ui(
+    cap: bsparkle.InstallCapability,
+    st: bsparkle.UpdateState,
+) -> (str, str) {
     match st {
-        .Ready => ""
-        .RequiresAppBundle => "Updates require running Heme.app"
-        .FrameworkMissing => "Sparkle.framework is not bundled in this build"
-        .NotConfigured => "Updater not configured (missing feed URL or EdDSA key)"
-        .Error => "Could not initialize Sparkle updater"
+        .Idle => ("Automatically check for new releases via bsparkle", "Check Now")
+        .Checking => ("Checking for updates…", "Checking…")
+        .UpToDate { .. } => ("Heme is up to date", "Check Now")
+        .Available { release } => ("Version ${release.version} is available", "Download v${release.version}")
+        .Downloading { release, received, total } => {
+            let pct = if total > 0u64 { (received * 100u64) / total } else { 0u64 }
+            ("Downloading v${release.version}… ${pct}%", "Downloading…")
+        }
+        .Verifying { release } => ("Verifying Ed25519 + code signature for v${release.version}…", "Verifying…")
+        .ReadyToInstall { staged } => {
+            if cap is .ReadyDirect {
+                ("v${staged.release.version} verified and ready to install", "Install & Relaunch")
+            } else if cap is .ReadyElevated {
+                ("v${staged.release.version} verified (admin approval required)", "Install & Relaunch")
+            } else if cap is .Translocated {
+                ("v${staged.release.version} verified — move Heme.app to /Applications", "Reveal Update")
+            } else {
+                ("v${staged.release.version} verified — open in Finder to install", "Reveal Update")
+            }
+        }
+        .Installing { release } => ("Installing v${release.version}…", "Installing…")
+        .Failed { error } => ("Update failed: ${error.message}", "Retry")
     }
+}
+
+pub fn LauncherState.set_update_state(mut state: LauncherState, move next: bsparkle.UpdateState) {
+    let (caption, btn) = format_update_ui(state.install_capability, next)
+    state.update_caption = move caption
+    state.update_button_label = move btn
+    state.update_state = move next
+}
+
+pub fn LauncherState.set_install_capability(mut state: LauncherState, cap: bsparkle.InstallCapability) {
+    state.install_capability = cap
+    let (caption, btn) = format_update_ui(cap, state.update_state)
+    state.update_caption = move caption
+    state.update_button_label = move btn
 }
 
 pub fn LauncherState.set_app_version(mut state: LauncherState, move ver: str) {
@@ -106,7 +148,10 @@ pub fn LauncherState.new(
         effective_theme: eff
         config: move cfg
         login_status
-        updater_status: .RequiresAppBundle
+        install_capability: .NotInAppBundle
+        update_state: .Idle
+        update_caption: "Automatically check for new releases via bsparkle"
+        update_button_label: "Check Now"
         app_version: ""
         settings_footer_text: "Config: ~/.config/heme/config.toml"
         prewarm_paths: []
@@ -439,17 +484,15 @@ pub fn LauncherState.reduce(
             ]
         }
         .CheckForUpdates => {
-            if state.updater_status is .Ready {
-                state.visible = false
-                [
-                    .HidePanel { restore_pid: 0 }
-                    .CheckForUpdates
-                ]
+            state.set_update_state(.Checking)
+            [.CheckForUpdates]
+        }
+        .DownloadUpdate => [.DownloadUpdate]
+        .InstallUpdate => [.InstallUpdate]
+        .RevealStagedUpdate => {
+            if state.update_state is .ReadyToInstall { staged } {
+                [.RevealApp { path: staged.staged_app_path.clone() }]
             } else {
-                state.mode = .Settings {
-                    recording_hotkey: false
-                    status_note: .Some(updater_unavailable_note(state.updater_status))
-                }
                 []
             }
         }

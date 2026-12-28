@@ -8,6 +8,18 @@ Package {
         Dep { name: "ui.tokens", source: .Blood }
         Dep { name: "fuzzy", source: .Blood }
         Dep { name: "toml", source: .Blood }
+        Dep {
+            name: "bsparkle"
+            source: .Git { url: "https://github.com/xchrisbailey/bsparkle.git", tag: "v0.1.1" }
+            caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+            allow_ffi: true
+        }
+    ]
+    grants: [
+        Grant { via: ["bsparkle", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Grant { via: ["bsparkle", "http", "schedule"], caps: [.Clock] }
+        Grant { via: ["bsparkle", "http", "tls"], caps: [.Fs] }
+        Grant { via: ["bsparkle", "http", "tls.io"], caps: [.Fs, .Net] }
     ]
     ffi: .Some { value: Ffi {
         symbols: ["heme_mac_*"]

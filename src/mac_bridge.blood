@@ -34,12 +34,8 @@ pub extern service HemeMacSys {
     fn menubar_set_visible(handle: u64, visible: i32) = "heme_mac_menubar_set_visible"
     fn menubar_poll_action(pipe_fd: i32) -> i32 = "heme_mac_menubar_poll_action"
     fn menubar_destroy(handle: u64) = "heme_mac_menubar_destroy"
-    fn updater_init(auto_check: i32) -> i32 = "heme_mac_updater_init"
-    fn updater_status() -> i32 = "heme_mac_updater_status"
-    fn updater_check() -> i32 = "heme_mac_updater_check"
-    fn updater_set_auto_check(enabled: i32) -> i32 = "heme_mac_updater_set_auto_check"
-    fn updater_get_auto_check() -> i32 = "heme_mac_updater_get_auto_check"
     fn app_version(mut out_buf: [u8]) -> u64 = "heme_mac_app_version"
+    fn info_string(key: [u8], mut out_buf: [u8]) -> u64 = "heme_mac_info_string"
 }
 
 @derive(Copy, Eq)
@@ -58,25 +54,6 @@ pub fn MenuBarAction.from_raw(code: i32) -> MenuBarAction {
         3 => .Quit
         4 => .CheckUpdates
         _ => .None
-    }
-}
-
-@derive(Copy, Eq)
-pub enum UpdaterStatus {
-    Ready
-    RequiresAppBundle
-    FrameworkMissing
-    NotConfigured
-    Error
-}
-
-pub fn UpdaterStatus.from_raw(code: i32) -> UpdaterStatus {
-    match code {
-        0 => .Ready
-        1 => .RequiresAppBundle
-        2 => .FrameworkMissing
-        3 => .NotConfigured
-        _ => .Error
     }
 }
 
@@ -147,11 +124,8 @@ pub service MacPlatform {
     fn menubar_set_visible(handle: MenuBarHandle, visible: bool)
     fn menubar_poll_action(pipe_fd: i32) -> MenuBarAction
     fn menubar_destroy(handle: MenuBarHandle)
-    fn updater_init(auto_check: bool) -> UpdaterStatus
-    fn updater_status() -> UpdaterStatus
-    fn updater_check() -> bool
-    fn updater_set_auto_check(enabled: bool) -> bool
     fn app_version() -> str
+    fn info_string(key: str) -> str
 }
 
 priv fn decode_slice_opt(buf: [u8], off: u32, len: u32) -> Option<str> {
@@ -270,21 +244,18 @@ pub layer MacPlatformLive: MacPlatform needs { HemeMacSys } {
     fn menubar_destroy(handle: MenuBarHandle) {
         HemeMacSys.menubar_destroy(handle.raw)
     }
-    fn updater_init(auto_check: bool) -> UpdaterStatus {
-        UpdaterStatus.from_raw(HemeMacSys.updater_init(if auto_check { 1 } else { 0 }))
-    }
-    fn updater_status() -> UpdaterStatus {
-        UpdaterStatus.from_raw(HemeMacSys.updater_status())
-    }
-    fn updater_check() -> bool {
-        HemeMacSys.updater_check() != 0
-    }
-    fn updater_set_auto_check(enabled: bool) -> bool {
-        HemeMacSys.updater_set_auto_check(if enabled { 1 } else { 0 }) != 0
-    }
     fn app_version() -> str {
         let buf: Vec<u8> = Vec.filled(64u64, 0u8)
         let n = HemeMacSys.app_version(mut buf.items.slice_mut(0u64, 64u64))
+        if n == 0u64 || n > buf.len() {
+            return ""
+        }
+        decode_slice_opt(buf.view_of(), 0u32, n.to_u32()) ?? ""
+    }
+    fn info_string(key: str) -> str {
+        let kb = std.bytes.of_str(key)
+        let buf: Vec<u8> = Vec.filled(512u64, 0u8)
+        let n = HemeMacSys.info_string(kb.view_of(), mut buf.items.slice_mut(0u64, 512u64))
         if n == 0u64 || n > buf.len() {
             return ""
         }
@@ -303,7 +274,6 @@ pub struct FakePlatformConfig {
     pub entries: Vec<FakeBundleEntry> = []
     pub running: Vec<str> = []
     pub login_status: LoginItemStatus = .Disabled
-    pub updater_status: UpdaterStatus = .RequiresAppBundle
     pub app_version: str = ""
 }
 
@@ -338,9 +308,6 @@ pub layer MacPlatformFake(cfg: FakePlatformConfig): MacPlatform {
     fn menubar_set_visible(_handle: MenuBarHandle, _visible: bool) {}
     fn menubar_poll_action(_pipe_fd: i32) -> MenuBarAction { .None }
     fn menubar_destroy(_handle: MenuBarHandle) {}
-    fn updater_init(_auto_check: bool) -> UpdaterStatus { cfg.updater_status }
-    fn updater_status() -> UpdaterStatus { cfg.updater_status }
-    fn updater_check() -> bool { cfg.updater_status is .Ready }
-    fn updater_set_auto_check(_enabled: bool) -> bool { cfg.updater_status is .Ready }
     fn app_version() -> str { cfg.app_version.clone() }
+    fn info_string(_key: str) -> str { "" }
 }

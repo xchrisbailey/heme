@@ -262,13 +262,35 @@ priv fn login_status_caption(st: LoginItemStatus) -> str {
     }
 }
 
-priv fn updater_status_caption(st: UpdaterStatus) -> str {
+priv fn update_action_button_kind(st: bsparkle.UpdateState) -> ui.kit.ButtonKind {
     match st {
-        .Ready => "Automatically check for new releases via Sparkle"
-        .RequiresAppBundle => "Updates are available in Heme.app bundle"
-        .FrameworkMissing => "Sparkle.framework not bundled in this build"
-        .NotConfigured => "Feed URL or EdDSA public key not configured"
-        .Error => "Updater failed to initialize"
+        .Available { .. } => .Primary
+        .ReadyToInstall { .. } => .Primary
+        .Checking => .Ghost
+        .Downloading { .. } => .Ghost
+        .Verifying { .. } => .Ghost
+        .Installing { .. } => .Ghost
+        _ => .Secondary
+    }
+}
+
+priv fn update_action_msg(
+    cap: bsparkle.InstallCapability,
+    st: bsparkle.UpdateState,
+) -> Option<LauncherMsg> {
+    match st {
+        .Idle => .Some(.CheckForUpdates)
+        .UpToDate { .. } => .Some(.CheckForUpdates)
+        .Failed { .. } => .Some(.CheckForUpdates)
+        .Available { .. } => .Some(.DownloadUpdate)
+        .ReadyToInstall { .. } => {
+            if cap.can_install() {
+                .Some(.InstallUpdate)
+            } else {
+                .Some(.RevealStagedUpdate)
+            }
+        }
+        _ => .None
     }
 }
 
@@ -432,17 +454,22 @@ priv fn draw_settings_mode(
         }) { mut v =>
             v.col("upd_lbls", ui.Box { w: .Hug, h: .Hug, gap: 2.0 }) { mut v =>
                 v.text("upd_t", "Automatic Updates", label_style)
-                v.text("upd_s", updater_status_caption(app.state.updater_status), sub_style)
+                v.text("upd_s", app.state.update_caption, sub_style)
             }
             v.row("upd_ctrls", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
-                ui.kit.button(
-                    mut v,
-                    "upd_check_btn",
-                    "Check Now",
-                    ui.kit.ButtonStyle { kind: .Secondary, size: .Sm },
-                    theme,
-                    .CheckForUpdates,
-                )
+                let btn_kind = update_action_button_kind(app.state.update_state)
+                if update_action_msg(app.state.install_capability, app.state.update_state) is .Some(act_msg) {
+                    ui.kit.button(
+                        mut v,
+                        "upd_act_btn",
+                        app.state.update_button_label,
+                        ui.kit.ButtonStyle { kind: btn_kind, size: .Sm },
+                        theme,
+                        move act_msg,
+                    )
+                } else {
+                    v.text("upd_busy", app.state.update_button_label, sub_style)
+                }
                 ui.kit.switch(
                     mut v,
                     "upd_sw",

@@ -708,217 +708,29 @@ void heme_mac_menubar_destroy(uint64_t handle) {
     }
 }
 
-@protocol HemeSPUUpdater <NSObject>
-@property (nonatomic, readonly) BOOL canCheckForUpdates;
-@property (nonatomic) BOOL automaticallyChecksForUpdates;
-- (BOOL)startUpdater:(NSError * _Nullable * _Nullable)error;
-- (void)checkForUpdates;
-@end
-
-@protocol HemeSPUStandardUpdaterController <NSObject>
-@property (nonatomic, readonly) id<HemeSPUUpdater> updater;
-- (instancetype)initWithStartingUpdater:(BOOL)startUpdater
-                        updaterDelegate:(nullable id)updaterDelegate
-                     userDriverDelegate:(nullable id)userDriverDelegate;
-- (void)checkForUpdates:(nullable id)sender;
-@end
-
-static void activate_app_for_modal(void) {
-    if (NSApp == nil) {
-        return;
-    }
-    if (@available(macOS 14.0, *)) {
-        [NSApp activate];
-    } else {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        [NSApp activateIgnoringOtherApps:YES];
-#pragma clang diagnostic pop
-    }
-}
-
-@interface HemeSparkleDelegate : NSObject
-- (void)standardUserDriverWillShowModalAlert;
-@end
-
-@implementation HemeSparkleDelegate
-- (void)standardUserDriverWillShowModalAlert {
-    activate_app_for_modal();
-}
-@end
-
-static int32_t g_updater_status = HEME_UPDATE_NOT_CONFIGURED;
-static BOOL g_updater_inited = NO;
-static id<HemeSPUStandardUpdaterController> g_updater_controller = nil;
-static HemeSparkleDelegate *g_sparkle_delegate = nil;
-
-static NSString *non_placeholder_info_string(NSDictionary *info, NSString *key) {
-    id raw = info[key];
-    if (![raw isKindOfClass:[NSString class]]) {
-        return nil;
-    }
-    NSString *trimmed = [(NSString *)raw stringByTrimmingCharactersInSet:
-                         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (trimmed.length == 0 || [trimmed hasPrefix:@"@"]) {
-        return nil;
-    }
-    return trimmed;
-}
-
-int32_t heme_mac_updater_init(int32_t auto_check) {
-    if (g_updater_inited) {
-        return g_updater_status;
-    }
-    g_updater_inited = YES;
-
-    @autoreleasepool {
-        if (!running_in_app_bundle() || NSApp == nil) {
-            g_updater_status = HEME_UPDATE_REQUIRES_APP_BUNDLE;
-            return g_updater_status;
-        }
-
-        NSBundle *mainBundle = [NSBundle mainBundle];
-        NSString *privFrameworks = [mainBundle privateFrameworksPath];
-        if (!privFrameworks || privFrameworks.length == 0) {
-            g_updater_status = HEME_UPDATE_FRAMEWORK_MISSING;
-            return g_updater_status;
-        }
-
-        NSString *fwPath = [privFrameworks stringByAppendingPathComponent:@"Sparkle.framework"];
-        NSBundle *fw = [NSBundle bundleWithPath:fwPath];
-        if (!fw) {
-            g_updater_status = HEME_UPDATE_FRAMEWORK_MISSING;
-            return g_updater_status;
-        }
-
-        NSError *loadErr = nil;
-        if (!fw.loaded && ![fw loadAndReturnError:&loadErr]) {
-            fprintf(stderr, "heme: failed to load Sparkle.framework: %s\n",
-                    loadErr ? loadErr.localizedDescription.UTF8String : "unknown error");
-            g_updater_status = HEME_UPDATE_FRAMEWORK_MISSING;
-            return g_updater_status;
-        }
-
-        Class controllerCls = NSClassFromString(@"SPUStandardUpdaterController");
-        if (!controllerCls) {
-            g_updater_status = HEME_UPDATE_FRAMEWORK_MISSING;
-            return g_updater_status;
-        }
-
-        NSDictionary *info = [mainBundle infoDictionary];
-        NSString *feedStr = non_placeholder_info_string(info, @"SUFeedURL");
-        NSString *edKey = non_placeholder_info_string(info, @"SUPublicEDKey");
-        if (!feedStr || !edKey) {
-            g_updater_status = HEME_UPDATE_NOT_CONFIGURED;
-            return g_updater_status;
-        }
-
-        NSURL *feedURL = [NSURL URLWithString:feedStr];
-        if (!feedURL || !feedURL.scheme || feedURL.scheme.length == 0 ||
-            !feedURL.host || feedURL.host.length == 0) {
-            g_updater_status = HEME_UPDATE_NOT_CONFIGURED;
-            return g_updater_status;
-        }
-
-        HemeSparkleDelegate *delegate = [[HemeSparkleDelegate alloc] init];
-        id obj = [[controllerCls alloc] initWithStartingUpdater:NO
-                                                updaterDelegate:delegate
-                                             userDriverDelegate:delegate];
-        if (!obj) {
-            fprintf(stderr, "heme: failed to allocate SPUStandardUpdaterController\n");
-            g_updater_status = HEME_UPDATE_ERROR;
-            return g_updater_status;
-        }
-
-        id<HemeSPUStandardUpdaterController> controller = obj;
-        id<HemeSPUUpdater> updater = controller.updater;
-        if (!updater) {
-            fprintf(stderr, "heme: SPUStandardUpdaterController.updater was nil\n");
-            g_updater_status = HEME_UPDATE_ERROR;
-            return g_updater_status;
-        }
-
-        updater.automaticallyChecksForUpdates = (auto_check != 0);
-        NSError *startErr = nil;
-        if (![updater startUpdater:&startErr]) {
-            fprintf(stderr, "heme: failed to start Sparkle updater: %s\n",
-                    startErr ? startErr.localizedDescription.UTF8String : "unknown error");
-            g_updater_status = HEME_UPDATE_ERROR;
-            return g_updater_status;
-        }
-
-        g_sparkle_delegate = delegate;
-        g_updater_controller = controller;
-        g_updater_status = HEME_UPDATE_READY;
-        return g_updater_status;
-    }
-}
-
-int32_t heme_mac_updater_status(void) {
-    if (!g_updater_inited) {
-        if (!running_in_app_bundle() || NSApp == nil) {
-            return HEME_UPDATE_REQUIRES_APP_BUNDLE;
-        }
-        return HEME_UPDATE_NOT_CONFIGURED;
-    }
-    return g_updater_status;
-}
-
-int32_t heme_mac_updater_check(void) {
-    if (g_updater_status != HEME_UPDATE_READY || !g_updater_controller) {
-        return 0;
-    }
-    @autoreleasepool {
-        id<HemeSPUUpdater> updater = g_updater_controller.updater;
-        if (!updater || !updater.canCheckForUpdates) {
-            return 0;
-        }
-        activate_app_for_modal();
-        [g_updater_controller checkForUpdates:nil];
-        return 1;
-    }
-}
-
-int32_t heme_mac_updater_set_auto_check(int32_t enabled) {
-    if (g_updater_status != HEME_UPDATE_READY || !g_updater_controller) {
-        return 0;
-    }
-    @autoreleasepool {
-        id<HemeSPUUpdater> updater = g_updater_controller.updater;
-        if (!updater) {
-            return 0;
-        }
-        updater.automaticallyChecksForUpdates = (enabled != 0);
-        return 1;
-    }
-}
-
-int32_t heme_mac_updater_get_auto_check(void) {
-    if (g_updater_status != HEME_UPDATE_READY || !g_updater_controller) {
-        return 0;
-    }
-    @autoreleasepool {
-        id<HemeSPUUpdater> updater = g_updater_controller.updater;
-        if (!updater) {
-            return 0;
-        }
-        return updater.automaticallyChecksForUpdates ? 1 : 0;
-    }
-}
-
-size_t heme_mac_app_version(uint8_t *out_buf, size_t out_cap) {
-    if (!out_buf || out_cap == 0) {
+size_t heme_mac_info_string(const uint8_t *key, size_t key_len,
+                            uint8_t *out_buf, size_t out_cap) {
+    if (!key || key_len == 0 || !out_buf || out_cap == 0) {
         return 0;
     }
     @autoreleasepool {
         if (!running_in_app_bundle()) {
             return 0;
         }
-        id raw = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+        NSString *nsKey = ns_string_from_bytes(key, key_len);
+        if (!nsKey) {
+            return 0;
+        }
+        id raw = [[NSBundle mainBundle] objectForInfoDictionaryKey:nsKey];
         if (![raw isKindOfClass:[NSString class]]) {
             return 0;
         }
-        const char *utf8 = [(NSString *)raw UTF8String];
+        NSString *trimmed = [(NSString *)raw stringByTrimmingCharactersInSet:
+                             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (trimmed.length == 0 || [trimmed hasPrefix:@"@"]) {
+            return 0;
+        }
+        const char *utf8 = [trimmed UTF8String];
         if (!utf8) {
             return 0;
         }
@@ -929,4 +741,9 @@ size_t heme_mac_app_version(uint8_t *out_buf, size_t out_cap) {
         memcpy(out_buf, utf8, len);
         return len;
     }
+}
+
+size_t heme_mac_app_version(uint8_t *out_buf, size_t out_cap) {
+    static const uint8_t key[] = "CFBundleShortVersionString";
+    return heme_mac_info_string(key, sizeof(key) - 1u, out_buf, out_cap);
 }
