@@ -1,0 +1,93 @@
+namespace heme
+
+test "extension store is off by default and on survives save and reload" {
+    provide { std.sys.MemFs } {
+        let path = "/Library/Application Support/heme/extensions.json"
+        let store = ExtensionStore.load_from(path)
+        assert !store.is_enabled("demo", "/cfg/extensions/demo")
+
+        store.set_enabled("demo", "/cfg/extensions/demo", true)
+        assert store.is_enabled("demo", "/cfg/extensions/demo")
+        store.save_to(path)?
+
+        let written = std.sys.Fs.read_text(path)?
+        assert written == "{\"version\":1,\"enabled\":[{\"id\":\"demo\",\"dir\":\"/cfg/extensions/demo\"}]}"
+
+        let reloaded = ExtensionStore.load_from(path)
+        assert reloaded.is_enabled("demo", "/cfg/extensions/demo")
+
+        reloaded.set_enabled("demo", "/cfg/extensions/demo", false)
+        assert !reloaded.is_enabled("demo", "/cfg/extensions/demo")
+        reloaded.save_to(path)?
+        assert !ExtensionStore.load_from(path).is_enabled("demo", "/cfg/extensions/demo")
+    }
+}
+
+test "extension store keys enabled state by id and folder path" {
+    provide { std.sys.MemFs } {
+        let path = "/Library/Application Support/heme/extensions.json"
+        let store = ExtensionStore.new()
+        store.set_enabled("demo", "/cfg/extensions/demo", true)
+        assert store.is_enabled("demo", "/cfg/extensions/demo")
+        assert !store.is_enabled("demo", "/other/extensions/demo")
+        assert !store.is_enabled("demo", "/cfg/extensions/other")
+        assert !store.is_enabled("other", "/cfg/extensions/demo")
+
+        store.set_enabled("demo", "/other/extensions/demo", true)
+        assert store.is_enabled("demo", "/other/extensions/demo")
+        assert !store.is_enabled("demo", "/cfg/extensions/demo")
+        store.save_to(path)?
+        let written = std.sys.Fs.read_text(path)?
+        assert written == "{\"version\":1,\"enabled\":[{\"id\":\"demo\",\"dir\":\"/other/extensions/demo\"}]}"
+
+        let reloaded = ExtensionStore.load_from(path)
+        assert reloaded.is_enabled("demo", "/other/extensions/demo")
+        assert !reloaded.is_enabled("demo", "/cfg/extensions/demo")
+    }
+}
+
+test "extension store treats damaged or newer state files as all off" {
+    provide { std.sys.MemFs } {
+        let path = "/Library/Application Support/heme/extensions.json"
+        std.sys.Fs.make_dir_all("/Library/Application Support/heme")?
+
+        std.sys.write_text(path, "{not valid json")?
+        assert !ExtensionStore.load_from(path).is_enabled("demo", "/cfg/extensions/demo")
+
+        std.sys.write_text(path, "{\"version\":2,\"enabled\":[{\"id\":\"demo\",\"dir\":\"/cfg/extensions/demo\"}]}")?
+        assert !ExtensionStore.load_from(path).is_enabled("demo", "/cfg/extensions/demo")
+
+        std.sys.write_text(path, "{\"version\":1,\"enabled\":\"nope\"}")?
+        assert !ExtensionStore.load_from(path).is_enabled("demo", "/cfg/extensions/demo")
+
+        let bad_utf8: [u8] = [0xffu8, 0xfeu8, 0x00u8]
+        std.sys.Fs.write_atomic(path, bad_utf8)?
+        assert !ExtensionStore.load_from(path).is_enabled("demo", "/cfg/extensions/demo")
+    }
+}
+
+test "extension paths live under Library and ensure creates their folders" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-ext-paths-")?
+        defer { tmp.close_quiet() }
+        let home = tmp.path()
+        let paths = extension_paths(home, "demo")
+        assert paths.data == "${home}/Library/Application Support/heme/extension-data/demo"
+        assert paths.cache == "${home}/Library/Caches/heme/extensions/demo"
+        assert paths.log == "${home}/Library/Logs/heme/extensions/demo.log"
+
+        let before_data = std.sys.Fs.exists(paths.data) catch { std.sys.IoError { .. } => false }
+        let before_cache = std.sys.Fs.exists(paths.cache) catch { std.sys.IoError { .. } => false }
+        let log_dir = "${home}/Library/Logs/heme/extensions"
+        let before_logs = std.sys.Fs.exists(log_dir) catch { std.sys.IoError { .. } => false }
+        assert !before_data
+        assert !before_cache
+        assert !before_logs
+
+        paths.ensure()?
+        assert std.sys.Fs.exists(paths.data) catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists(paths.cache) catch { std.sys.IoError { .. } => false }
+        assert std.sys.Fs.exists(log_dir) catch { std.sys.IoError { .. } => false }
+        assert !(std.sys.Fs.exists(paths.log) catch { std.sys.IoError { .. } => false })
+    }
+}

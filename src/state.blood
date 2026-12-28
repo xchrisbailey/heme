@@ -312,6 +312,19 @@ pub fn LauncherState.on_hotkey_rebind_result(
     }
 }
 
+pub const CONFIG_SAVE_ERROR_NOTE: str = "config.toml has an error, so this change was not saved"
+
+pub fn LauncherState.note_config_save_error(mut state: LauncherState) -> bool {
+    if state.mode is .Settings { .. } {
+        state.mode = .Settings {
+            recording_hotkey: false
+            status_note: .Some(CONFIG_SAVE_ERROR_NOTE)
+        }
+        return true
+    }
+    false
+}
+
 pub fn LauncherState.on_login_item_result(
     mut state: LauncherState,
     status: LoginItemStatus,

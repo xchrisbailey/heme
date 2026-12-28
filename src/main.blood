@@ -145,7 +145,18 @@ priv fn execute_actions(
             }
             .SaveConfig => {
                 try { app.state.config.save()? } catch {
-                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("heme: failed to save config")
+                    ConfigSaveError.BrokenConfig => {
+                        std.sys.Stdio.eprintln("heme: config.toml has an error, so this change was not saved")
+                        if app.state.note_config_save_error() {
+                            w.invalidate()
+                        }
+                    }
+                    ConfigSaveError.Io => {
+                        std.sys.Stdio.eprintln("heme: failed to save config")
+                        if app.state.note_config_save_error() {
+                            w.invalidate()
+                        }
+                    }
                 }
             }
             .SaveFrecency => {
