@@ -75,7 +75,7 @@ priv fn ext_settings_build_rows(scan: ExtensionScan, store: ExtensionStore) -> V
             li = li + 1u64
         } else {
             let e = scan.failed[fi]
-            let a11y_label = "${e.id}, broken"
+            let a11y_label = "${e.id}, broken: ${e.message}"
             rows.push(ExtSettingsRow {
                 id: e.id.clone()
                 dir: e.dir.clone()
