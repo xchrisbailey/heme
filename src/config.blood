@@ -63,14 +63,19 @@ pub fn clamp_max_results(v: i64) -> u64 {
     }
 }
 
-/// Resolves `$XDG_CONFIG_HOME/heme/config.toml` or `$HOME/.config/heme/config.toml`.
-pub fn config_path() -> str needs { std.sys.Env } {
+/// Resolves `$XDG_CONFIG_HOME/heme` or `$HOME/.config/heme`.
+pub fn config_dir() -> str needs { std.sys.Env } {
     let xdg = std.sys.Env.var("XDG_CONFIG_HOME")
     if xdg is .Some(dir) && !dir.is_empty() {
-        return "${dir}/heme/config.toml"
+        return "${dir}/heme"
     }
     let home = std.sys.Env.var("HOME") ?? "."
-    "${home}/.config/heme/config.toml"
+    "${home}/.config/heme"
+}
+
+/// Resolves `$XDG_CONFIG_HOME/heme/config.toml` or `$HOME/.config/heme/config.toml`.
+pub fn config_path() -> str needs { std.sys.Env } {
+    "${config_dir()}/config.toml"
 }
 
 priv fn extract_str_array(doc: toml.Value, key: str) -> Vec<str> {
