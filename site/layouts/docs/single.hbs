@@ -1,7 +1,7 @@
 {{#partial src="nav" is_docs="true"}}
 <div class="docs-shell">
   <aside class="docs-sidebar" data-docs-sidebar aria-label="Handbook chapters">
-    <rubric:search placeholder="Search handbook..." />
+    <rubric:search placeholder="Search handbook" />
 
     <div class="docs-sidebar-label">Using Heme</div>
     <ul class="docs-nav">
@@ -9,7 +9,6 @@
       {{#if d.params.group == 'guide'}}
       <li>
         <a href="{{ $site.base_path }}{{ d.path }}" class="{{#if d.path === $page.path}}is-active{{/if}}">
-          {{#if d.params.chapter}}<span class="chap-num">{{ d.params.chapter }}</span>{{/if}}
           <span>{{ d.title }}</span>
         </a>
       </li>
@@ -23,7 +22,6 @@
       {{#if d.params.group == 'extensions'}}
       <li>
         <a href="{{ $site.base_path }}{{ d.path }}" class="{{#if d.path === $page.path}}is-active{{/if}}">
-          {{#if d.params.chapter}}<span class="chap-num">{{ d.params.chapter }}</span>{{/if}}
           <span>{{ d.title }}</span>
         </a>
       </li>
@@ -35,11 +33,6 @@
   <main class="docs-main">
     <article>
       <header class="docs-header">
-        {{#if $page.params.chapter}}
-        <div class="eyebrow"><span class="spark-icon"><rubric:inline src="icons/erythro-spark.svg" /></span>Chapter {{ $page.params.chapter }} · Handbook</div>
-        {{#else}}
-        <div class="eyebrow"><span class="spark-icon"><rubric:inline src="icons/erythro-spark.svg" /></span>Heme · Handbook</div>
-        {{/if}}
         <h1>{{ $page.title }}</h1>
         {{#if $page.summary}}<p class="docs-summary">{{ $page.summary }}</p>{{/if}}
       </header>
@@ -50,13 +43,13 @@
     <nav class="docs-pager" aria-label="Chapter navigation">
       {{#if $page.params.prev_path}}
       <a class="pager-link" href="{{ $site.base_path }}{{ $page.params.prev_path }}">
-        <span class="pager-dir">&larr; Previous</span>
+        <span class="pager-dir">Previous</span>
         <span class="pager-title">{{ $page.params.prev_title }}</span>
       </a>
       {{/if}}
       {{#if $page.params.next_path}}
       <a class="pager-link next" href="{{ $site.base_path }}{{ $page.params.next_path }}">
-        <span class="pager-dir">Next &rarr;</span>
+        <span class="pager-dir">Next</span>
         <span class="pager-title">{{ $page.params.next_title }}</span>
       </a>
       {{/if}}
