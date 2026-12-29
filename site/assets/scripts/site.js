@@ -29,7 +29,7 @@
   const quips = [
     '~1 µs fuzzy rank!',
     '0% idle CPU. Nap mode engaged.',
-    'Halo engaged ✦',
+    'Halo engaged',
     'Zoom! Apps open before you blink.',
     'Pure Blood. Zero Electron.',
     'Click me again, I dare you.',
@@ -111,16 +111,16 @@
       { id: 'activity', title: 'Activity Monitor', sub: 'System/Applications/Utilities', badge: 'A', kind: 'app', running: false, score: 70, keywords: ['am', 'cpu', 'mem'] },
       { id: 'terminal', title: 'Terminal', sub: 'System/Applications/Utilities', badge: '>', kind: 'app', running: true, score: 82, keywords: ['term', 'shell', 'zsh'] },
       { id: 'notes', title: 'Notes', sub: 'Applications', badge: 'N', kind: 'app', running: false, score: 66, keywords: ['notes', 'write'] },
-      { id: 'settings', title: 'System Settings', sub: 'System', badge: '⚙', kind: 'app', running: false, score: 64, keywords: ['prefs', 'config'] },
+      { id: 'settings', title: 'System Settings', sub: 'System', badge: 'Sy', kind: 'app', running: false, score: 64, keywords: ['prefs', 'config'] },
       { id: 'mail', title: 'Mail', sub: 'Applications', badge: 'M', kind: 'app', running: false, score: 58, keywords: ['email'] },
-      { id: 'messages', title: 'Messages', sub: 'Applications', badge: '💬', kind: 'app', running: false, score: 60, keywords: ['sms', 'chat'] },
+      { id: 'messages', title: 'Messages', sub: 'Applications', badge: 'Ms', kind: 'app', running: false, score: 60, keywords: ['sms', 'chat'] },
       { id: 'ext-bm', title: 'Search Bookmarks', sub: 'Bookmarks · Lua extension', badge: 'bm', kind: 'ext', tag: 'Lua', score: 75, fill: 'bm ', keywords: ['bm', 'bookmark', 'links'] },
       { id: 'ext-gh', title: 'Search GitHub Repositories', sub: 'GitHub · Built in', badge: 'gh', kind: 'ext', tag: 'gh', score: 72, fill: 'gh ', keywords: ['gh', 'github', 'repo'] },
-      { id: 'clip', title: 'Clipboard History', sub: 'Heme', badge: '⧉', kind: 'ext', tag: 'clip', score: 74, fill: 'clip ', keywords: ['clip', 'clipboard', 'paste', 'history'] },
+      { id: 'clip', title: 'Clipboard History', sub: 'Heme', badge: 'Cl', kind: 'ext', tag: 'clip', score: 74, fill: 'clip ', keywords: ['clip', 'clipboard', 'paste', 'history'] },
     ];
 
     const bookmarks = [
-      { id: 'bm-1', title: 'Heme Handbook', sub: 'https://heme.srcery.computer/docs/', badge: '✦', kind: 'ext', tag: 'Open', toast: 'Opened Heme Handbook in browser' },
+      { id: 'bm-1', title: 'Heme Handbook', sub: 'https://heme.srcery.computer/docs/', badge: 'H', kind: 'ext', tag: 'Open', toast: 'Opened Heme Handbook in browser' },
       { id: 'bm-2', title: 'Blood Language', sub: 'https://blood-lang.org', badge: 'B', kind: 'ext', tag: 'Open', toast: 'Opened blood-lang.org in browser' },
       { id: 'bm-3', title: 'Rubric SSG', sub: 'https://rubric.srcery.computer/', badge: 'R', kind: 'ext', tag: 'Open', toast: 'Opened rubric.srcery.computer in browser' },
       { id: 'bm-4', title: 'xchrisbailey/heme', sub: 'https://github.com/xchrisbailey/heme', badge: 'G', kind: 'ext', tag: 'Copy URL', toast: 'Copied https://github.com/xchrisbailey/heme' },
@@ -133,10 +133,10 @@
     ];
 
     const clips = [
-      { id: 'clip-1', title: 'git rebase -i origin/main', sub: 'Terminal', badge: '⧉', kind: 'ext', tag: 'Pinned', toast: 'Pasted into the app you were using' },
-      { id: 'clip-2', title: 'https://heme.srcery.computer/docs/', sub: 'Safari', badge: '↗', kind: 'ext', tag: '2m ago', toast: 'Pasted into the app you were using' },
-      { id: 'clip-3', title: 'Image 1440×900', sub: 'Preview', badge: '▣', kind: 'ext', tag: '5m ago', toast: 'Pasted into the app you were using' },
-      { id: 'clip-4', title: '2 files: README.md…', sub: 'Finder', badge: '❐', kind: 'ext', tag: '6m ago', toast: 'Pasted into the app you were using' },
+      { id: 'clip-1', title: 'git rebase -i origin/main', sub: 'Terminal', badge: 'Cl', kind: 'ext', tag: 'Pinned', toast: 'Pasted into the app you were using' },
+      { id: 'clip-2', title: 'https://heme.srcery.computer/docs/', sub: 'Safari', badge: 'U', kind: 'ext', tag: '2m ago', toast: 'Pasted into the app you were using' },
+      { id: 'clip-3', title: 'Image 1440×900', sub: 'Preview', badge: 'Im', kind: 'ext', tag: '5m ago', toast: 'Pasted into the app you were using' },
+      { id: 'clip-4', title: '2 files: README.md…', sub: 'Finder', badge: 'Fi', kind: 'ext', tag: '6m ago', toast: 'Pasted into the app you were using' },
     ];
 
     const unitFactors = {
@@ -246,6 +246,16 @@
       }, 2400);
     };
 
+    const setHints = (hints) => {
+      if (!footLeft) return;
+      footLeft.textContent = '';
+      hints.forEach((h) => {
+        const span = document.createElement('span');
+        span.textContent = h;
+        footLeft.appendChild(span);
+      });
+    };
+
     const computeRows = (raw) => {
       const q = raw.trimStart();
       const lower = q.toLowerCase();
@@ -253,30 +263,30 @@
       if (lower.startsWith('bm ') || lower === 'bm') {
         const sub = q.slice(2).trim();
         const hits = bookmarks.filter((b) => !sub || fuzzyScore(sub, `${b.title} ${b.sub}`) > 0);
-        if (footLeft) footLeft.textContent = 'Bookmarks (Lua) · ↵ Open · Esc Back';
+        setHints(['Bookmarks (Lua)', '↵ Open', 'Esc Back']);
         return hits;
       }
 
       if (lower.startsWith('gh ') || lower === 'gh') {
         const sub = q.slice(2).trim();
         const hits = repos.filter((r) => !sub || fuzzyScore(sub, `${r.title} ${r.sub}`) > 0);
-        if (footLeft) footLeft.textContent = 'GitHub · ↵ Open · Esc Back';
+        setHints(['GitHub', '↵ Open', 'Esc Back']);
         return hits;
       }
 
       if (lower.startsWith('clip ') || lower === 'clip') {
         const sub = q.slice(4).trim();
-        if (footLeft) footLeft.textContent = 'Clipboard History · ↵ Paste · ⌘↵ Copy';
+        setHints(['Clipboard History', '↵ Paste', '⌘↵ Copy']);
         return clips.filter((c) => !sub || fuzzyScore(sub, `${c.title} ${c.sub}`) > 0);
       }
 
       const answer = convertUnits(q) || calculate(q);
       if (answer) {
-        if (footLeft) footLeft.textContent = '↵ Copy answer · Esc Clear';
+        setHints(['↵ Copy answer', 'Esc Clear']);
         return [{ id: 'calc', title: answer, sub: q.trim(), badge: '=', kind: 'ext', tag: 'Copy', toast: `Copied ${answer}` }];
       }
 
-      if (footLeft) footLeft.textContent = '↑↓ Move · ↵ Launch · Esc Clear';
+      setHints(['↑↓ Move', '↵ Launch', 'Esc Clear']);
 
       const scored = apps
         .map((a) => {
@@ -298,10 +308,10 @@
           id: 'easter-dash',
           title: 'Erythro-Dash Turbo Mode',
           sub: 'Halo polished · ~1 µs median · 0% idle CPU',
-          badge: '✦',
+          badge: 'HD',
           kind: 'dash',
           tag: 'Zoom!',
-          toast: 'Erythro-Dash engages halo overdrive ✦',
+          toast: 'Erythro-Dash engages halo overdrive',
         });
       }
 
@@ -430,14 +440,34 @@
 
     render();
   }
-  // Extensions directory live search & category filter
+  // Extensions directory live search & category filter (synced with URL)
   const extDir = document.querySelector('[data-ext-directory]');
   if (extDir) {
     const searchInput = extDir.querySelector('[data-ext-search]');
     const chips = extDir.querySelectorAll('[data-ext-category]');
     const cards = extDir.querySelectorAll('[data-ext-card]');
     const emptyEl = extDir.querySelector('[data-ext-empty]');
+    const resetBtn = extDir.querySelector('[data-ext-reset]');
+    const validCategories = new Set(Array.from(chips, (c) => c.getAttribute('data-ext-category') || 'all'));
     let activeCategory = 'all';
+
+    const syncChips = () => {
+      chips.forEach((c) => {
+        const on = (c.getAttribute('data-ext-category') || 'all') === activeCategory;
+        c.classList.toggle('is-active', on);
+        c.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+    };
+
+    const writeUrl = () => {
+      const params = new URLSearchParams();
+      const q = (searchInput ? searchInput.value : '').trim();
+      if (activeCategory && activeCategory !== 'all') params.set('category', activeCategory);
+      if (q) params.set('q', q);
+      const qs = params.toString();
+      const next = qs ? `${window.location.pathname}?${qs}` : window.location.pathname;
+      window.history.replaceState(null, '', next);
+    };
 
     const applyFilter = () => {
       const q = (searchInput ? searchInput.value : '').trim().toLowerCase();
@@ -454,19 +484,79 @@
       if (emptyEl) emptyEl.hidden = visible > 0;
     };
 
+    const readUrl = () => {
+      const params = new URLSearchParams(window.location.search);
+      const cat = params.get('category') || 'all';
+      activeCategory = validCategories.has(cat) ? cat : 'all';
+      if (searchInput) searchInput.value = params.get('q') || '';
+      syncChips();
+      applyFilter();
+    };
+
     if (searchInput) {
-      searchInput.addEventListener('input', applyFilter);
+      searchInput.addEventListener('input', () => {
+        applyFilter();
+        writeUrl();
+      });
     }
     chips.forEach((chip) => {
       chip.addEventListener('click', () => {
         activeCategory = chip.getAttribute('data-ext-category') || 'all';
-        chips.forEach((c) => {
-          const on = c === chip;
-          c.classList.toggle('is-active', on);
-          c.setAttribute('aria-selected', on ? 'true' : 'false');
-        });
+        syncChips();
         applyFilter();
+        writeUrl();
       });
     });
+    if (resetBtn) {
+      resetBtn.addEventListener('click', () => {
+        activeCategory = 'all';
+        if (searchInput) searchInput.value = '';
+        syncChips();
+        applyFilter();
+        writeUrl();
+        if (searchInput) searchInput.focus();
+      });
+    }
+    window.addEventListener('popstate', readUrl);
+    readUrl();
   }
+
+  // Show an explicit empty state when handbook search returns no hits
+  document.querySelectorAll('.rubric-search').forEach((root) => {
+    const inp = root.querySelector('input');
+    const ul = root.querySelector('ul');
+    if (!inp || !ul) return;
+    const syncEmpty = () => {
+      const q = inp.value.trim();
+      const existing = ul.querySelector('.rubric-search-empty');
+      if (!q) {
+        if (existing) existing.remove();
+        return;
+      }
+      const hasLinks = ul.querySelector('li a') !== null;
+      if (!hasLinks && !existing) {
+        const li = document.createElement('li');
+        li.className = 'rubric-search-empty';
+        li.textContent = 'No matching pages';
+        ul.appendChild(li);
+      } else if (hasLinks && existing) {
+        existing.remove();
+      }
+    };
+    const observer = new MutationObserver(syncEmpty);
+    observer.observe(ul, { childList: true });
+    inp.addEventListener('input', () => {
+      window.setTimeout(syncEmpty, 60);
+    });
+  });
+
+  // Keyboard accessibility for generated heading anchors & scrollable code blocks
+  document.querySelectorAll('.heading-anchor[aria-hidden="true"]').forEach((el) => {
+    el.setAttribute('tabindex', '-1');
+  });
+  document.querySelectorAll('.prose pre').forEach((pre) => {
+    if (pre.scrollWidth > pre.clientWidth && !pre.hasAttribute('tabindex')) {
+      pre.setAttribute('tabindex', '0');
+    }
+  });
 })();

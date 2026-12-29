@@ -6,10 +6,10 @@
     </a>
 
     <nav class="site-nav-links" aria-label="Primary">
-      <a href="{{ $site.base_path }}/#features">Features</a>
-      <a href="{{ $site.base_path }}/extensions/">Extensions</a>
-      <a href="{{ $site.base_path }}/docs/">Handbook</a>
-      <a href="{{ $site.repo }}" rel="noopener">GitHub</a>
+      <a class="nav-link-features" href="{{ $site.base_path }}/#features">Features</a>
+      <a href="{{ $site.base_path }}/extensions/"{{#if $page.path == '/extensions/'}} class="is-active" aria-current="page"{{/if}}>Extensions</a>
+      <a href="{{ $site.base_path }}/docs/"{{#if is_docs == 'true'}} class="is-active" aria-current="page"{{/if}}>Handbook</a>
+      <a class="nav-link-github" href="{{ $site.repo }}" rel="noopener">GitHub</a>
     </nav>
 
     <div class="site-nav-meta">
