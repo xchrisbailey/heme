@@ -222,6 +222,32 @@ pub fn ExtPermissions.describe(p: ExtPermissions) -> Vec<str> {
     move out
 }
 
+priv fn values_beyond(values: Vec<str>, granted: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for value in values {
+        if !granted.contains(value) { out.push(value.clone()) }
+    }
+    move out
+}
+
+/// What p allows that granted does not. Entries are compared as written: `~/.ssh/config` can allow a file
+/// that `~/.ssh` does not, when it links to another folder.
+pub fn ExtPermissions.beyond(p: ExtPermissions, granted: ExtPermissions) -> ExtPermissions {
+    let readable = granted.read.clone()
+    for path in granted.write { readable.push(path.clone()) }
+    ExtPermissions {
+        read: values_beyond(p.read, readable)
+        write: values_beyond(p.write, granted.write)
+        http: values_beyond(p.http, granted.http)
+        run: values_beyond(p.run, granted.run)
+        env: values_beyond(p.env, granted.env)
+        terminal: values_beyond(p.terminal, granted.terminal)
+        launch: values_beyond(p.launch, granted.launch)
+        network: p.network && !granted.network
+        full_access: if granted.full_access.is_empty() { p.full_access.clone() } else { "" }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Policy: the permissions with every path resolved for this Mac and this person
 // ---------------------------------------------------------------------------
