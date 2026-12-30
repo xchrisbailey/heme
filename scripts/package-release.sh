@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-0.3.4}"
+VERSION="${VERSION:-0.3.5}"
 BUILD_VERSION="${BUILD_VERSION:-$VERSION}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 CACHE_BASE="${XDG_CACHE_HOME:-$HOME/.cache}/heme"

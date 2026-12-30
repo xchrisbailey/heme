@@ -11,7 +11,7 @@ pub const EV_CLIPBOARD: u32 = 0x4006u32
 pub const PREWARM_LIMIT: u64 = 32u64
 
 pub const DEFAULT_BUNDLE_ID: str = "com.xchrisbailey.heme"
-pub const DEFAULT_APP_VERSION: str = "0.3.4"
+pub const DEFAULT_APP_VERSION: str = "0.3.5"
 pub const DEFAULT_UPDATE_FEED_URL: str = "https://github.com/xchrisbailey/heme/releases/latest/download/update.json"
 pub const DEFAULT_UPDATE_PUBLIC_KEY: str = "nflK5tEyFGjT8CPH3mqEsdBCHDhWu/w5sI0cyslu+QM="
 
