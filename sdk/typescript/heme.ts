@@ -48,10 +48,10 @@ export interface TerminalEffect {
   args: [string, ...string[]];
   cwd?: string;
 }
-/** Opens an installed app by its name. */
+/** Opens an installed app by its name, or the first installed one from a list. */
 export interface LaunchEffect {
   type: "launch";
-  app: string;
+  app: string | [string, ...string[]];
 }
 export type Effect =
   | OpenEffect

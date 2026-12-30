@@ -24,8 +24,8 @@ pub enum ExtEffect {
     Close
     /// Runs a program in the user's terminal, in `cwd` or the home folder when that is "".
     Terminal { args: Vec<str>, cwd: str }
-    /// Opens an installed app by its name.
-    Launch { app: str }
+    /// Opens the first of these apps that is installed.
+    Launch { apps: Vec<str> }
     /// Host-restricted effect honored only from the bundled Extension Store.
     SetExtensionEnabled { id: str, dir: str, on: bool }
 }
@@ -578,9 +578,21 @@ priv fn decode_effect(v: std.json.Value, path: str, depth: u64) -> ExtEffect fai
         return .Terminal { args, cwd }
     }
     if typ == "launch" {
-        let app = req_str(v, "app", path)?
-        if app.trim().is_empty() || has_control_char(app) { fail proto_error("${field_path(path, "app")} must be the name of an app") }
-        return .Launch { app }
+        let app_path = field_path(path, "app")
+        let .Some(app_v) = v.get_view("app") else { fail proto_error("${app_path} is missing") }
+        let apps: Vec<str> = []
+        if app_v.as_str() is .Some(name) { apps.push(name) }
+        if app_v.is_array() {
+            for i in 0..app_v.len() {
+                let .Some(name) = array_elem(app_v, i, app_path)?.as_str() else { fail proto_error("${app_path}[${i}] must be text") }
+                apps.push(name)
+            }
+        }
+        if apps.is_empty() { fail proto_error("${app_path} must be the name of an app or a list of names") }
+        for name in apps {
+            if name.trim().is_empty() || has_control_char(name) { fail proto_error("${app_path} has an empty or unreadable name") }
+        }
+        return .Launch { apps }
     }
     if typ == "pop" { return .Pop }
     if typ == "close" { return .Close }
@@ -887,9 +899,12 @@ priv fn put_effects(mut w: std.json.Writer, effects: Vec<ExtEffect>) {
                 w.end_array()
                 w.field_str("cwd", cwd)
             }
-            .Launch { app } => {
+            .Launch { apps } => {
                 w.field_str("type", "launch")
-                w.field_str("app", app)
+                w.key("app")
+                w.begin_array()
+                for name in apps { w.str(name) }
+                w.end_array()
             }
             .SetExtensionEnabled { id, dir, on } => {
                 w.field_str("type", "set_extension_enabled")

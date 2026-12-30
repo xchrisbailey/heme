@@ -953,8 +953,8 @@ priv fn LauncherState.apply_effects(
                 out.push(.RunInTerminal { args, cwd, ext_id: ext_id.clone() })
                 if allow_hide { hidden = state.hide_for_effect(0, hidden, mut out) }
             }
-            .Launch { app } => {
-                out.push(.LaunchNamedApp { app, ext_id: ext_id.clone() })
+            .Launch { apps } => {
+                out.push(.LaunchNamedApp { apps, ext_id: ext_id.clone() })
                 if allow_hide { hidden = state.hide_for_effect(0, hidden, mut out) }
             }
             .Copy { text } => {

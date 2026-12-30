@@ -80,7 +80,7 @@ pub enum LauncherAction {
     /// `ext_id` is the extension that asked, or "" for Heme itself.
     OpenTarget { pub target: str, pub ext_id: str = "" }
     RunInTerminal { pub args: Vec<str>, pub cwd: str, pub ext_id: str }
-    LaunchNamedApp { pub app: str, pub ext_id: str }
+    LaunchNamedApp { pub apps: Vec<str>, pub ext_id: str }
     RevealPath { pub path: str }
     OpenLog { pub ext_id: str }
     SetExtensionEnabled { pub id: str, pub dir: str, pub on: bool }
