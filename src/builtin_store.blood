@@ -15,6 +15,16 @@ pub struct StoreCommand {
     pub keyword: str
 }
 
+/// What the catalog says an extension may use.
+@derive(Eq)
+pub enum StoreAccess {
+    /// No list, so Heme does not limit the extension.
+    Unstated
+    /// A list this version cannot read, such as one with a newer permission.
+    Unreadable
+    Stated { permissions: ExtPermissions }
+}
+
 @derive(Eq)
 pub struct StoreEntry {
     pub id: str
@@ -27,6 +37,7 @@ pub struct StoreEntry {
     pub requirements: str
     pub download_url: str
     pub sha256: str
+    pub access: StoreAccess
     pub commands: Vec<StoreCommand>
 }
 
@@ -90,6 +101,12 @@ priv fn store_str(obj: std.json.Value, key: str) -> str {
     }
 }
 
+priv fn store_access(item: std.json.Value) -> StoreAccess {
+    let .Some(value) = item.get_view("permissions") else { return .Unstated }
+    let permissions = permissions_from_json(value) catch { PermissionError { .. } => return .Unreadable }
+    .Stated { permissions }
+}
+
 pub fn parse_store_catalog(text: str) -> Option<StoreCatalog> {
     let root = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
     let exts_v = match root.get_view("extensions") {
@@ -134,6 +151,7 @@ pub fn parse_store_catalog(text: str) -> Option<StoreCatalog> {
             requirements: store_str(item, "requirements")
             download_url: store_str(item, "download_url")
             sha256: store_str(item, "sha256")
+            access: store_access(item)
             commands: move commands
         })
     }
@@ -388,6 +406,31 @@ priv fn store_list_view(state: StoreState) -> ExtViewData {
     }
 }
 
+priv fn store_access_markdown(access: StoreAccess) -> str {
+    let everything = "It can use your files, the network, your Keychain and other apps."
+    let p = match access {
+        .Unstated => return "**Full access.** This extension does not list what it uses, so Heme does not limit it. ${everything}\n"
+        .Unreadable => return "This extension asks for something this version of Heme does not know. Update Heme before you install it.\n"
+        .Stated { permissions } => permissions
+    }
+    if !p.full_access.is_empty() {
+        let reason = p.full_access.replace("\r", " ").replace("\n", " ")
+        return "**Full access.** Heme does not limit this extension. ${everything}\n\nThe author's reason: ${reason}\n"
+    }
+    let lines = p.describe()
+    if lines.is_empty() {
+        return "None. It can only use its own files, copy text and open links.\n"
+    }
+    let md = std.text.Builder.new()
+    md.push_str("Heme limits this extension to:\n\n")
+    for line in lines { md.push_str("- ${line}\n") }
+    let reads = !p.read.is_empty() || !p.write.is_empty()
+    if reads && (p.network || !p.http.is_empty()) {
+        md.push_str("\n**Take care:** it can read files and use the network, so it could send what it reads elsewhere.\n")
+    }
+    md.finish()
+}
+
 priv fn store_detail_view(catalog: StoreCatalog, entry: StoreEntry, installed_opt: Option<str>) -> ExtViewData {
     let is_installed = installed_opt.is_some()
     let installed_ver = installed_opt ?? ""
@@ -405,6 +448,7 @@ priv fn store_detail_view(catalog: StoreCatalog, entry: StoreEntry, installed_op
             }
         }
     }
+    md.push_str("\n## Permissions\n\n${store_access_markdown(entry.access)}")
     if !entry.requirements.is_empty() {
         md.push_str("\n## Requirements\n\n${entry.requirements}\n")
     }
@@ -504,6 +548,21 @@ priv fn store_locate_extracted_dir(extract_dir: str, id: str) -> Option<str> nee
     .None
 }
 
+/// The catalog and the download come from different places, so the download can ask for more than the page showed.
+priv fn store_check_access(entry: StoreEntry, src_dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let text = store_read_text(join_path(src_dir, "extension.toml")) ?? ""
+    let manifest = parse_manifest(text, entry.id, src_dir) catch {
+        ManifestError { message, .. } => return .Err("Could not install ${entry.name}: ${message}")
+    }
+    let same = match entry.access {
+        .Stated { permissions } => manifest.permissions is .Some(p) && p == permissions
+        .Unstated => true
+        .Unreadable => false
+    }
+    if same { return .Ok(()) }
+    .Err("${entry.name} was not installed: it asks for different permissions than shown. Refresh the catalog and check them again")
+}
+
 priv fn store_install_result_dir(
     ctx: BuiltinContext,
     catalog: StoreCatalog,
@@ -554,6 +613,11 @@ priv fn store_install_result_dir(
 
     let .Some(src_dir) = store_locate_extracted_dir(extract_dir, entry.id) else {
         return .Err("Extension '${entry.id}' was not found in the downloaded archive")
+    }
+
+    match store_check_access(entry, src_dir) {
+        .Ok(()) => ()
+        .Err(err) => return .Err(err)
     }
 
     let _ = try { std.sys.Fs.make_dir_all(ext_root)? } catch {

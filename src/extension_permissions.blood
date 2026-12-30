@@ -159,6 +159,69 @@ pub fn parse_permissions(table: toml.Value) -> ExtPermissions fails { Permission
     move out
 }
 
+/// The `permissions` object of a catalog entry, held to the same rules as extension.toml.
+pub fn permissions_from_json(value: std.json.Value) -> ExtPermissions fails { PermissionError } {
+    let std.json.Value.Object { keys, values } = value else { fail permission_error("permissions must be a table") }
+    let key_view = std.buf.view_of(keys)
+    let value_view = std.buf.view_of(values)
+    let entries: Vec<toml.Entry> = []
+    for i in 0..std.num.min(key_view.len(), value_view.len()) {
+        entries.push(toml.Entry { key: key_view[i].clone(), value: json_as_toml(value_view[i]) })
+    }
+    parse_permissions(toml.Value.Table { entries })?
+}
+
+/// Only text, lists of text and booleans can be valid; the rest becomes a number, which every key refuses.
+priv fn json_as_toml(value: std.json.Value) -> toml.Value {
+    if value.as_str() is .Some(v) { return .Str { v } }
+    if value.as_bool() is .Some(v) { return .Bool { v } }
+    if !value.is_array() { return .Int { v: 0 } }
+    let items: Vec<toml.Value> = []
+    for i in 0..value.len() {
+        items.push(if value.at_view(i) is .Some(item) && item.as_str() is .Some(v) { .Str { v } } else { .Int { v: 0 } })
+    }
+    .Array { items }
+}
+
+priv fn code_text(text: str) -> str {
+    "`${text.replace("`", "'")}`"
+}
+
+/// Joins values for a sentence, ending with the settings: "`~/a`, or any path you set as `db_path`".
+priv fn permission_values(values: Vec<str>, noun: str) -> str {
+    let out: Vec<str> = []
+    let settings: Vec<str> = []
+    for value in values {
+        if value.starts_with("$$setting:") {
+            settings.push("any ${noun} you set as ${code_text(value[9..value.len()].clone())}")
+        } else if value.starts_with("$$env:") {
+            out.push(code_text("$$${value[5..value.len()]}"))
+        } else if noun == "app" && value.ends_with(":") {
+            out.push("${code_text(value)} links")
+        } else {
+            out.push(code_text(value))
+        }
+    }
+    for i in 0..settings.len() {
+        out.push(if out.is_empty() { settings[i].clone() } else { "or ${settings[i]}" })
+    }
+    std.text.join(out, ", ")
+}
+
+/// What a limited extension may do, one Markdown line per kind of access. Empty when it asks for nothing.
+pub fn ExtPermissions.describe(p: ExtPermissions) -> Vec<str> {
+    let out: Vec<str> = []
+    if !p.read.is_empty() { out.push("**Read** ${permission_values(p.read, "path")}") }
+    if !p.write.is_empty() { out.push("**Read and change** ${permission_values(p.write, "path")}") }
+    if !p.http.is_empty() { out.push("**Contact** ${permission_values(p.http, "site")}") }
+    if p.network { out.push("**Use the network** without a limit on sites") }
+    if !p.run.is_empty() { out.push("**Run** ${permission_values(p.run, "program")}, within the same limits") }
+    if !p.terminal.is_empty() { out.push("**Run in your terminal**, without limits: ${permission_values(p.terminal, "program")}") }
+    if !p.launch.is_empty() { out.push("**Open** ${permission_values(p.launch, "app")}") }
+    if !p.env.is_empty() { out.push("**See environment variables** ${permission_values(p.env, "name")}") }
+    move out
+}
+
 // ---------------------------------------------------------------------------
 // Policy: the permissions with every path resolved for this Mac and this person
 // ---------------------------------------------------------------------------
