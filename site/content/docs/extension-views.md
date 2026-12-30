@@ -126,3 +126,9 @@ Keyboard bindings inside an extension view:
 | `push` | `view` | Pushes a nested view onto the navigation stack (max depth **8**). |
 | `pop` | none | Pops the top view off the navigation stack. |
 | `close` | none | Dismisses the extension and closes the launcher. |
+| `terminal` | `args`, optional `cwd` | Runs a program in the user's terminal app. `args` is a list of text that starts with the program; Heme does the quoting. `cwd` is an absolute or `~` folder. |
+| `launch` | `app` | Opens an installed app by name, or the first one installed from a list of names. |
+
+`terminal` and `launch` need Heme 0.3.5. Older versions reject a whole reply that contains them, so check [`heme.version`](/docs/lua-extensions/#the-heme-table) in Lua, or `heme_version` in `initialize`, first.
+
+For an extension with [permissions](/docs/extensions/#permissions), `open` refuses apps, scripts, and other files that run. In a folder the extension can write to, it only opens plain folders and common documents, images, audio, and video. Use `reveal` for the rest.

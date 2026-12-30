@@ -1,6 +1,6 @@
 ---
 title: "Extensions"
-summary: "Installable community extensions for Heme: Emoji Picker, Dev Utils, Snippets, SSH Hosts, World Clock, Colors, and Network Info."
+summary: "Community extensions for Heme, such as Emoji Picker, SSH Hosts, OpenCode, and Dev Utils, with what each one may use."
 body_class: "surface-paper"
 ---
 {{#partial src="nav"}}
@@ -9,7 +9,7 @@ body_class: "surface-paper"
 <section class="ext-dir-hero">
   <div class="ext-dir-inner">
     <h1 class="ext-dir-title">Extensions that install in <span class="accent">one command</span></h1>
-    <p class="ext-dir-lead">Community extensions from <a href="{{ $data.extensions.repo_url }}" rel="noopener"><code>heme-extensions</code></a>, written in pure Lua (zero dependencies) or native Blood (built locally on install). Copy a command, run it in Terminal, and enable it in <strong>Settings (⌘,) → Extensions</strong>.</p>
+    <p class="ext-dir-lead">Community extensions from <a href="{{ $data.extensions.repo_url }}" rel="noopener"><code>heme-extensions</code></a>, written in pure Lua (zero dependencies) or native Blood (built locally on install). Type <kbd>store</kbd> in Heme to install one from the Extension Store. Or run a command below in Terminal, then turn the extension on in <strong>Settings (⌘,) → Extensions</strong>.</p>
 
     <div class="ext-dir-all-bar">
       <div class="ext-dir-all-label">Install all extensions at once</div>
@@ -77,6 +77,23 @@ body_class: "surface-paper"
           {{/each}}
         </div>
 
+        <div class="ext-card-access">
+          <h3>Permissions</h3>
+          {{#if ext.access.level == 'full'}}
+          <p><strong>Full access</strong> to your files, the network, your Keychain, and other apps. {{ ext.access.reason }}.</p>
+          {{#else}}
+          {{#if ext.access.level == 'none'}}
+          <p>None. It can only use its own files, copy text, and open links.</p>
+          {{#else}}
+          <ul>
+            {{#each ext.access.items as item}}
+            <li><strong>{{ item.label }}:</strong> {{ item.text }}</li>
+            {{/each}}
+          </ul>
+          {{/if}}
+          {{/if}}
+        </div>
+
         <div class="ext-card-install">
           <div class="snippet-bar">
             <code class="ext-install-cmd" tabindex="0">curl -fsSL {{ $data.extensions.install_script_url }} | sh -s -- {{ ext.id }}</code>
@@ -105,10 +122,12 @@ body_class: "surface-paper"
       <button type="button" class="btn btn-secondary" data-ext-reset>Clear filters</button>
     </div>
 
+    <p class="ext-dir-access-note">Heme 0.3.5 and later enforce these permissions. Older versions give every extension full access. <a href="{{ $site.base_path }}/docs/extensions/#permissions">How permissions work</a></p>
+
     <div class="ext-dir-note">
       <div>
         <h3>Already built into Heme</h3>
-        <p>Kill Process, Open Ports, Google Chrome, Homebrew, VS Code &amp; Cursor, GitHub, Apple Music, Atuin, Obsidian, and System ship inside Heme. Enable them in <strong>Settings → Extensions</strong>.</p>
+        <p>The Extension Store, Kill Process, Open Ports, Google Chrome, Homebrew, VS Code &amp; Cursor, GitHub, Apple Music, Atuin, Obsidian, and System ship inside Heme. Turn them on in <strong>Settings → Extensions</strong>.</p>
       </div>
       <a class="btn btn-secondary" href="{{ $site.base_path }}/docs/built-in-extensions/">Built-in extensions</a>
     </div>

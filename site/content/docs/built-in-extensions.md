@@ -12,6 +12,8 @@ next_title: Extensions Overview
 
 Nine extensions ship inside Heme. They are off until you turn them on: press <kbd>⌘,</kbd> to open Settings, then choose **Extensions**, where they are marked **Built in**. Each one starts when you first use it and stops again when idle.
 
+The **Extension Store** (`store`) is also built in, and on from the start. It installs and updates the [community extensions](/extensions/).
+
 Search for a command by name, or type its keyword and a space to open it.
 
 ## Commands
