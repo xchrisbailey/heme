@@ -1915,6 +1915,34 @@ div.math {
   color: var(--ink-body);
 }
 
+.ext-card-access {
+  margin-bottom: var(--space-4);
+  font-size: var(--text-xs);
+  line-height: 1.55;
+  color: var(--ink-body);
+  overflow-wrap: anywhere;
+}
+
+.ext-card-access h3 {
+  margin: 0 0 var(--space-1);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.ext-card-access p,
+.ext-card-access ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ext-dir-access-note {
+  margin: var(--space-6) 0 0;
+  font-size: var(--text-sm);
+  color: var(--ink-body);
+}
+
 .ext-card-install {
   margin-top: auto;
   display: flex;

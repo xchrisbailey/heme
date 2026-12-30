@@ -83,7 +83,7 @@ Turn the extension on in Settings (<kbd>⌘,</kbd>), then search for **Say Hello
 
 ## Manifest (`extension.toml`)
 
-`extension.toml` is TOML. Unknown keys are ignored so newer manifests still load in older versions of Heme.
+`extension.toml` is TOML. Unknown keys are ignored so newer manifests still load in older versions of Heme, except in `[permissions]`.
 
 | Key | Required | Default | Meaning |
 | --- | --- | --- | --- |
@@ -97,6 +97,7 @@ Turn the extension on in Settings (<kbd>⌘,</kbd>), then search for **Say Hello
 | `engine` | no | `auto` | TypeScript only: `auto`, `bun`, `node`, or `deno`. `auto` tries Bun → Node → Deno. Ignored for other runtimes. |
 | `args` | no | none | `exec` only: list of string arguments passed to the entry binary. Ignored for other runtimes. |
 | `build` | no | `""` | Hint text describing how to build an `exec` entry. Shown in errors only; Heme never executes it. |
+| `[permissions]` | no | no limits | What the extension may use. See [Permissions](#permissions). |
 | `[[commands]]` | yes | — | At least one command table. |
 
 ### `[[commands]]` Fields
@@ -122,14 +123,44 @@ Add a table under `[extensions.<id>]` in `config.toml`:
 api_url = "https://api.github.com"
 ```
 
-Heme forwards that table as `settings` in `initialize` (an empty object `{}` when omitted). TOML strings, numbers, booleans, arrays, and tables map directly to JSON values. A newly added extension stays disabled until you flip it on once in Settings.
+Heme forwards that table as `settings` in `initialize` (an empty object `{}` when omitted). TOML strings, numbers, booleans, arrays, and tables map directly to JSON values. An extension you add yourself stays off until you turn it on in Settings.
 
-## Full Trust
+## Permissions
 
-> [!WARNING]
-> Extensions run as your user with your full access to files, the network, environment variables, and the Keychain. There is no sandbox and no per-permission prompt. Only enable and run code you trust.
+Heme 0.3.5 and later hold an extension to the permissions it lists. Older versions ignore the list.
 
-A crashing extension only stops its own child process, and Heme surfaces diagnostics from its log — but buggy or malicious code can do anything you can do.
+An extension with a `[permissions]` table can only use what the table lists. Put it above the first `[[commands]]`; an empty table allows nothing extra.
+
+```toml
+[permissions]
+read = ["~/.ssh", "$setting:db_path"]    # files and folders it may read
+write = ["~/notes"]                      # files and folders it may read and change
+run = ["/usr/bin/sqlite3"]               # programs, by full path
+http = ["api.example.com", "*.host.com"] # sites for heme.http, including redirects
+env = ["GITHUB_TOKEN"]                   # environment variables
+terminal = ["ssh"]                       # programs it may run in your terminal
+launch = ["OpenCode", "obsidian:"]       # apps, $setting:<key>, and links other than web and mail
+network = false                          # any network access, for programs and executables
+```
+
+- **Without the table, nothing is limited.** The extension runs as you, with your full access to files, the network, environment variables and the Keychain. Only turn on code you trust.
+- **`full_access = "<why>"`** turns every limit off and records the reason. Controlling other apps with AppleScript needs it.
+- **Always allowed:** reading its own folder, using its data and cache folders, `HOME`, and opening web and mail links.
+- **Never allowed:** changing Heme's own folders, whatever `write` says.
+- **Paths** start with `/`, `~/`, `$setting:<key>` (one of the extension's settings, text or a list) or `$env:<NAME>`. Links are followed first, so a link inside an allowed folder does not open up what it points to. To allow a file that people often link from elsewhere, such as `~/.ssh/config`, list the file itself.
+- **Too broad:** your whole home folder only counts when it comes from a setting, which you control. A folder listed in `run` allows nothing.
+- **`$env:` in a path** does not pass that variable on. List it in `env` too if the extension reads it.
+- **An unknown key is an error**, unlike elsewhere in the manifest.
+
+Lua functions check these rules themselves. Programs a Lua extension runs, and extensions written in TypeScript or as an executable, run under macOS's `sandbox-exec`, and so does anything they start. If it is missing, they do not run. Inside it:
+
+- `http` does not apply, because macOS cannot limit access by site. Use `network = true`.
+- Most environment variables are removed. `TMPDIR` points to the extension's cache folder, but `mktemp` ignores it; pass it a path.
+- The clipboard, the Keychain, notifications, other apps and `open` are out of reach. Use effects instead.
+
+Two permissions deserve care. A program in `terminal` runs outside the sandbox with arguments the extension picks, and `ssh` can be told to run other programs. An app in `launch` runs normally too.
+
+A crashing extension only stops its own process, and its log still shows what happened.
 
 ## Where Tokens Should Go
 

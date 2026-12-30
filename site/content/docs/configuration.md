@@ -34,6 +34,7 @@ theme = "system"
 max_results = 8  # clamped to 4..=15
 extra_dirs = []
 excluded_apps = []
+terminal = "Terminal"
 clipboard_history = false
 clipboard_max_items = 500
 clipboard_max_days = 30
@@ -54,6 +55,7 @@ api_url = "https://api.github.com"
 | `max_results` | `8` | Integer clamped to `4..=15` |
 | `extra_dirs` | `[]` | Additional directories scanned at depth `2` |
 | `excluded_apps` | `[]` | Apps to omit from search results |
+| `terminal` | `"Terminal"` | App that opens when an extension runs something in a terminal, such as `"Ghostty"` or `"iTerm"` |
 | `clipboard_history` | `false` | Records what you copy. See [Clipboard History](/docs/clipboard-history/) |
 | `clipboard_max_items` | `500` | Unpinned items to keep, up to `100000` |
 | `clipboard_max_days` | `30` | Days to keep unpinned items, up to `36500` |

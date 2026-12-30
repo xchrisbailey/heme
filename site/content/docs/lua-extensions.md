@@ -49,6 +49,7 @@ Runtime errors and `error("message")` report the message plus the entry file nam
 | `heme.env` | `name` | string value, or `nil` |
 | `heme.now` | none | Unix epoch seconds as a number |
 | `heme.log` | any values | nothing; writes one line to stderr |
+| `heme.version` | value | Heme's version as text, or `nil` before 0.3.5 |
 | `heme.settings` | value | settings table from `config.toml` |
 | `heme.data_dir` | value | persistent data folder (`data_dir`) |
 | `heme.cache_dir` | value | disposable cache folder (`cache_dir`) |
@@ -62,6 +63,8 @@ Runtime errors and `error("message")` report the message plus the entry file nam
 - **`heme.list_dir`** returns entries sorted by name with `kind` as `"file"`, `"dir"`, `"symlink"`, or `"other"`.
 - **`heme.json_encode`** encodes empty tables as `[]` for protocol array keys (`items`, `actions`, `effects`, `keywords`, `metadata`, `fields`, `options`) and `{}` everywhere else. Non-empty tables must be strict arrays (`1..n`) or string-keyed objects; mixed/sparse keys, cycles, nesting deeper than 64, and NaN/infinity raise errors. Invalid UTF-8 becomes `U+FFFD`.
 - **`heme.json_decode`** returns `nil, message` on invalid JSON; JSON `null` is omitted from objects and leaves a hole at its index in arrays.
+
+For an extension with [permissions](/docs/extensions/#permissions), a file, program, or site it does not list returns `nil, message`, and `heme.env` returns `nil`. `cmd` must match an entry in `run` exactly, and `heme.http` checks each redirect and refuses a `Host` header.
 
 Wrong argument types raise Lua errors; runtime failures (missing file, timeout, network error, bad JSON) return `nil, message`.
 
