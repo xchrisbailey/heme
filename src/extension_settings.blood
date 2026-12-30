@@ -1,6 +1,6 @@
 namespace heme
 
-pub const EXT_SETTINGS_TRUST: str = "Extensions run with full access to your files and apps. Turn on only ones you trust."
+pub const EXT_SETTINGS_TRUST: str = "Heme does not limit extensions marked Full access. Turn on only ones you trust."
 pub const EXT_SETTINGS_CHANGED_NOTICE: str = "Extension changed. ⌘R to reload"
 pub const EXT_SETTINGS_CHANGED_FORM_NOTICE: str = "Extension changed. ⌘R to reload and clear this form"
 pub const EXT_SETTINGS_UNAVAILABLE_MSG: str = "This extension is no longer available"
@@ -26,6 +26,8 @@ pub struct ExtSettingsRow {
     pub icon: ExtIcon
     pub runtime: RuntimeKind
     pub runtime_label: str
+    /// Nothing limits it. Heme's own extensions are marked "Built in" instead.
+    pub full_access: bool
     pub enabled: bool
     pub broken: bool
     pub a11y_label: str
@@ -59,7 +61,8 @@ priv fn ext_settings_build_rows(scan: ExtensionScan, store: ExtensionStore) -> V
             let m = scan.loaded[li]
             let runtime_label = if m.bundled { "Built in" } else { ext_runtime_label(m.runtime) }
             let enabled = store.is_enabled(m.id, m.store_dir())
-            let a11y_label = "${m.name}, ${runtime_label}"
+            let full_access = !m.bundled && m.limits().is_none()
+            let a11y_label = if full_access { "${m.name}, ${runtime_label}, full access" } else { "${m.name}, ${runtime_label}" }
             rows.push(ExtSettingsRow {
                 id: m.id.clone()
                 dir: m.store_dir()
@@ -69,6 +72,7 @@ priv fn ext_settings_build_rows(scan: ExtensionScan, store: ExtensionStore) -> V
                 icon: m.icon.clone()
                 runtime: m.runtime
                 runtime_label
+                full_access
                 enabled
                 broken: false
                 a11y_label
@@ -86,6 +90,7 @@ priv fn ext_settings_build_rows(scan: ExtensionScan, store: ExtensionStore) -> V
                 icon: .Symbol("puzzlepiece.extension")
                 runtime: .Lua
                 runtime_label: ""
+                full_access: false
                 enabled: false
                 broken: true
                 a11y_label

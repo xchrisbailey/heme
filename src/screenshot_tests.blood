@@ -368,6 +368,9 @@ priv fn shot_extensions_app(theme: ui.tokens.Theme, empty: bool) -> LauncherApp 
         shot_ext_loaded("weather", "Weather", "Forecast for the next few days", .Emoji("🌤️"), .Lua)
         shot_ext_loaded("deployments", "Deployments", "Check production release status", .Symbol("shippingbox.fill"), .TypeScript)
     ]
+    // Two are limited; the rest show "Full access".
+    loaded[0].permissions = .Some(ExtPermissions.none())
+    loaded[3].permissions = .Some(ExtPermissions.none())
     loaded.sort_by { a, b => compare_str_asc(a.id, b.id) }
     let scan = ExtensionScan {
         loaded

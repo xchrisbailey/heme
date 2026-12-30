@@ -213,6 +213,9 @@ priv fn xs_draw_row(
                     v.text_box("desc", st.rows[row_abs].description, .Fill, .Hug, if is_sel { styles.desc_sel } else { styles.desc })
                 }
             }
+            if st.rows[row_abs].full_access {
+                v.text("xs_full", "Full access", if is_sel { styles.chip_sel } else { styles.chip })
+            }
             if !broken {
                 v.text("xs_rt", st.rows[row_abs].runtime_label, if is_sel { styles.chip_sel } else { styles.chip })
             }
