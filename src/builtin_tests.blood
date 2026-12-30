@@ -719,6 +719,30 @@ test "store parses catalog JSON, validates ids and rejects malformed input" {
     assert parse_store_catalog("{\"extensions\":{}}").is_none()
 }
 
+priv fn access_page(permissions: str) -> str {
+    let raw = "{\"extensions\":[{\"id\":\"demo\",\"name\":\"Demo\",\"runtime\":\"lua\"${permissions}}]}"
+    match parse_store_catalog(raw) {
+        .Some(cat) => store_access_markdown(cat.extensions[0].access)
+        .None => ""
+    }
+}
+
+test "store shows what each extension may use" {
+    let limited = access_page(",\"permissions\":{\"read\":[\"~/.ssh\",\"$$setting:db_path\",\"$$env:XDG_DATA_HOME/x\"],\"terminal\":[\"ssh\"],\"launch\":[\"obsidian:\",\"$$setting:app\"]}")
+    assert limited.contains("- **Read** `~/.ssh`, `$$XDG_DATA_HOME/x`, or any path you set as `db_path`\n")
+    assert limited.contains("- **Run in your terminal**, without limits: `ssh`\n")
+    assert limited.contains("- **Open** `obsidian:` links, or any app you set as `app`\n")
+    assert !limited.contains("Take care")
+    assert access_page(",\"permissions\":{\"read\":[\"~/a\"],\"http\":[\"x.com\"]}").contains("Take care")
+    assert access_page(",\"permissions\":{}").starts_with("None.")
+    assert access_page("").starts_with("**Full access.** This extension does not list")
+    assert access_page(",\"permissions\":{\"full_access\":\"Controls Notes\\n## Permissions\"}").contains("reason: Controls Notes ## Permissions\n")
+    // Never shown as harmless when Heme cannot read the list.
+    for bad in ["{\"camera\":true}", "{\"read\":\"~/a\"}", "{\"run\":[1]}", "null", "[]"] {
+        assert access_page(",\"permissions\":${bad}").contains("Update Heme before you install it")
+    }
+}
+
 test "store browses, installs with auto-enable, detects updates, verifies sha256 and uninstalls" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("heme-store-test-")?
@@ -808,6 +832,15 @@ test "store browses, installs with auto-enable, detects updates, verifies sha256
                 }
             }
             assert saw_err
+
+            // A download that asks for something the page did not show is refused and the old copy stays.
+            let catalog_other = catalog_v2.replace("\"commands\"", "\"permissions\":{\"read\":[\"~/notes\"]},\"commands\"")
+            std.sys.write_text(catalog_path, catalog_other)?
+            let _ = bt_call(mut host, "action", "{\"command\":\"browse\",\"action\":\"refresh\",\"item\":\"demo-ext\"}")?
+            let other_r = bt_call(mut host, "action", "{\"command\":\"browse\",\"action\":\"install\",\"item\":\"demo-ext\"}")?
+            assert other_r.effects.len() == 1u64
+            assert other_r.effects[0] is .Toast { message, tone: .Error } && message.contains("different permissions than shown")
+            assert std.sys.Fs.read_text("${inst_dir}/.heme-store.json")?.contains("0.1.0")
 
             // Uninstall removes files and emits SetExtensionEnabled(false).
             let uninst_r = bt_call(mut host, "action", "{\"command\":\"browse\",\"action\":\"uninstall\",\"item\":\"demo-ext\"}")?

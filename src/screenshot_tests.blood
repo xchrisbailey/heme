@@ -639,6 +639,26 @@ test "writes clipboard screenshots when HEME_SHOTS is set" {
     }
 }
 
+test "writes store page screenshots when HEME_SHOTS is set" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, ui.WindowHost, HemeMacSys, MacPlatformLive } {
+        let dir = shot_dir()
+        let catalog_path = std.sys.Env.var("HEME_STORE_CATALOG_URL") ?? ""
+        if dir.is_empty() || catalog_path.is_empty() {
+            std.test.skip("HEME_SHOTS or HEME_STORE_CATALOG_URL is not set")
+            return
+        }
+        let .Some(catalog) = parse_store_catalog(std.sys.Fs.read_text(catalog_path)?) else { assert false; return }
+        for entry in catalog.extensions {
+            for theme in [ui.tokens.Theme.Dark, ui.tokens.Theme.Light] {
+                let app = shot_app(theme, 8u64)
+                shot_open(mut app, "Extension Store", "", .Detail, store_detail_view(catalog, entry, .None))
+                let name = if theme is .Dark { "dark" } else { "light" }
+                assert shot(mut app, compute_panel_height(app.state), shot_join(dir, "store-${entry.id}-${name}.png"))
+            }
+        }
+    }
+}
+
 test "writes update notice screenshots when HEME_SHOTS is set" {
     provide { std.sys.SystemEnv, ui.WindowHost, HemeMacSys, MacPlatformLive } {
         let dir = shot_dir()
