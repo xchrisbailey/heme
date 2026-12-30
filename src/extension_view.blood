@@ -1039,10 +1039,22 @@ priv fn LauncherState.apply_effects(
             .SetExtensionEnabled { id, dir, on } => {
                 if ext_id == BUNDLED_STORE_EXT_ID && state.has_bundled_store() {
                     out.push(.SetExtensionEnabled { id, dir, on })
+                    state.refresh_store_list(mut out)
                 }
             }
         }
     }
+}
+
+/// After an install or uninstall on a page, the store's list below it still shows the old state.
+priv fn LauncherState.refresh_store_list(mut state: LauncherState, mut out: Vec<LauncherAction>) {
+    if state.ext_views.views.len() < 2u64 { return }
+    if state.ext_views.views[0].ext_id != BUNDLED_STORE_EXT_ID || !(state.ext_views.views[0].status is .Ready) { return }
+    let token = state.ext_views.alloc_token()
+    let spec = ExtRequestSpec.Open { query: state.ext_views.views[0].query.clone() }
+    let req = spec.build(state.ext_views.views[0].command_id.clone())
+    state.ext_views.views[0].begin_request(token, spec)
+    out.push(.SendExtRequest { token, ext_id: BUNDLED_STORE_EXT_ID.clone(), req })
 }
 
 priv fn LauncherState.has_bundled_store(state: LauncherState) -> bool {
