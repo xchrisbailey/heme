@@ -666,7 +666,7 @@ read -r line || exit 0
 sleep 60
 "#)?
         let log_path = "${tmp.path()}/ext.log"
-        let limits = sess_limits(120u64, 500u64, 500u64, 1_000u64, 5u64, 50u64)
+        let limits = sess_limits(900u64, 500u64, 500u64, 1_000u64, 5u64, 50u64)
         let args: Vec<str> = [pidfile.clone()]
         let cfg = sess_cfg("demo", script, move args, log_path, limits)
         let ch = sess_channels()
@@ -676,7 +676,7 @@ sleep 60
         run_session(cfg, mut waiting, cmds, ev_tx)
         assert waiting.is_empty()
         let failed = sess_expect_failed(events, 7u64)?
-        assert failed.reason == "The extension did not start within 120 milliseconds"
+        assert failed.reason == "The extension did not start within 900 milliseconds"
         sess_expect_stopped(events)?
         let pid = sess_wait_pid(pidfile, 2_000u64)
         assert pid > 0u64
