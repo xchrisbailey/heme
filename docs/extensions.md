@@ -136,7 +136,7 @@ Effects have a `type`:
 - `toast`: `message` and `tone` (`info`, `success` or `error`).
 - `push`: `view`, a nested view, at most 8 levels deep.
 - `terminal`: `args`, a list of text that starts with a program, and optional `cwd`, an absolute or `~` folder. Heme quotes the arguments and runs the program in the user's terminal, set by `terminal` in `config.toml`. Control characters are rejected.
-- `launch`: `app`, the name of an installed app.
+- `launch`: `app`, the name of an installed app, or a list of names to try in order.
 - `pop`, `close`: no other fields.
 
 For an extension with [permissions](#permissions), `open` refuses apps, scripts and other files that run. In a folder the extension can write to it only opens plain folders and common documents, images, audio and video; use `reveal` for the rest.
@@ -199,7 +199,7 @@ run = ["/usr/bin/sqlite3"]               # programs, by full path
 http = ["api.example.com", "*.host.com"] # sites for heme.http, including redirects
 env = ["GITHUB_TOKEN"]                   # environment variables
 terminal = ["ssh"]                       # programs it may run in your terminal
-launch = ["OpenCode", "obsidian:"]       # apps, and kinds of link other than web and mail
+launch = ["OpenCode", "obsidian:"]       # apps, $setting:<key>, and links other than web and mail
 network = false                          # any network access, for programs and executables
 ```
 

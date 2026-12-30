@@ -135,19 +135,22 @@ priv fn action_policy(host: ExtensionHost, ext_id: str) -> ExtPolicy needs { std
     }
 }
 
-priv fn launch_named_app(app: LauncherApp, host: ExtensionHost, name: str, ext_id: str) needs {
+priv fn launch_named_app(app: LauncherApp, host: ExtensionHost, names: Vec<str>, ext_id: str) needs {
     std.sys.Env,
     std.sys.Fs,
     MacPlatform,
 } fails { OpenRefused } {
     let policy = action_policy(host, ext_id)?
-    if policy.limited && !policy.launch.contains(name) {
-        fail OpenRefused { message: "may not open ${name}; its extension.toml does not list it under permissions.launch" }
+    for name in names {
+        if policy.limited && !policy.launch.contains(name) {
+            fail OpenRefused { message: "may not open ${name}; its extension.toml does not list it under permissions.launch" }
+        }
+        if app.index.find_app(name) is .Some((path, bundle_id)) {
+            let _ = MacPlatform.launch_or_focus(path, bundle_id)
+            return
+        }
     }
-    let .Some((path, bundle_id)) = app.index.find_app(name) else {
-        fail OpenRefused { message: "could not open ${name}: no app with that name is installed" }
-    }
-    let _ = MacPlatform.launch_or_focus(path, bundle_id)
+    fail OpenRefused { message: "could not open ${names[0]}: no app with that name is installed" }
 }
 
 priv fn run_in_terminal(app: LauncherApp, host: ExtensionHost, args: Vec<str>, cwd: str, ext_id: str) needs {
@@ -271,9 +274,9 @@ pub fn execute_extension_action(
             }
             .None
         }
-        .LaunchNamedApp { app: name, ext_id } => {
+        .LaunchNamedApp { apps, ext_id } => {
             try {
-                launch_named_app(app, host, name, ext_id)?
+                launch_named_app(app, host, apps, ext_id)?
             } catch {
                 OpenRefused { message } => report_action_error(mut app, mut sh, mut w, mut host, "'${ext_id}' ${message}", ext_id)
             }

@@ -1587,8 +1587,9 @@ test "e2e opening apps, terminals and files follows the extension's permissions"
         let setup = e2e_setup(tmp.path())
         let p = ExtPermissions.none()
         p.terminal = ["ssh"]
-        p.launch = ["OpenCode"]
+        p.launch = ["$$setting:app", "OpenCode Beta", "OpenCode"]
         setup.host_cfg.manifests[0].permissions = .Some(p)
+        setup.host_cfg.settings.insert("demo", "{\"app\":\"Mine\"}")
         setup.index.apps.push(AppEntry.make("Terminal", "", "/A/Terminal.app", "/A/Terminal.app", "com.apple.Terminal", "", 0i64))
         setup.index.apps.push(AppEntry.make("Ghostty", "", "/A/Ghostty.app", "/A/Ghostty.app", "com.mitchellh.ghostty", "", 0i64))
         setup.index.apps.push(AppEntry.make("OpenCode", "", "/A/OpenCode.app", "/A/OpenCode.app", "ai.opencode", "", 0i64))
@@ -1598,7 +1599,7 @@ test "e2e opening apps, terminals and files follows the extension's permissions"
             E2eControl.clear()
             e.apply_actions(mut host, [
                 .RunInTerminal { args: ["ssh", "--", "box"], cwd: "", ext_id: "demo" }
-                .LaunchNamedApp { app: "OpenCode", ext_id: "demo" }
+                .LaunchNamedApp { apps: ["Mine", "OpenCode Beta", "OpenCode"], ext_id: "demo" }
                 .OpenTarget { target: "https://example.com", ext_id: "demo" }
             ])
             assert e2e_recorded("open_with:/A/Terminal.app|", "/Library/Caches/heme/terminal/run-")
@@ -1613,7 +1614,8 @@ test "e2e opening apps, terminals and files follows the extension's permissions"
             E2eControl.clear()
             let refused: Vec<(LauncherAction, str)> = [
                 (.RunInTerminal { args: ["rm", "-rf", "x"], cwd: "", ext_id: "demo" }, "may not run rm")
-                (.LaunchNamedApp { app: "Terminal", ext_id: "demo" }, "may not open Terminal")
+                (.LaunchNamedApp { apps: ["Terminal"], ext_id: "demo" }, "may not open Terminal")
+                (.LaunchNamedApp { apps: ["Mine"], ext_id: "demo" }, "could not open Mine")
                 (.OpenTarget { target: "ssh://box", ext_id: "demo" }, "may not open ssh: links")
                 (.RunInTerminal { args: ["ssh"], cwd: "", ext_id: "gone" }, "is switched off")
             ]

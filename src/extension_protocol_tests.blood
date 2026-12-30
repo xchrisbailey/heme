@@ -496,11 +496,19 @@ test "terminal and launch effects decode, encode and reject unsafe values" {
         .Terminal { args, cwd } => assert args.len() == 3u64 && args[2] == "a b" && cwd == "~/x"
         _ => assert false
     }
-    assert reply.effects[1] is .Launch { app: "OpenCode" }
+    match reply.effects[1] {
+        .Launch { apps } => assert apps == ["OpenCode"]
+        _ => assert false
+    }
+    match decode_reply("{\"effects\":[{\"type\":\"launch\",\"app\":[\"A (Beta)\",\"A\"]}]}")?.effects[0] {
+        .Launch { apps } => assert apps == ["A (Beta)", "A"]
+        _ => assert false
+    }
 
     assert expect_decode_error("{\"effects\":[{\"type\":\"terminal\",\"args\":[]}]}").contains("starts with a program")
     assert expect_decode_error("{\"effects\":[{\"type\":\"terminal\",\"args\":[\"-c\"]}]}").contains("must be a program")
     assert expect_decode_error("{\"effects\":[{\"type\":\"terminal\",\"args\":[\"ssh\",\"a\\nid\"]}]}").contains("control character")
     assert expect_decode_error("{\"effects\":[{\"type\":\"terminal\",\"args\":[\"ssh\"],\"cwd\":\"x\"}]}").contains("is not an absolute")
-    assert expect_decode_error("{\"effects\":[{\"type\":\"launch\",\"app\":\" \"}]}").contains("name of an app")
+    assert expect_decode_error("{\"effects\":[{\"type\":\"launch\",\"app\":\" \"}]}").contains("empty or unreadable name")
+    assert expect_decode_error("{\"effects\":[{\"type\":\"launch\",\"app\":[]}]}").contains("name of an app or a list")
 }

@@ -305,6 +305,14 @@ pub fn resolve_policy(
         for path in expand_file_rule(rule, vars, settings_json) { push_rule_path(mut read, rule, path, home) }
     }
     let kept = kept_variables(p, own, vars)
+    let launch: Vec<str> = []
+    for rule in p.launch {
+        if rule.starts_with("$$setting:") {
+            for name in setting_texts(settings_json, rule[9..rule.len()].clone()) { launch.push(name.clone()) }
+        } else {
+            launch.push(rule.clone())
+        }
+    }
     let policy = ExtPolicy {
         limited: true
         read
@@ -315,7 +323,7 @@ pub fn resolve_policy(
         run: p.run.clone()
         env: p.env.clone()
         terminal: p.terminal.clone()
-        launch: p.launch.clone()
+        launch
         network: p.network
         vars: kept
         profile: ""
