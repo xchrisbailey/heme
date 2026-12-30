@@ -97,7 +97,11 @@ Each effect has `type`:
 - `copy`: `text`.
 - `toast`: `message` and `tone` (`info`, `success` or `error`).
 - `push`: `view`, nested at most 8 levels deep. Heme filters a pushed list itself, even when the command uses `filter = "extension"`.
+- `terminal`: `args`, a list of text that starts with a program, and optional `cwd`, an absolute or `~` folder. Heme quotes the arguments and runs the program in the user's terminal, set by `terminal` in `config.toml`. Control characters are rejected.
+- `launch`: `app`, the name of an installed app.
 - `pop`, `close`: no other fields.
+
+For an extension with [permissions](../extensions.md#permissions), `open` refuses apps, scripts and other files that run. In a folder the extension can write to it only opens plain folders and common documents, images, audio and video; use `reveal` for the rest.
 
 An unknown view, field, effect or tone type is an error. Decoding errors name the path, for example `items[3].title is missing` or `items[3].actions[0].effects[1].type "zap" is not known`.
 

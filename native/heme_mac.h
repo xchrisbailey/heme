@@ -43,6 +43,7 @@ int32_t  heme_mac_launch_or_focus(const uint8_t *path, size_t path_len,
                                   const uint8_t *bundle_id, size_t bundle_id_len);
 int32_t  heme_mac_reveal_in_finder(const uint8_t *path, size_t path_len);
 int32_t  heme_mac_open_target(const uint8_t *target, size_t target_len);
+int32_t  heme_mac_open_with(const uint8_t *app_path, size_t app_path_len, const uint8_t *file, size_t file_len, int32_t as_document);
 int32_t  heme_mac_is_running(const uint8_t *bundle_id, size_t bundle_id_len);
 size_t   heme_mac_running_bundle_ids(uint8_t *out_buf, size_t out_cap);
 int32_t  heme_mac_login_item_status(void);

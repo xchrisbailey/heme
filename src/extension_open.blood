@@ -1,0 +1,123 @@
+namespace heme
+
+// What Heme does on an extension's behalf outside its sandbox: opening files, links, apps and terminals.
+
+pub struct OpenRefused {
+    pub message: str
+}
+
+priv fn open_refused(message: str) -> OpenRefused {
+    OpenRefused { message: message.clone() }
+}
+
+/// Opening one of these runs it.
+priv const RUNNABLE_TYPES: [str; 26] = [
+    "app", "command", "tool", "terminal", "term", "workflow", "action", "scpt", "scptd", "applescript", "jar", "jnlp", "pkg",
+    "mpkg", "prefpane", "saver", "bundle", "plugin", "kext", "osax", "qlgenerator", "mobileconfig", "shortcut", "inetloc",
+    "fileloc", "appex",
+]
+
+/// The types an extension may open from a folder it can write to. It could have made the file itself,
+/// so a type that is not known to be harmless is refused.
+priv const DOCUMENT_TYPES: [str; 48] = [
+    "pdf", "txt", "md", "markdown", "rtf", "csv", "tsv", "json", "log", "xml", "yaml", "yml", "toml", "ics", "vcf", "epub",
+    "png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "tif", "bmp", "svg", "mp3", "m4a", "wav", "aiff", "flac", "aac", "mp4",
+    "m4v", "mov", "webm", "mkv", "avi", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pages", "numbers", "key", "zip",
+]
+
+priv fn listed(items: [str], item: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == item { return true }
+    }
+    false
+}
+
+priv fn file_leaf(path: str) -> str {
+    let start = path.len()
+    while start > 0u64 && path.byte(start - 1u64) != '/' { start -= 1u64 }
+    path[start..path.len()].clone()
+}
+
+/// The part after the last dot in lower case, or "". A leading dot marks a hidden file, not a type.
+priv fn file_type(name: str) -> str {
+    let i = name.len()
+    while i > 1u64 {
+        i -= 1u64
+        if name.byte(i) == '.' { return ascii_lower_str(name[i + 1u64..name.len()].clone()) }
+    }
+    ""
+}
+
+/// What to open for `target`: the target itself for a link, or the real path of a file. Fails when the
+/// extension's permissions do not cover it.
+pub fn ExtPolicy.openable(policy: ExtPolicy, target: str) -> str needs { std.sys.Fs } fails { OpenRefused } {
+    if !policy.limited { return target.clone() }
+    if !target.starts_with("/") && !target.starts_with("~") {
+        let colon = target.find(":") catch { std.NotFound { .. } => fail open_refused("may not open ${target}") }
+        let scheme = ascii_lower_str(target[0..colon].clone())
+        if scheme == "http" || scheme == "https" || scheme == "mailto" || policy.launch.contains("${scheme}:") {
+            return target.clone()
+        }
+        fail open_refused("may not open ${scheme}: links; its extension.toml does not list \"${scheme}:\" under permissions.launch")
+    }
+    let path = if target.starts_with("~") { "${policy_var(policy.vars, "HOME")}${target[1..target.len()]}" } else { target.clone() }
+    let .Some(full) = resolved_path(path) else { fail open_refused("could not open ${target}: it does not exist") }
+    let stat = std.sys.Fs.stat(full) catch { std.sys.IoError { .. } => fail open_refused("could not open ${target}: it does not exist") }
+    let kind = file_type(file_leaf(full))
+    let writable = within_any(policy.write, full)
+    let runs = if stat.kind is .Dir {
+        // A folder with a Contents folder inside can be an app under any name.
+        let bundle = std.sys.Fs.exists("${full}/Contents") catch { std.sys.IoError { .. } => true }
+        bundle || listed(RUNNABLE_TYPES, kind) || (writable && !kind.is_empty())
+    } else if stat.kind is .File {
+        let executable = (stat.mode & 0o111u16) != 0u16
+        executable || listed(RUNNABLE_TYPES, kind) || (writable && !listed(DOCUMENT_TYPES, kind))
+    } else {
+        true
+    }
+    if runs { fail open_refused("may not open ${target}, because that could run a program") }
+    full
+}
+
+/// The script a terminal runs. Every value is quoted, so nothing in it is read as a command.
+pub fn terminal_script(args: Vec<str>, cwd: str, path: str) -> str {
+    let out = std.text.Builder.new()
+    out.push_str("#!/bin/sh\nrm -f \"$$0\"\n")
+    if !path.is_empty() { out.push_str("export PATH=${shell_quote(path)}\n") }
+    out.push_str("cd ${shell_quote(cwd)} || exit 1\nclear\nexec")
+    for arg in args {
+        out.push_str(" ")
+        out.push_str(shell_quote(arg))
+    }
+    out.push_str("\n")
+    out.finish()
+}
+
+/// Writes the script where only Heme can change it, and returns its path.
+pub fn write_terminal_script(home: str, text: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let folder = "${home}/Library/Caches/heme/terminal"
+    std.sys.Fs.make_dir_all(folder)?
+    let path = "${folder}/run-${std.time.wall_ns()}.command"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o700u32)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())?
+    path
+}
+
+/// The path and bundle id of an installed app, by its name.
+pub fn AppIndex.find_app(index: AppIndex, name: str) -> Option<(str, str)> {
+    let wanted = ascii_lower_str(name.trim())
+    for app in index.apps {
+        if app.kind is .App { path, bundle_id, .. } {
+            let file = ascii_lower_str(file_leaf(path))
+            if app.name_lower == wanted || file == "${wanted}.app" { return .Some((path.clone(), bundle_id.clone())) }
+        }
+    }
+    .None
+}
+
+/// Terminal and iTerm run a script opened as a document. Others ask first or only edit it, but take
+/// a command after `-e`.
+pub fn terminal_opens_scripts(bundle_id: str) -> bool {
+    bundle_id == "com.apple.Terminal" || bundle_id == "com.googlecode.iterm2"
+}

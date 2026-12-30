@@ -289,6 +289,33 @@ int32_t heme_mac_open_target(const uint8_t *target, size_t target_len) {
     }
 }
 
+int32_t heme_mac_open_with(const uint8_t *app_path, size_t app_path_len, const uint8_t *file, size_t file_len, int32_t as_document) {
+    @autoreleasepool {
+        NSString *nsApp = ns_string_from_bytes(app_path, app_path_len);
+        NSString *nsFile = ns_string_from_bytes(file, file_len);
+        if (nsApp.length == 0 || nsFile.length == 0) {
+            return 0;
+        }
+        NSURL *appURL = [NSURL fileURLWithPath:nsApp];
+        NSWorkspace *ws = [NSWorkspace sharedWorkspace];
+        NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
+        cfg.activates = YES;
+        void (^ignore)(NSRunningApplication *, NSError *) = ^(NSRunningApplication *opened, NSError *err) {
+            (void)opened;
+            (void)err;
+        };
+        if (as_document) {
+            [ws openURLs:@[[NSURL fileURLWithPath:nsFile]] withApplicationAtURL:appURL configuration:cfg completionHandler:ignore];
+        } else {
+            // A running app never sees new arguments, so this needs its own instance.
+            cfg.createsNewApplicationInstance = YES;
+            cfg.arguments = @[@"-e", nsFile];
+            [ws openApplicationAtURL:appURL configuration:cfg completionHandler:ignore];
+        }
+        return 1;
+    }
+}
+
 int32_t heme_mac_is_running(const uint8_t *bundle_id, size_t bundle_id_len) {
     @autoreleasepool {
         NSString *nsBid = ns_string_from_bytes(bundle_id, bundle_id_len);

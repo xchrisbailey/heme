@@ -61,6 +61,7 @@ pub struct ExtensionManifest {
     pub commands: Vec<CommandSpec>
     pub dir: str
     pub bundled: bool = false
+    pub permissions: Option<ExtPermissions> = .None
 }
 
 /// The folder name used to remember that an extension is on. A bundled extension moves with the app,
@@ -329,6 +330,13 @@ pub fn parse_manifest(text: str, folder: str, dir: str) -> ExtensionManifest fai
         fail ext_manifest_err(folder, dir, "entry ${entry_problem}; entries must be relative paths inside the extension folder")
     }
 
+    let permissions: Option<ExtPermissions> = match ext_field(doc, "permissions") {
+        .Some(table) => .Some(parse_permissions(table) catch {
+            PermissionError { message } => fail ext_manifest_err(folder, dir, message)
+        })
+        .None => .None
+    }
+
     let Some(commands_val) = ext_field(doc, "commands") else {
         fail ext_manifest_err(folder, dir, "extension.toml must have at least one [[commands]] entry")
     }
@@ -442,6 +450,7 @@ pub fn parse_manifest(text: str, folder: str, dir: str) -> ExtensionManifest fai
         build
         commands: move commands
         dir: dir.clone()
+        permissions
     }
 }
 

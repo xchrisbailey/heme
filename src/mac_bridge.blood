@@ -24,6 +24,7 @@ pub shareable extern service HemeMacSys {
     fn launch_or_focus(path: [u8], bundle_id: [u8]) -> i32 = "heme_mac_launch_or_focus"
     fn reveal_in_finder(path: [u8]) -> i32 = "heme_mac_reveal_in_finder"
     fn open_target(target: [u8]) -> i32 = "heme_mac_open_target"
+    fn open_with(app_path: [u8], file: [u8], as_document: i32) -> i32 = "heme_mac_open_with"
     fn is_running(bundle_id: [u8]) -> i32 = "heme_mac_is_running"
     fn running_bundle_ids(mut out_buf: [u8]) -> u64 = "heme_mac_running_bundle_ids"
     fn login_item_status() -> i32 = "heme_mac_login_item_status"
@@ -146,6 +147,8 @@ pub shareable service MacPlatform {
     fn launch_or_focus(path: str, bundle_id: str) -> i32
     fn reveal_in_finder(path: str) -> bool
     fn open_target(target: str) -> bool
+    /// Hands `file` to an app: as a document, or as the command after `-e` in a new instance.
+    fn open_with(app_path: str, file: str, as_document: bool) -> bool
     fn running_bundle_ids() -> Set<str>
     fn login_item_status() -> LoginItemStatus
     fn set_login_item(enabled: bool) -> LoginItemStatus
@@ -297,6 +300,11 @@ pub layer MacPlatformLive: MacPlatform needs { HemeMacSys } {
     fn open_target(target: str) -> bool {
         let tb = std.bytes.of_str(target)
         HemeMacSys.open_target(tb.view_of()) != 0
+    }
+    fn open_with(app_path: str, file: str, as_document: bool) -> bool {
+        let ab = std.bytes.of_str(app_path)
+        let fb = std.bytes.of_str(file)
+        HemeMacSys.open_with(ab.view_of(), fb.view_of(), if as_document { 1i32 } else { 0i32 }) != 0
     }
     fn running_bundle_ids() -> Set<str> {
         let out_buf: Vec<u8> = Vec.filled(32768u64, 0u8)
@@ -631,6 +639,7 @@ pub layer MacPlatformFake(move cfg: FakePlatformConfig): MacPlatform {
     fn launch_or_focus(_path: str, _bundle_id: str) -> i32 { 1234 }
     fn reveal_in_finder(_path: str) -> bool { true }
     fn open_target(_target: str) -> bool { true }
+    fn open_with(_app_path: str, _file: str, _as_document: bool) -> bool { true }
     fn running_bundle_ids() -> Set<str> {
         let out: Set<str> = Set.new()
         for id in cfg.running {

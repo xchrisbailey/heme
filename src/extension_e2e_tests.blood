@@ -74,6 +74,12 @@ priv layer E2ePlatform: MacPlatform, HostClipboard, E2eControl needs { HemeMacSy
             true
         }
     }
+    fn open_with(app_path: str, file: str, as_document: bool) -> bool {
+        std.sync.Shared.with_mutex<E2ePlatformState, bool>(state) { mut s =>
+            s.calls.push("open_with:${app_path}|${file}|${as_document}")
+            true
+        }
+    }
     fn running_bundle_ids() -> Set<str> { Set.new() }
     fn login_item_status() -> LoginItemStatus { .Disabled }
     fn set_login_item(_enabled: bool) -> LoginItemStatus { .Disabled }
@@ -1570,6 +1576,53 @@ test "typescript example opens from search with the Finder PATH through Extensio
             assert e.app.state.mode is .Extension
             assert e.wait_ready(mut host, 10_000u64)
             assert e.app.state.ext_views.views[0u64].view_kind is .List
+        })
+    }
+}
+
+test "e2e opening apps, terminals and files follows the extension's permissions" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, ui.WindowHost, E2ePlatform } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-e2e-")?
+        defer { tmp.close_quiet() }
+        let setup = e2e_setup(tmp.path())
+        let p = ExtPermissions.none()
+        p.terminal = ["ssh"]
+        p.launch = ["OpenCode"]
+        setup.host_cfg.manifests[0].permissions = .Some(p)
+        setup.index.apps.push(AppEntry.make("Terminal", "", "/A/Terminal.app", "/A/Terminal.app", "com.apple.Terminal", "", 0i64))
+        setup.index.apps.push(AppEntry.make("Ghostty", "", "/A/Ghostty.app", "/A/Ghostty.app", "com.mitchellh.ghostty", "", 0i64))
+        setup.index.apps.push(AppEntry.make("OpenCode", "", "/A/OpenCode.app", "/A/OpenCode.app", "ai.opencode", "", 0i64))
+        with_extension_host(setup.host_cfg.clone(), |mut host| -> () {
+            let e = e2e_open(move setup, mut host)
+            let note = ui.key("root").child("ext_note").child("ext_note_txt")
+            E2eControl.clear()
+            e.apply_actions(mut host, [
+                .RunInTerminal { args: ["ssh", "--", "box"], cwd: "", ext_id: "demo" }
+                .LaunchNamedApp { app: "OpenCode", ext_id: "demo" }
+                .OpenTarget { target: "https://example.com", ext_id: "demo" }
+            ])
+            assert e2e_recorded("open_with:/A/Terminal.app|", "/Library/Caches/heme/terminal/run-")
+            assert e2e_recorded("open_with:", "|true")
+            assert e2e_recorded("launch:", "/A/OpenCode.app|ai.opencode")
+            assert e2e_recorded("open:", "https://example.com")
+
+            e.app.state.config.terminal = "ghostty"
+            e.apply_actions(mut host, [.RunInTerminal { args: ["ssh"], cwd: "~", ext_id: "demo" }])
+            assert e2e_recorded("open_with:/A/Ghostty.app|", "|false")
+
+            E2eControl.clear()
+            let refused: Vec<(LauncherAction, str)> = [
+                (.RunInTerminal { args: ["rm", "-rf", "x"], cwd: "", ext_id: "demo" }, "may not run rm")
+                (.LaunchNamedApp { app: "Terminal", ext_id: "demo" }, "may not open Terminal")
+                (.OpenTarget { target: "ssh://box", ext_id: "demo" }, "may not open ssh: links")
+                (.RunInTerminal { args: ["ssh"], cwd: "", ext_id: "gone" }, "is switched off")
+            ]
+            for (act, want) in move refused {
+                e.apply_actions(mut host, [act])
+                e.draw()
+                assert e.text_at(note).contains(want)
+            }
+            assert E2eControl.calls().is_empty()
         })
     }
 }

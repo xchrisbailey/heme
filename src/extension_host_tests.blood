@@ -1406,3 +1406,44 @@ priv fn SlotTable.waiting_len(t: SlotTable) -> u64 {
 priv fn SlotTable.in_flight(t: SlotTable, ix: u64) -> u64 {
     t.slots[ix].tokens.len()
 }
+
+test "host runs a limited executable inside the sandbox" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, HemeMacSys, MacPlatformLive } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-host-limits-")?
+        defer { tmp.close_quiet() }
+        let root = std.sys.Fs.resolve(tmp.path())?
+        std.sys.Env.Test.set("HOME", root)
+        std.sys.Env.Test.set("PATH", "/usr/bin:/bin")
+        std.sys.Env.Test.set("SHELL", "/bin/sh")
+        std.sys.Env.Test.set("USER", "tester")
+        std.sys.Env.Test.set("API_TOKEN", "t0ken")
+        std.sys.Fs.make_dir_all("${root}/ext")?
+        std.sys.write_text("${root}/secret", "SECRET")?
+        let _ = sess_write_script("${root}/ext", "ext.sh", r#"sess_init
+while read -r line; do
+  sess_shutdown "$line"
+  secret=$(cat "$HOME/secret" 2>/dev/null || echo blocked)
+  own=$(echo saved > "$TMPDIR/x" && cat "$TMPDIR/x")
+  sess_ok '{"view":{"type":"detail","markdown":"'"$secret,$own,[$API_TOKEN],$1"'"}}' "$(sess_id "$line")"
+done
+"#)?
+        let limited = host_manifest_args("limited", "${root}/ext", "ext.sh", ["arg one"])
+        limited.permissions = .Some(ExtPermissions.none())
+        let free = host_manifest_args("free", "${root}/ext", "ext.sh", ["arg one"])
+        let cfg = host_cfg(root, [limited, free], host_limits(100u64))
+        with_extension_host(cfg, |mut host| -> () {
+            for (id, want) in [("limited", "blocked,saved,[],arg one"), ("free", "SECRET,")] {
+                host.submit(1u64, id, host_open())
+                let events = host_take(mut host, 1u64, 5_000u64)
+                assert events.len() == 1u64
+                match events[0u64] {
+                    .Replied { reply, .. } => match reply.view {
+                        .Some(.Detail { markdown, .. }) => if !markdown.starts_with(want) { std.r#test.fail_msg("${id}: ${markdown}") }
+                        _ => assert false
+                    }
+                    .Failed { reason, log_tail, .. } => std.r#test.fail_msg("${id}: ${reason} ${log_tail}")
+                }
+            }
+        })
+    }
+}

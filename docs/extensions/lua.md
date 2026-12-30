@@ -28,6 +28,7 @@ These parts of standard Lua are not available: `require`, `io`, `os`, `coroutine
 | `heme.settings` | none (value) | settings table from `initialize` |
 | `heme.data_dir` | none (value) | extension data folder path from `initialize` |
 | `heme.cache_dir` | none (value) | extension cache folder path from `initialize` |
+| `heme.version` | none (value) | Heme's version as text; `nil` before the `terminal` and `launch` effects existed |
 
 `heme.run` runs a program directly, with no shell. `cmd` is a program name looked up on `PATH` or a path; `args` is an array of strings; `stdin` is an optional string; `timeout` is in seconds (default 30). `status` is the exit code (`128 + signal` when killed by a signal). Each of `stdout` and `stderr` is capped at 8 MiB. A program that cannot start or times out returns `nil, message`.
 
@@ -36,6 +37,8 @@ These parts of standard Lua are not available: `require`, `io`, `os`, `coroutine
 `heme.read_file` reads regular files up to 64 MiB. `heme.write_file` writes atomically and does not create parent folders. `heme.list_dir` returns entries sorted by name with `kind` one of `"file"`, `"dir"`, `"symlink"` or `"other"`.
 
 `heme.json_encode` encodes a Lua value. An empty table becomes `[]` for keys `items`, `actions`, `effects`, `keywords`, `metadata`, `fields` and `options`, and `{}` elsewhere. Non-empty tables must be either arrays with consecutive integer keys from 1 or objects with string keys; mixed, sparse or unsupported keys, cycles, nesting deeper than 64 levels and NaN/infinity raise a Lua error. Integral numbers encode without `.0`. Invalid UTF-8 is replaced with `U+FFFD`. `heme.json_decode` returns `nil, message` for invalid JSON; JSON `null` is omitted from objects and leaves a hole at its index in arrays.
+
+For an extension with [permissions](../extensions.md#permissions), a file, program or site it does not list returns `nil, message`, and `heme.env` returns `nil`. `cmd` must match an entry in `run` exactly, and `heme.http` checks each redirect and refuses a `Host` header.
 
 Misuse such as passing the wrong argument type raises a Lua error; runtime failures such as a missing file, a program that cannot start, a timeout, a network failure or bad JSON return `nil, message`.
 

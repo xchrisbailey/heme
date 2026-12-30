@@ -1,0 +1,522 @@
+namespace heme
+
+pub const SANDBOX_PROGRAM: str = "/usr/bin/sandbox-exec"
+pub const HTTP_MAX_REDIRECTS: u64 = 5u64
+
+/// The `[permissions]` table of an extension.toml. An extension without the table has no limits.
+@derive(Eq)
+pub struct ExtPermissions {
+    pub read: Vec<str>
+    pub write: Vec<str>
+    pub http: Vec<str>
+    pub run: Vec<str>
+    pub env: Vec<str>
+    pub terminal: Vec<str>
+    pub launch: Vec<str>
+    pub network: bool
+    /// The author's reason for turning every limit off, or "".
+    pub full_access: str
+}
+
+pub struct PermissionError {
+    pub message: str
+}
+
+pub fn ExtPermissions.none() -> ExtPermissions {
+    ExtPermissions {
+        read: []
+        write: []
+        http: []
+        run: []
+        env: []
+        terminal: []
+        launch: []
+        network: false
+        full_access: ""
+    }
+}
+
+/// The permissions Heme must enforce, or `.None` when the extension has no limits.
+pub fn ExtensionManifest.limits(m: ExtensionManifest) -> Option<ExtPermissions> {
+    if m.runtime is .Builtin { return .None }
+    match m.permissions {
+        .Some(p) => if p.full_access.is_empty() { .Some(p.clone()) } else { .None }
+        .None => .None
+    }
+}
+
+priv fn permission_error(message: str) -> PermissionError {
+    PermissionError { message: message.clone() }
+}
+
+priv fn perm_has_control(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+priv fn file_rule_problem(rule: str) -> str {
+    if perm_has_control(rule) { return "contains a control character" }
+    if rule.starts_with("$$setting:") {
+        return if rule.len() == 9u64 { "names no setting" } else { "" }
+    }
+    let path = if rule.starts_with("$$env:") {
+        let slash = rule.find("/") catch { std.NotFound { .. } => rule.len() }
+        if slash == 5u64 { return "names no variable" }
+        rule[slash..rule.len()].clone()
+    } else {
+        if !rule.starts_with("/") && !rule.starts_with("~/") {
+            return "must start with ~/, /, $$setting: or $$env:"
+        }
+        if rule == "/" || rule == "~/" { return "is too broad" }
+        rule.clone()
+    }
+    for part in path.split("/") {
+        if part == ".." || part == "." { return "must not contain . or .." }
+    }
+    ""
+}
+
+priv fn permission_list(key: str, value: toml.Value) -> Vec<str> fails { PermissionError } {
+    let out: Vec<str> = []
+    let toml.Value.Array { items } = value else {
+        fail permission_error("permissions.${key} must be a list of text")
+    }
+    for i in 0..items.len() {
+        let toml.Value.Str { v } = items[i] else {
+            fail permission_error("permissions.${key} must be a list of text")
+        }
+        if v.is_empty() || perm_has_control(v) {
+            fail permission_error("permissions.${key} has an empty or unreadable entry")
+        }
+        if key == "read" || key == "write" {
+            let problem = file_rule_problem(v)
+            if !problem.is_empty() {
+                fail permission_error("permissions.${key} \"${v}\" ${problem}")
+            }
+        }
+        if key == "run" && !v.starts_with("/") {
+            fail permission_error("permissions.run \"${v}\" must be the full path of a program")
+        }
+        out.push(v.clone())
+    }
+    move out
+}
+
+/// An unknown key is an error: running an extension while ignoring a limit it states would be wrong.
+pub fn parse_permissions(table: toml.Value) -> ExtPermissions fails { PermissionError } {
+    let toml.Value.Table { entries } = table else {
+        fail permission_error("permissions must be a table")
+    }
+    let out = ExtPermissions.none()
+    for i in 0..entries.len() {
+        let key = entries[i].key
+        let value = entries[i].value
+        if key == "read" {
+            out.read = permission_list(key, value)?
+        } else if key == "write" {
+            out.write = permission_list(key, value)?
+        } else if key == "http" {
+            out.http = permission_list(key, value)?
+        } else if key == "run" {
+            out.run = permission_list(key, value)?
+        } else if key == "env" {
+            out.env = permission_list(key, value)?
+        } else if key == "terminal" {
+            out.terminal = permission_list(key, value)?
+        } else if key == "launch" {
+            out.launch = permission_list(key, value)?
+        } else if key == "network" {
+            let toml.Value.Bool { v } = value else {
+                fail permission_error("permissions.network must be true or false")
+            }
+            out.network = v
+        } else if key == "full_access" {
+            let toml.Value.Str { v } = value else {
+                fail permission_error("permissions.full_access must be the reason, as text")
+            }
+            if v.trim().is_empty() {
+                fail permission_error("permissions.full_access must give a reason")
+            }
+            out.full_access = v.clone()
+        } else {
+            fail permission_error("permissions.${key} is not known; it may need a newer Heme")
+        }
+    }
+    move out
+}
+
+// ---------------------------------------------------------------------------
+// Policy: the permissions with every path resolved for this Mac and this person
+// ---------------------------------------------------------------------------
+
+pub struct ExtPolicy {
+    pub limited: bool
+    pub read: Vec<str>
+    pub write: Vec<str>
+    /// The extension's own data and cache folders.
+    pub own: Vec<str>
+    /// Heme's own folders. Writing there could change what an extension is allowed to do.
+    pub guarded: Vec<str>
+    pub http: Vec<str>
+    pub run: Vec<str>
+    pub env: Vec<str>
+    pub terminal: Vec<str>
+    pub launch: Vec<str>
+    pub network: bool
+    /// The environment variables a limited extension's programs are given.
+    pub vars: Vec<(str, str)>
+    /// Rules for sandbox-exec, used for every program a limited extension runs.
+    pub profile: str
+}
+
+pub struct PolicyFolders {
+    pub code: str
+    pub data: str
+    pub cache: str
+}
+
+pub fn ExtPolicy.unlimited() -> ExtPolicy {
+    ExtPolicy {
+        limited: false
+        read: []
+        write: []
+        own: []
+        guarded: []
+        http: []
+        run: []
+        env: []
+        terminal: []
+        launch: []
+        network: true
+        vars: []
+        profile: ""
+    }
+}
+
+pub fn policy_var(vars: Vec<(str, str)>, name: str) -> str {
+    for pair in vars {
+        if pair.0 == name { return pair.1.clone() }
+    }
+    ""
+}
+
+/// Folds `..` and follows links. A path that does not exist yet keeps its missing end.
+priv fn resolved_path(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !path.starts_with("/") || perm_has_control(path) { return .None }
+    try { .Some(std.sys.Fs.resolve(path)?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn push_resolved(mut out: Vec<str>, path: str) needs { std.sys.Fs } {
+    let .Some(full) = resolved_path(path) else { return }
+    if full == "/" || out.contains(full) { return }
+    out.push(full)
+}
+
+/// The text of a setting, or each text in a list setting.
+pub fn setting_texts(settings_json: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let root = std.json.Value.parse(settings_json) catch { std.json.Bad { .. } => return move out }
+    let .Some(value) = root.get_view(key) else { return move out }
+    if value.as_str() is .Some(text) {
+        out.push(text)
+        return move out
+    }
+    if value.is_array() {
+        for i in 0..value.len() {
+            if value.at_view(i) is .Some(item) && item.as_str() is .Some(text) { out.push(text) }
+        }
+    }
+    move out
+}
+
+priv fn expand_file_rule(rule: str, vars: Vec<(str, str)>, settings_json: str) -> Vec<str> {
+    let home = policy_var(vars, "HOME")
+    let raw: Vec<str> = if rule.starts_with("$$setting:") {
+        setting_texts(settings_json, rule[9..rule.len()].clone())
+    } else if rule.starts_with("$$env:") {
+        let slash = rule.find("/") catch { std.NotFound { .. } => rule.len() }
+        let base = policy_var(vars, rule[5..slash].clone())
+        if base.is_empty() { [] } else { ["${base}${rule[slash..rule.len()]}"] }
+    } else {
+        [rule.clone()]
+    }
+    let out: Vec<str> = []
+    for path in raw {
+        if path == "~" {
+            out.push(home.clone())
+        } else if path.starts_with("~/") {
+            out.push("${home}${path[1..path.len()]}")
+        } else {
+            out.push(path.clone())
+        }
+    }
+    move out
+}
+
+/// `engine` is the program that runs a TypeScript extension, or "".
+pub fn resolve_policy(
+    limits: Option<ExtPermissions>,
+    folders: PolicyFolders,
+    engine: str,
+    settings_json: str,
+    vars: Vec<(str, str)>,
+) -> ExtPolicy needs { std.sys.Fs } {
+    let .Some(p) = limits else { return ExtPolicy.unlimited() }
+    let home = policy_var(vars, "HOME")
+    let xdg = policy_var(vars, "XDG_CONFIG_HOME")
+    let config = if xdg.is_empty() { "${home}/.config/heme" } else { "${xdg}/heme" }
+
+    let guarded: Vec<str> = []
+    for folder in [config, "${home}/Library/Application Support/heme", "${home}/Library/Caches/heme", folders.code.clone()] {
+        push_resolved(mut guarded, folder)
+    }
+    let own: Vec<str> = []
+    push_resolved(mut own, folders.data)
+    push_resolved(mut own, folders.cache)
+    let write: Vec<str> = own.clone()
+    for rule in p.write {
+        for path in expand_file_rule(rule, vars, settings_json) { push_resolved(mut write, path) }
+    }
+    let read: Vec<str> = write.clone()
+    push_resolved(mut read, folders.code)
+    for rule in p.read {
+        for path in expand_file_rule(rule, vars, settings_json) { push_resolved(mut read, path) }
+    }
+    let kept = kept_variables(p, own, vars)
+    let policy = ExtPolicy {
+        limited: true
+        read
+        write
+        own
+        guarded
+        http: p.http.clone()
+        run: p.run.clone()
+        env: p.env.clone()
+        terminal: p.terminal.clone()
+        launch: p.launch.clone()
+        network: p.network
+        vars: kept
+        profile: ""
+    }
+    policy.profile = sandbox_profile(policy, engine)
+    policy
+}
+
+priv fn path_within(root: str, path: str) -> bool {
+    path == root || (path.len() > root.len() && path.starts_with(root) && path.byte(root.len()) == '/')
+}
+
+priv fn within_any(roots: Vec<str>, path: str) -> bool {
+    for root in roots {
+        if path_within(root, path) { return true }
+    }
+    false
+}
+
+/// The path to read, or `.None` when the extension may not read it.
+pub fn ExtPolicy.readable(policy: ExtPolicy, path: str) -> Option<str> needs { std.sys.Fs } {
+    if !policy.limited { return .Some(path.clone()) }
+    let .Some(full) = resolved_path(path) else { return .None }
+    if !within_any(policy.read, full) { return .None }
+    .Some(full)
+}
+
+/// The path to write, or `.None` when the extension may not write it.
+pub fn ExtPolicy.writable(policy: ExtPolicy, path: str) -> Option<str> needs { std.sys.Fs } {
+    if !policy.limited { return .Some(path.clone()) }
+    let .Some(full) = resolved_path(path) else { return .None }
+    if within_any(policy.own, full) { return .Some(full) }
+    // macOS ignores case in file names, so ~/.Config/Heme is Heme's folder too.
+    for folder in policy.guarded {
+        if path_within(ascii_lower_str(folder), ascii_lower_str(full)) { return .None }
+    }
+    if !within_any(policy.write, full) { return .None }
+    .Some(full)
+}
+
+pub fn ExtPolicy.may_run(policy: ExtPolicy, program: str) -> bool {
+    !policy.limited || policy.run.contains(program)
+}
+
+pub fn ExtPolicy.may_read_env(policy: ExtPolicy, name: str) -> bool {
+    !policy.limited || name == "HOME" || policy.env.contains(name)
+}
+
+/// The host of an http(s) URL in lower case, or "" for anything curl might read differently.
+pub fn request_host(url: str) -> str {
+    let lower = ascii_lower_str(url)
+    let start: u64 = if lower.starts_with("https://") {
+        8u64
+    } else if lower.starts_with("http://") {
+        7u64
+    } else {
+        return ""
+    }
+    let end = start
+    while end < lower.len() {
+        let b = lower.byte(end)
+        if b == '/' || b == '?' || b == '#' { break }
+        end += 1u64
+    }
+    let host_end = end
+    for i in start..end {
+        let b = lower.byte(i)
+        if b == ':' && host_end == end {
+            host_end = i
+            continue
+        }
+        let digit = b >= '0' && b <= '9'
+        let ok = if host_end < end { digit } else { digit || (b >= 'a' && b <= 'z') || b == '-' || b == '.' }
+        if !ok { return "" }
+    }
+    lower[start..host_end].clone()
+}
+
+pub fn ExtPolicy.may_contact(policy: ExtPolicy, url: str) -> bool {
+    if !policy.limited { return true }
+    let host = request_host(url)
+    if host.is_empty() { return false }
+    for allowed in policy.http {
+        if host == allowed { return true }
+        if allowed.starts_with("*.") && host.len() > allowed.len() - 1u64 && host.ends_with(allowed[1..allowed.len()].clone()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Where a redirect leads. Relative addresses stay on the same host.
+pub fn redirect_target(from: str, location: str) -> str {
+    let lower = ascii_lower_str(location)
+    if lower.starts_with("http://") || lower.starts_with("https://") { return location.clone() }
+    let scheme_end = (from.find("://") catch { std.NotFound { .. } => return "" }) + 3u64
+    let host_end = scheme_end
+    while host_end < from.len() && from.byte(host_end) != '/' && from.byte(host_end) != '?' && from.byte(host_end) != '#' {
+        host_end += 1u64
+    }
+    if location.starts_with("//") { return "${from[0..scheme_end - 2u64]}${location}" }
+    if location.starts_with("/") { return "${from[0..host_end]}${location}" }
+    let path_end = host_end
+    while path_end < from.len() && from.byte(path_end) != '?' && from.byte(path_end) != '#' { path_end += 1u64 }
+    if location.starts_with("?") { return "${from[0..path_end]}${location}" }
+    let cut = path_end
+    while cut > host_end && from.byte(cut - 1u64) != '/' { cut -= 1u64 }
+    if cut == host_end { return "${from[0..host_end]}/${location}" }
+    "${from[0..cut]}${location}"
+}
+
+priv fn kept_variable(name: str) -> bool {
+    match name {
+        "PATH" | "HOME" | "USER" | "LOGNAME" | "SHELL" | "LANG" | "TERM" | "XDG_CONFIG_HOME" => true
+        _ => name.starts_with("LC_")
+    }
+}
+
+/// Drops variables a limited extension did not ask for, because they often hold tokens.
+priv fn kept_variables(p: ExtPermissions, own: Vec<str>, vars: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for pair in vars {
+        let name = pair.0
+        if name == "TMPDIR" { continue }
+        if kept_variable(name) || p.env.contains(name) || names_variable(p.read, name) || names_variable(p.write, name) {
+            out.push((name.clone(), pair.1.clone()))
+        }
+    }
+    // The shared temporary folder is off limits, so programs use the extension's cache folder.
+    if own.len() > 1u64 { out.push(("TMPDIR", own[1].clone())) }
+    move out
+}
+
+priv fn names_variable(rules: Vec<str>, name: str) -> bool {
+    for rule in rules {
+        if rule == "$$env:${name}" || rule.starts_with("$$env:${name}/") { return true }
+    }
+    false
+}
+
+/// The command that runs `program` under the policy's rules.
+pub fn ExtPolicy.sandboxed(policy: ExtPolicy, program: str, args: Vec<str>) -> (str, Vec<str>) {
+    if !policy.limited { return (program.clone(), args.clone()) }
+    let out: Vec<str> = ["-p", policy.profile.clone(), program.clone()]
+    for arg in args { out.push(arg.clone()) }
+    (SANDBOX_PROGRAM, move out)
+}
+
+// ---------------------------------------------------------------------------
+// Sandbox profile
+// ---------------------------------------------------------------------------
+
+priv fn push_rule(mut out: std.text.Builder, allow: str, kind: str, path: str) {
+    out.push_str(allow)
+    out.push_str(" (")
+    out.push_str(kind)
+    out.push_str(" \"")
+    out.push_str(path.replace("\\", "\\\\").replace("\"", "\\\""))
+    out.push_str("\"))\n")
+}
+
+/// Everything is refused unless a line below allows it. A program that a program starts gets the same rules.
+priv const PROFILE_BASE: str = r#"(version 1)
+(deny default)
+(import "system.sb")
+(allow process-exec* process-fork)
+(allow signal (target same-sandbox))
+(allow sysctl-read)
+(allow file-read-metadata)
+(allow file-read* (literal "/") (subpath "/usr") (subpath "/bin") (subpath "/sbin") (subpath "/System") (subpath "/Library/Apple") (subpath "/Library/Developer/CommandLineTools") (subpath "/Library/Preferences/SystemConfiguration") (literal "/Library/Preferences/com.apple.dt.Xcode.plist") (subpath "/private/etc") (subpath "/private/var/db/timezone") (subpath "/private/var/db/dyld") (subpath "/private/var/select") (literal "/private/var/db/xcode_select_link") (subpath "/Applications/Xcode.app/Contents") (subpath "/dev"))
+(allow file-write-data file-ioctl (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (literal "/dev/tty"))
+(allow system-socket (socket-domain AF_ROUTE))
+(allow mach-lookup (global-name "com.apple.SystemConfiguration.configd") (global-name "com.apple.SystemConfiguration.DNSConfiguration") (global-name "com.apple.network.IPConfiguration"))
+"#
+
+/// Sockets on disk stay closed: a program that reaches Docker's or the SSH agent's has left the sandbox.
+/// The one exception looks up host names.
+priv const PROFILE_NETWORK: str = r#"(allow network-outbound (remote ip) (literal "/private/var/run/mDNSResponder"))
+(allow network-inbound network-bind (local ip))
+(allow system-socket)
+(allow mach-lookup (global-name "com.apple.TrustEvaluationAgent") (global-name "com.apple.trustd") (global-name "com.apple.trustd.agent") (global-name "com.apple.dnssd.service"))
+"#
+
+/// Programs from these places load libraries from beside them.
+priv fn package_folders(program: str) -> Vec<str> {
+    if program.starts_with("/opt/homebrew/") {
+        return ["/opt/homebrew/bin", "/opt/homebrew/lib", "/opt/homebrew/opt", "/opt/homebrew/Cellar", "/opt/homebrew/share"]
+    }
+    if program.starts_with("/nix/") || program.starts_with("/run/current-system/") { return ["/nix/store", "/run/current-system"] }
+    [program.clone()]
+}
+
+priv fn sandbox_profile(policy: ExtPolicy, engine: str) -> str needs { std.sys.Fs } {
+    let out = std.text.Builder.new()
+    out.push_str(PROFILE_BASE)
+    if policy.network { out.push_str(PROFILE_NETWORK) }
+    let programs = policy.run.clone()
+    if !engine.is_empty() { programs.push(engine.clone()) }
+    for program in programs {
+        for folder in package_folders(program) { push_rule(mut out, "(allow file-read*", "subpath", folder) }
+        if resolved_path(program) is .Some(full) && full != program {
+            for folder in package_folders(full) { push_rule(mut out, "(allow file-read*", "subpath", folder) }
+        }
+    }
+    for path in policy.read {
+        push_rule(mut out, "(allow file-read*", "subpath", path)
+        // SQLite keeps recent changes in two files beside the database.
+        push_rule(mut out, "(allow file-read*", "literal", "${path}-wal")
+        push_rule(mut out, "(allow file-read*", "literal", "${path}-shm")
+    }
+    for path in policy.write { push_rule(mut out, "(allow file-write*", "subpath", path) }
+    // The last matching line wins, so the order of these three groups matters.
+    for path in policy.guarded {
+        push_rule(mut out, "(deny file-write*", "subpath", path)
+        // Moving a parent folder away would let a program put its own copy in place.
+        for i in 1..path.len() {
+            if path.byte(i) == '/' { push_rule(mut out, "(deny file-write-unlink", "literal", path[0..i].clone()) }
+        }
+    }
+    for path in policy.own { push_rule(mut out, "(allow file-write*", "subpath", path) }
+    out.push_str("(deny file-write-create (vnode-type SYMLINK))\n(deny file-link)\n")
+    out.finish()
+}

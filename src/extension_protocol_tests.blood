@@ -488,3 +488,19 @@ test "protocol encodes one line and escapes query text" {
     }
     assert newlines == 1u64
 }
+
+test "terminal and launch effects decode, encode and reject unsafe values" {
+    let good = "{\"effects\":[{\"type\":\"terminal\",\"args\":[\"ssh\",\"--\",\"a b\"],\"cwd\":\"~/x\"},{\"type\":\"launch\",\"app\":\"OpenCode\"}]}"
+    let reply = decode_reply(encode_reply(decode_reply(good)?))?
+    match reply.effects[0] {
+        .Terminal { args, cwd } => assert args.len() == 3u64 && args[2] == "a b" && cwd == "~/x"
+        _ => assert false
+    }
+    assert reply.effects[1] is .Launch { app: "OpenCode" }
+
+    assert expect_decode_error("{\"effects\":[{\"type\":\"terminal\",\"args\":[]}]}").contains("starts with a program")
+    assert expect_decode_error("{\"effects\":[{\"type\":\"terminal\",\"args\":[\"-c\"]}]}").contains("must be a program")
+    assert expect_decode_error("{\"effects\":[{\"type\":\"terminal\",\"args\":[\"ssh\",\"a\\nid\"]}]}").contains("control character")
+    assert expect_decode_error("{\"effects\":[{\"type\":\"terminal\",\"args\":[\"ssh\"],\"cwd\":\"x\"}]}").contains("is not an absolute")
+    assert expect_decode_error("{\"effects\":[{\"type\":\"launch\",\"app\":\" \"}]}").contains("name of an app")
+}

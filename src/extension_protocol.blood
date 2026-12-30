@@ -22,6 +22,10 @@ pub enum ExtEffect {
     Push { view: Box<ExtViewData> }
     Pop
     Close
+    /// Runs a program in the user's terminal, in `cwd` or the home folder when that is "".
+    Terminal { args: Vec<str>, cwd: str }
+    /// Opens an installed app by its name.
+    Launch { app: str }
     /// Host-restricted effect honored only from the bundled Extension Store.
     SetExtensionEnabled { id: str, dir: str, on: bool }
 }
@@ -556,6 +560,28 @@ priv fn decode_effect(v: std.json.Value, path: str, depth: u64) -> ExtEffect fai
         let child = decode_view(view_v, view_path, depth + 1u64)?
         return .Push { view: std.Box.new(move child) }
     }
+    if typ == "terminal" {
+        let args_path = field_path(path, "args")
+        let .Some(args_v) = v.get_view("args") else { fail proto_error("${args_path} is missing") }
+        if !args_v.is_array() || args_v.len() == 0u64 { fail proto_error("${args_path} must be a list that starts with a program") }
+        let args: Vec<str> = []
+        for i in 0..args_v.len() {
+            let .Some(arg) = array_elem(args_v, i, args_path)?.as_str() else { fail proto_error("${args_path}[${i}] must be text") }
+            if has_control_char(arg) { fail proto_error("${args_path}[${i}] has a control character") }
+            args.push(arg)
+        }
+        if args[0].is_empty() || args[0].starts_with("-") { fail proto_error("${args_path}[0] must be a program") }
+        let cwd = if opt_non_null(v, "cwd") is .Some(_) { req_str(v, "cwd", path)? } else { "" }
+        if !cwd.is_empty() && !is_valid_local_path(cwd) {
+            fail proto_error("${field_path(path, "cwd")} \"${cwd}\" is not an absolute or ~ path")
+        }
+        return .Terminal { args, cwd }
+    }
+    if typ == "launch" {
+        let app = req_str(v, "app", path)?
+        if app.trim().is_empty() || has_control_char(app) { fail proto_error("${field_path(path, "app")} must be the name of an app") }
+        return .Launch { app }
+    }
     if typ == "pop" { return .Pop }
     if typ == "close" { return .Close }
     if typ == "set_extension_enabled" {
@@ -853,6 +879,18 @@ priv fn put_effects(mut w: std.json.Writer, effects: Vec<ExtEffect>) {
             }
             .Pop => w.field_str("type", "pop")
             .Close => w.field_str("type", "close")
+            .Terminal { args, cwd } => {
+                w.field_str("type", "terminal")
+                w.key("args")
+                w.begin_array()
+                for arg in args { w.str(arg) }
+                w.end_array()
+                w.field_str("cwd", cwd)
+            }
+            .Launch { app } => {
+                w.field_str("type", "launch")
+                w.field_str("app", app)
+            }
             .SetExtensionEnabled { id, dir, on } => {
                 w.field_str("type", "set_extension_enabled")
                 w.field_str("id", id)
