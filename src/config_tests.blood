@@ -372,3 +372,9 @@ test "config clipboard keys save with comments preserved" {
         assert reloaded.clipboard_ignored_apps[0] == "com.example.bank"
     }
 }
+
+test "config reads the terminal app and falls back when it is blank" {
+    assert Config.default().terminal == "Terminal"
+    assert Config.parse_toml("terminal = \" Ghostty \"\n").terminal == "Ghostty"
+    assert Config.parse_toml("terminal = \"\"\n").terminal == "Terminal"
+}

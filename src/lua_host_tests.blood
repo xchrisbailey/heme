@@ -17,6 +17,12 @@ class H(http.server.BaseHTTPRequestHandler):
             self.send_header('X-Redirect', 'yes')
             self.send_header('Content-Length', '0')
             self.end_headers()
+        elif self.path in ('/away', '/loop'):
+            self.send_response(302)
+            port = self.server.server_address[1]
+            self.send_header('Location', '/loop' if self.path == '/loop' else f'http://localhost:{port}/final')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
         elif self.path == '/final':
             data = b'final'
             self.send_response(200)
@@ -183,7 +189,7 @@ test "lua host initializes, runs every callback, and encodes empty arrays" {
         defer { tmp.close_quiet() }
         let dir = test_extension(tmp.path())
         let source = """
-assert(type(heme.settings) == "table" and heme.settings.token == "abc" and heme.data_dir == "/data/demo" and heme.cache_dir == "/cache/demo")
+assert(type(heme.settings) == "table" and heme.settings.token == "abc" and heme.version == "0.2.1" and heme.data_dir == "/data/demo" and heme.cache_dir == "/cache/demo")
 function open(command, query)
   return { view = { type = "list", placeholder = command, empty = query, items = {} }, effects = {} }
 end
@@ -978,5 +984,89 @@ end
             lua_e2e_expect_stopped(events)?
         }
         assert lua_e2e_wait_no_process(dir, 2_000u64)
+    }
+}
+
+priv fn test_header(name: str) -> HttpHeader {
+    HttpHeader { name: std.bytes.of_str(name), value: std.bytes.of_str("v") }
+}
+
+test "a redirect to another server drops credentials and turns a POST into a GET" {
+    let req = HttpRequest {
+        url: "https://a.com/x"
+        method: .Some("POST")
+        headers: [test_header("Authorization"), test_header("X-Api-Key"), test_header("Accept"), test_header("Content-Type")]
+        body: .Some(std.bytes.of_str("b"))
+        timeout_ns: 1u64
+    }
+    follow_redirect(mut req, 307i64, "https://A.com/y")
+    assert req.headers.len() == 4u64 && req.body is .Some(_)
+    follow_redirect(mut req, 302i64, "https://a.com/z")
+    assert req.headers.len() == 3u64 && req.body is .None && req.method is .None
+    follow_redirect(mut req, 302i64, "http://a.com/z")
+    assert req.headers.len() == 1u64 && header_name(req.headers[0]) == "accept"
+}
+
+test "lua host limits an extension that states its permissions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-lua-limits-")?
+        defer { tmp.close_quiet() }
+        let root = std.sys.Fs.resolve(tmp.path())?
+        let script = "${root}/server.py"
+        std.sys.write_text(script, HTTP_FIXTURE_PY)?
+        let (server, port) = start_http_fixture(script)?
+        defer { std.sys.IoChild.abort(move server) }
+        for folder in ["data", "cache", "notes"] { std.sys.Fs.make_dir_all("${root}/${folder}")? }
+        std.sys.write_text("${root}/secret", "SECRET")?
+        std.sys.write_text("${root}/notes/a", "NOTE")?
+        let dir = test_extension(root)
+        write_extension(dir, """
+local root, base = "${root}", "http://127.0.0.1:${port}"
+local function refused(value, err, words)
+  assert(value == nil and tostring(err):find(words, 1, true), tostring(err))
+end
+function open()
+  assert(heme.read_file(root .. "/notes/a") == "NOTE")
+  assert(heme.write_file(heme.data_dir .. "/x", "1") and heme.read_file(heme.data_dir .. "/x") == "1")
+  assert(#heme.list_dir(root .. "/notes") == 1)
+  local v, e = heme.read_file(root .. "/secret"); refused(v, e, "may not read")
+  v, e = heme.list_dir(root); refused(v, e, "may not read")
+  v, e = heme.write_file(root .. "/notes/a", "x"); refused(v, e, "may not write")
+  v, e = heme.write_file("main.lua", "x"); refused(v, e, "may not write")
+  v, e = heme.run { cmd = "/usr/bin/id" }; refused(v, e, "may not run")
+  v, e = heme.run { cmd = "sh" }; refused(v, e, "may not run")
+  assert(heme.env("HOME") ~= nil and heme.env("PATH") == nil)
+
+  local r = heme.run { cmd = "/bin/sh", args = { "-c", "cat; cat '" .. root .. "/notes/a'" }, stdin = "in:" }
+  assert(r and r.status == 0 and r.stdout == "in:NOTE", heme.json_encode(r or {}))
+  r = heme.run { cmd = "/bin/sh", args = { "-c", "cat '" .. root .. "/secret'" } }
+  assert(r and r.status ~= 0 and r.stdout == "", heme.json_encode(r or {}))
+
+  r = heme.http { url = base .. "/redirect" }
+  assert(r and r.status == 200 and r.body == "final", heme.json_encode(r or {}))
+  r = heme.http { url = base .. "/echo", method = "POST", headers = { ["X-Test"] = "h" }, body = "b" }
+  assert(r and r.status == 201 and r.body == "h|b", heme.json_encode(r or {}))
+  v, e = heme.http { url = base:gsub("127.0.0.1", "localhost") .. "/final" }; refused(v, e, "may not contact localhost")
+  v, e = heme.http { url = base .. "/away" }; refused(v, e, "may not contact localhost")
+  v, e = heme.http { url = base .. "/loop" }; refused(v, e, "too many redirects")
+  v, e = heme.http { url = base .. "/final", headers = { Host = "other" } }; refused(v, e, "Host header")
+  return { view = { type = "detail", markdown = "ok" } }
+end
+""")?
+        let manifest = std.sys.Fs.read_text("${dir}/extension.toml")?
+        std.sys.write_text("${dir}/extension.toml", "${manifest}\n[permissions]\nread = [\"${root}/notes\"]\nrun = [\"/bin/sh\"]\nhttp = [\"127.0.0.1\"]\n")?
+
+        let host = LuaHost.open(dir)?
+        let init = "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"params\":{\"api\":1,\"extension_id\":\"demo\",\"settings\":{},\"data_dir\":\"${root}/data\",\"cache_dir\":\"${root}/cache\"},\"id\":1}"
+        assert reply_raw(send(mut host, init), 1i64) == "{}"
+        let lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"open\",\"params\":{\"command\":\"c\",\"query\":\"q\"},\"id\":2}")
+        match decode_line(std.bytes.of_str(lines[0].clone()).view_of()) {
+            .RemoteError { message, .. } => {
+                std.r#test.fail_msg("limits test failed: ${message}")
+                return
+            }
+            _ => ()
+        }
+        assert detail_markdown(reply_raw(lines, 2i64))? == "ok"
     }
 }

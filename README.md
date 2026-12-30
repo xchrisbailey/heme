@@ -23,7 +23,7 @@ An extension is a folder in `~/.config/heme/extensions/` with an `extension.toml
 - **Built in:** Kill Process, Open Ports, Google Chrome, Homebrew, Visual Studio Code (and Cursor), GitHub, Apple Music, Atuin, Obsidian and System [ship with Heme](docs/extensions.md#built-in-extensions). Turn on the ones you want in **Settings → Extensions**.
 - **Get started:** [docs/extensions.md](docs/extensions.md) goes from an empty folder to a working command. The [protocol](docs/extensions/protocol.md) and the [Lua API](docs/extensions/lua.md) have their own pages.
 - **Examples:** [bookmarks in Lua](examples/lua-bookmarks), [GitHub search in TypeScript](examples/typescript-github) and [unit conversion in Blood](examples/blood-units).
-- **Trust:** an extension runs with your full access to files and apps. There is no sandbox, so a new one stays off until you turn it on in **Settings → Extensions**.
+- **Trust:** an extension that lists its [permissions](docs/extensions.md#permissions) can use only those. One without the list has your full access to files and apps. A new one stays off until you turn it on in **Settings → Extensions**.
 - **Cost:** each extension is a separate process that starts when you open one of its commands and stops after 5 idle minutes. A crash or hang shows an error and leaves Heme running.
 
 ## Requirements
@@ -148,6 +148,7 @@ clipboard_history = false   # off until you turn it on
 clipboard_max_items = 500   # unpinned items kept; 0 or less falls back to 500
 clipboard_max_days = 30     # unpinned expiry in days; 0 or less falls back to 30
 clipboard_ignored_apps = [] # bundle ids skipped when the app was in front for a copy
+terminal = "Terminal"       # app that opens when an extension runs something in a terminal
 ```
 
 Frecency data is persisted at `~/Library/Application Support/heme/frecency.json`. Clipboard history is stored at `~/Library/Application Support/heme/clipboard/` (folder `0700`, files `0600`, not encrypted) only after you turn it on.

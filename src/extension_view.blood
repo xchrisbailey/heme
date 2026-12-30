@@ -559,7 +559,7 @@ pub fn LauncherState.start_extension_command(
     let wire = spec.build(ident.command_id)
     state.ext_note = .None
     if view_kind is .NoView {
-        let _ = state.ext_action_tokens.insert(token)
+        let _ = state.ext_action_tokens.insert(token, ident.ext_id.clone())
         state.ext_noview_pending.push(ExtNoViewPending {
             token
             ext_id: ident.ext_id.clone()
@@ -935,7 +935,7 @@ priv fn LauncherState.apply_effects(
         match move effect {
             .Open { target } => {
                 if is_valid_open_target(target) {
-                    out.push(.OpenTarget { target })
+                    out.push(.OpenTarget { target, ext_id: ext_id.clone() })
                     if allow_hide {
                         hidden = state.hide_for_effect(0, hidden, mut out)
                     }
@@ -948,6 +948,14 @@ priv fn LauncherState.apply_effects(
                         hidden = state.hide_for_effect(0, hidden, mut out)
                     }
                 }
+            }
+            .Terminal { args, cwd } => {
+                out.push(.RunInTerminal { args, cwd, ext_id: ext_id.clone() })
+                if allow_hide { hidden = state.hide_for_effect(0, hidden, mut out) }
+            }
+            .Launch { app } => {
+                out.push(.LaunchNamedApp { app, ext_id: ext_id.clone() })
+                if allow_hide { hidden = state.hide_for_effect(0, hidden, mut out) }
             }
             .Copy { text } => {
                 out.push(.CopyText { text })
@@ -1124,8 +1132,8 @@ pub fn LauncherState.reduce_ext_replied(
         state.finish_panel_resize(before, mut out)
         return move out
     }
-    if state.ext_action_tokens.remove(token) {
-        state.apply_effects(reply_effects, .Detached, "", mut out)
+    if state.ext_action_tokens.remove(token) is .Some(owner) {
+        state.apply_effects(reply_effects, .Detached, owner, mut out)
         state.finish_panel_resize(before, mut out)
         return move out
     }
@@ -1140,7 +1148,7 @@ pub fn LauncherState.reduce_ext_failed(
     move log_tail: str,
 ) -> Vec<LauncherAction> {
     let before = compute_panel_height(state)
-    let was_action = state.ext_action_tokens.remove(token)
+    let was_action = state.ext_action_tokens.remove(token) is .Some(_)
     let view_ix = find_view_token(state, token)
     if view_ix is .Some(ix) && hidden_changed_form(state) {
         state.ext_views.views[ix].status = .Ready
@@ -1254,7 +1262,7 @@ priv fn LauncherState.launch_view_action(
             let spec = ExtRequestSpec.Action { action: action.id.clone(), item: item_id.clone() }
             let req = spec.build(command_id)
             state.ext_views.views[ix].begin_request(token, spec)
-            let _ = state.ext_action_tokens.insert(token)
+            let _ = state.ext_action_tokens.insert(token, ext_id.clone())
             [.SendExtRequest { token, ext_id, req }]
         }
     }
@@ -1403,7 +1411,7 @@ if state.ext_views.views[ix].body is .Some(.Form { .. }) && state.ext_views.view
     let is_action = spec.is_action()
     state.ext_views.views[ix].begin_request(token, spec)
     if is_action {
-        let _ = state.ext_action_tokens.insert(token)
+        let _ = state.ext_action_tokens.insert(token, ext_id.clone())
     }
     [.SendExtRequest { token, ext_id, req }]
 }
@@ -1429,7 +1437,7 @@ pub fn LauncherState.reduce_ext_retry(mut state: LauncherState) -> Vec<LauncherA
     next.req = spec
     next.show_spinner = false
     next.spinner_armed = false
-    let _ = state.ext_action_tokens.insert(token)
+    let _ = state.ext_action_tokens.insert(token, ext_id.clone())
     state.ext_noview_pending.push(move next)
     state.ext_note = .None
     let out: Vec<LauncherAction> = [.SendExtRequest { token, ext_id, req }]

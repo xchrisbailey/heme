@@ -4,6 +4,8 @@ pub const MIN_MAX_RESULTS: u64 = 4u64
 pub const MAX_MAX_RESULTS: u64 = 15u64
 pub const DEFAULT_MAX_RESULTS: u64 = 8u64
 
+pub const DEFAULT_TERMINAL: str = "Terminal"
+
 pub const DEFAULT_CLIPBOARD_MAX_ITEMS: u64 = 500u64
 pub const MAX_CLIPBOARD_MAX_ITEMS: u64 = 100000u64
 pub const DEFAULT_CLIPBOARD_MAX_DAYS: u64 = 30u64
@@ -65,6 +67,8 @@ pub struct Config {
     pub clipboard_max_items: u64
     pub clipboard_max_days: u64
     pub clipboard_ignored_apps: Vec<str>
+    /// The app that opens when an extension runs something in a terminal.
+    pub terminal: str
     pub extension_settings: Map<str, str>
     pub load_failed: bool
 }
@@ -83,6 +87,7 @@ pub fn Config.default() -> Config {
         clipboard_max_items: DEFAULT_CLIPBOARD_MAX_ITEMS
         clipboard_max_days: DEFAULT_CLIPBOARD_MAX_DAYS
         clipboard_ignored_apps: []
+        terminal: DEFAULT_TERMINAL
         extension_settings: Map.new()
         load_failed: false
     }
@@ -205,6 +210,9 @@ priv fn parse_toml_checked(text: str) -> Option<Config> {
         cfg.clipboard_max_days = clamp_clipboard_max_days(v)
     }
     cfg.clipboard_ignored_apps = extract_str_array(doc, "clipboard_ignored_apps")
+    if doc.get_str("terminal") is .Some(name) && !name.trim().is_empty() {
+        cfg.terminal = name.trim()
+    }
     if doc.get_table("extensions") is .Some(exts) {
         if exts is .Table { entries } {
             for entry in entries {

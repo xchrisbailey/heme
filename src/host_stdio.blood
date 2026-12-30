@@ -114,6 +114,7 @@ pub struct RpcErrorOut {
 }
 
 pub struct InitParams {
+    pub heme_version: str
     pub extension_id: str
     pub settings_json: str
     pub data_dir: str
@@ -166,10 +167,11 @@ pub fn init_params(params: Option<str>) -> InitParams fails { RpcErrorOut } {
         fail rpc_fail(jsonrpc.ERR_INVALID_PARAMS, "unsupported api ${api}; this Heme supports api = ${PROTOCOL_API}")
     }
     let extension_id = init_opt_str(root, "extension_id")? ?? ""
+    let heme_version = init_opt_str(root, "heme_version")? ?? ""
     let data_dir = init_opt_str(root, "data_dir")? ?? ""
     let cache_dir = init_opt_str(root, "cache_dir")? ?? ""
     let settings_json = init_opt_settings(root)?
-    InitParams { extension_id, settings_json, data_dir, cache_dir }
+    InitParams { heme_version, extension_id, settings_json, data_dir, cache_dir }
 }
 
 priv fn init_opt_str(root: std.json.Value, key: str) -> Option<str> fails { RpcErrorOut } {

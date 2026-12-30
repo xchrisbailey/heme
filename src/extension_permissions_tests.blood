@@ -1,0 +1,328 @@
+namespace heme
+
+priv fn perms_from(text: str) -> ExtPermissions fails { ManifestError } {
+    let manifest = parse_manifest("""
+api = 1
+id = "demo"
+name = "Demo"
+runtime = "lua"
+entry = "main.lua"
+
+[permissions]
+${text}
+
+[[commands]]
+id = "c"
+title = "C"
+""", "demo", "/ext/demo")?
+    let .Some(p) = manifest.permissions else { fail ManifestError { id: "demo", dir: "", message: "no permissions" } }
+    p
+}
+
+priv fn perms_problem(text: str) -> str {
+    let _ = perms_from(text) catch { ManifestError { message, .. } => return message }
+    ""
+}
+
+test "permissions reject unknown keys, vague paths and empty reasons" {
+    let p = perms_from("read = [\"~/notes\", \"$$env:XDG_DATA_HOME/x.db\", \"$$setting:folder\"]\nnetwork = true")?
+    assert p.read.len() == 3u64 && p.network && p.write.is_empty()
+    assert perms_problem("reed = []").contains("permissions.reed is not known")
+    assert perms_problem("read = \"~/x\"").contains("must be a list")
+    assert perms_problem("read = [\"notes\"]").contains("must start with")
+    assert perms_problem("read = [\"~/\"]").contains("too broad")
+    assert perms_problem("write = [\"~/a/../b\"]").contains("must not contain")
+    assert perms_problem("read = [\"~//\"]").contains("must not contain //")
+    assert perms_problem("run = [\"git\"]").contains("full path")
+    assert perms_problem("run = [\"/\"]").contains("full path")
+    assert perms_problem("run = [\"/etc/..\"]").contains("must not contain")
+    assert perms_problem("full_access = \" \"").contains("reason")
+}
+
+test "only an extension with a permissions table and no full access is limited" {
+    let base = parse_manifest("api = 1\nid = \"demo\"\nname = \"D\"\nruntime = \"lua\"\nentry = \"m.lua\"\n[[commands]]\nid = \"c\"\ntitle = \"C\"\n", "demo", "/ext/demo")?
+    assert base.limits() is .None
+    base.permissions = .Some(perms_from("")?)
+    assert base.limits() is .Some(_)
+    base.permissions = .Some(perms_from("full_access = \"controls Notes\"")?)
+    assert base.limits() is .None
+}
+
+test "request hosts reject addresses that curl could read differently" {
+    assert request_host("https://API.Example.com:8443/x?y") == "api.example.com"
+    assert request_host("http://a.com#@b.com") == "a.com"
+    assert request_host("https://a.com@b.com/") == ""
+    assert request_host("https://a.com:80@b.com/") == ""
+    assert request_host("https://a.com\\@b.com/") == ""
+    assert request_host("https://a%2ecom/") == ""
+    assert request_host("ftp://a.com/") == ""
+
+    let policy = ExtPolicy.unlimited()
+    policy.limited = true
+    policy.http = ["api.example.com", "*.github.com"]
+    assert policy.may_contact("https://api.example.com/")
+    assert policy.may_contact("https://raw.github.com/")
+    assert !policy.may_contact("https://github.com/")
+    assert !policy.may_contact("https://evilgithub.com/")
+    assert !policy.may_contact("https://api.example.com.evil.com/")
+}
+
+test "redirect targets resolve against the page that sent them" {
+    assert redirect_target("https://a.com/x/y?q", "https://b.com/") == "https://b.com/"
+    assert redirect_target("https://a.com/x/y?q", "//b.com/z") == "https://b.com/z"
+    assert redirect_target("https://a.com/x/y?q", "/z") == "https://a.com/z"
+    assert redirect_target("https://a.com/x/y?q=/", "z") == "https://a.com/x/z"
+    assert redirect_target("https://a.com", "z") == "https://a.com/z"
+    assert redirect_target("https://a.com/x?q", "?r") == "https://a.com/x?r"
+}
+
+priv struct Playground {
+    root: str
+    policy: ExtPolicy
+}
+
+/// A made-up home folder with a secret, an allowed notes folder, and links that lead out of it.
+priv fn playground(root: str, text: str) -> Playground needs { std.sys.Fs } fails { std.sys.IoError, ManifestError } {
+    let real = std.sys.Fs.resolve(root)?
+    for folder in ["notes", "data", "cache", "code", ".config/heme", "allowed-config"] {
+        std.sys.Fs.make_dir_all("${real}/${folder}")?
+    }
+    std.sys.write_text("${real}/secret", "SECRET")?
+    std.sys.write_text("${real}/notes/a", "NOTE")?
+    std.sys.Fs.symlink("${real}/secret", "${real}/notes/link")?
+    std.sys.Fs.symlink(real, "${real}/notes/up")?
+    let folders = PolicyFolders { code: "${real}/code", data: "${real}/data", cache: "${real}/cache" }
+    let vars: Vec<(str, str)> = [("HOME", real.clone()), ("PATH", "/usr/bin:/bin"), ("API_TOKEN", "t0ken"), ("NOTES", "${real}/notes")]
+    let policy = resolve_policy(.Some(perms_from(text)?), folders, "", "{\"folder\":\"~/notes\",\"many\":[\"~/notes\",\"~/data\"]}", vars)
+    Playground { root: real, policy }
+}
+
+test "file permissions follow links and dots before deciding" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-perm-files-")?
+        defer { tmp.close_quiet() }
+        let rules: Vec<str> = ["~/notes", "$$setting:folder", "$$setting:many", "$$env:NOTES"]
+        for i in 0..rules.len() {
+            let play = playground("${tmp.path()}/${i}", "read = [\"${rules[i]}\"]")?
+            let root = play.root.clone()
+            assert play.policy.readable("${root}/notes/a") is .Some(_)
+            assert play.policy.readable("${root}/notes/missing") is .Some(_)
+            assert play.policy.readable("${root}/data/x") is .Some(_)
+            assert play.policy.readable("${root}/secret") is .None
+            assert play.policy.readable("${root}/notes/../secret") is .None
+            assert play.policy.readable("${root}/notes/link") is .None
+            assert play.policy.readable("${root}/notes/up/secret") is .None
+            assert play.policy.readable("${root}/notes-2") is .None
+            assert play.policy.readable("notes/a") is .None
+            assert play.policy.writable("${root}/notes/a") is .None
+            assert play.policy.writable("${root}/cache/x") is .Some(_)
+        }
+    }
+}
+
+test "no permission lets an extension change Heme's own folders" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-perm-guard-")?
+        defer { tmp.close_quiet() }
+        let play = playground(tmp.path(), "write = [\"~/.config\", \"~/code\"]")?
+        let root = play.root.clone()
+        assert play.policy.writable("${root}/.config/other") is .Some(_)
+        assert play.policy.writable("${root}/.config/heme/config.toml") is .None
+        assert play.policy.writable("${root}/.config/HEME/config.toml") is .None
+        assert play.policy.writable("${root}/code/main.lua") is .None
+
+        assert !sandbox_ok(play.policy, "echo x > ${root}/.config/heme/config.toml")?
+        assert !sandbox_ok(play.policy, "mv ${root}/.config ${root}/allowed-config/moved")?
+        assert !sandbox_ok(play.policy, "echo x > ${root}/code/main.lua")?
+        assert sandbox_ok(play.policy, "echo x > ${root}/.config/other")?
+    }
+}
+
+/// What the script printed, or `.None` when it failed.
+priv fn sandbox_run(policy: ExtPolicy, script: str) -> Option<str> needs { std.sys.Process } fails { std.sys.IoError } {
+    let (program, args) = policy.sandboxed("/bin/sh", ["-c", script.clone()])
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    cmd.env = .Some(child_env(policy.vars, "/usr/bin:/bin"))
+    cmd.timeout_ns = 10_000_000_000u64
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { .. } => return .None
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+    .Some(out.stdout)
+}
+
+priv fn sandbox_ok(policy: ExtPolicy, script: str) -> bool needs { std.sys.Process } fails { std.sys.IoError } {
+    sandbox_run(policy, script)? is .Some(_)
+}
+
+test "sandboxed programs keep to the permissions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-perm-sbx-")?
+        defer { tmp.close_quiet() }
+        let play = playground("${tmp.path()}/with \"quotes\"", "read = [\"~/notes\"]")?
+        let policy = play.policy.clone()
+        // The programs below find the folder through HOME, so its quotes need no escaping here.
+        assert sandbox_run(policy, "cat \"$$HOME/notes/a\"")? == .Some("NOTE")
+        assert sandbox_ok(policy, "echo x > \"$$HOME/data/x\" && echo x > \"$$TMPDIR/x\" && date > /dev/null")?
+        assert sandbox_ok(policy, "test -z \"$$API_TOKEN\"")?
+        for script in [
+            "cat \"$$HOME/secret\"",
+            "cat \"$$HOME/notes/link\"",
+            "echo x > \"$$HOME/notes/a\"",
+            "echo x > \"$$HOME/new\"",
+            "ln -s \"$$HOME/secret\" \"$$HOME/data/s\"",
+            "ln \"$$HOME/secret\" \"$$HOME/data/h\"",
+            "mv \"$$HOME/secret\" \"$$HOME/data/m\"",
+            "/usr/bin/nc -z -w 2 127.0.0.1 22 || /usr/bin/nc -z -w 2 1.1.1.1 443",
+            "/usr/bin/open -g /System/Applications/Calculator.app",
+            "/usr/bin/osascript -e 'tell application \"Finder\" to get name of startup disk'",
+            "/bin/launchctl submit -l heme-test -- /usr/bin/true",
+        ] {
+            if sandbox_ok(policy, script)? { std.r#test.fail_msg("the sandbox allowed: ${script}") }
+        }
+    }
+}
+
+test "a limited extension cannot have Heme open something that runs" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-perm-open-")?
+        defer { tmp.close_quiet() }
+        let play = playground(tmp.path(), "launch = [\"obsidian:\"]")?
+        let root = play.root.clone()
+        for file in ["data/x.command", "data/x.webloc", "data/x.html", "data/noext", "data/run.pdf", "data/x.pdf", "notes/x.command", "notes/run", "notes/code.ts"] {
+            std.sys.write_text("${root}/${file}", "x")?
+        }
+        for folder in ["data/Fake/Contents", "data/x.app", "data/plain", "notes/Tool.app"] { std.sys.Fs.make_dir_all("${root}/${folder}")? }
+        for file in ["data/run.pdf", "notes/run"] {
+            let chmod = std.sys.command("/bin/chmod")
+            chmod.args = ["+x", "${root}/${file}"]
+            let _ = std.sys.Process.run(chmod)?
+        }
+        for target in [
+            "https://example.com", "mailto:a@b.c", "obsidian://open?vault=x",
+            "${root}/data/x.pdf", "${root}/data/plain", "${root}/notes/code.ts", "${root}/secret", "~/notes",
+        ] {
+            try {
+                let _ = play.policy.openable(target)?
+            } catch {
+                OpenRefused { message } => std.r#test.fail_msg("refused ${target}: ${message}")
+            }
+        }
+        for target in [
+            "shortcuts://run-shortcut?name=x", "file:///System/Applications/Calculator.app", "ssh://host",
+            "${root}/data/x.command", "${root}/data/x.webloc", "${root}/data/x.html", "${root}/data/noext", "${root}/data/run.pdf",
+            "${root}/data/Fake", "${root}/data/x.app", "${root}/notes/x.command", "${root}/notes/run", "${root}/notes/Tool.app",
+            "~/data/x.command", "${root}/missing",
+        ] {
+            let opened = try {
+                let _ = play.policy.openable(target)?
+                true
+            } catch { OpenRefused { .. } => false }
+            if opened { std.r#test.fail_msg("allowed ${target}") }
+        }
+        assert ExtPolicy.unlimited().openable("${root}/data/x.command")? == "${root}/data/x.command"
+    }
+}
+
+test "a terminal script passes every value through unchanged and removes itself" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-term-")?
+        defer { tmp.close_quiet() }
+        let folder = "${tmp.path()}/it's"
+        std.sys.Fs.make_dir_all(folder)?
+        let args: Vec<str> = ["/usr/bin/printf", "<%s>", "a'b", "$$(id)", "`id`", "\\", "c d", ""]
+        let path = write_terminal_script(tmp.path(), terminal_script(args, folder, "/usr/bin:/bin"))?
+        assert (std.sys.Fs.stat(path)?.mode & 0o777u16) == 0o700u16
+        let cmd = std.sys.command(path)
+        cmd.env = .Some(["TERM=dumb"])
+        let out = std.sys.Process.run(cmd)?
+        assert out.stdout.ends_with("<a'b><$$(id)><`id`><\\><c d><>")
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "network access covers other computers but not sockets on this Mac" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-net-")?
+        defer { tmp.close_quiet() }
+        let script = "${tmp.path()}/server.py"
+        std.sys.write_text(script, HTTP_FIXTURE_PY)?
+        let (server, port) = start_http_fixture(script)?
+        defer { std.sys.IoChild.abort(move server) }
+        let web = "/usr/bin/curl -sf http://127.0.0.1:${port}/final"
+        assert !sandbox_ok(playground("${tmp.path()}/off", "")?.policy, web)?
+        let policy = playground("${tmp.path()}/on", "network = true")?.policy
+        assert sandbox_run(policy, web)? == .Some("final")
+
+        // macOS limits how long a socket's path can be, so both ends use a relative one.
+        let folder = policy.own[0].clone()
+        let listen = "${tmp.path()}/listen.py"
+        std.sys.write_text(listen, """
+import os, socket
+os.chdir("${folder}")
+s = socket.socket(socket.AF_UNIX)
+s.bind("s")
+s.listen(5)
+print(1, flush=True)
+while True: s.accept()[0].close()
+""")?
+        let (listener, _) = start_http_fixture(listen)?
+        defer { std.sys.IoChild.abort(move listener) }
+        let connect = "cd '${folder}' && echo x | /usr/bin/nc -w 1 -U s"
+        assert !sandbox_ok(policy, connect)?
+        assert sandbox_ok(ExtPolicy.unlimited(), connect)?
+    }
+}
+
+test "listing a folder as a program, or all of home, opens nothing up" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-perm-broad-")?
+        defer { tmp.close_quiet() }
+        let real = std.sys.Fs.resolve(tmp.path())?
+        let as_program = playground(real, "run = [\"/bin/sh\", \"${real}\"]")?.policy
+        assert !sandbox_ok(as_program, "cat '${real}/secret'")?
+        for rule in ["$$env:HOME", "${real}"] {
+            let home_rule = resolve_policy(
+                .Some(perms_from("read = [\"${rule}\"]\nwrite = [\"${rule}\"]")?),
+                PolicyFolders { code: "${real}/code", data: "${real}/data", cache: "${real}/cache" },
+                "", "{}", [("HOME", real.clone())],
+            )
+            assert home_rule.readable("${real}/secret") is .None
+            assert home_rule.writable("${real}/new") is .None
+            assert !sandbox_ok(home_rule, "cat '${real}/secret'")?
+        }
+    }
+}
+
+test "another spelling of a folder's name gets the same answer" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-perm-case-")?
+        defer { tmp.close_quiet() }
+        let play = playground(tmp.path(), "write = [\"~/notes\"]")?
+        let root = play.root.clone()
+        std.sys.write_text("${root}/notes/x.html", "x")?
+        // On a case-sensitive disk the other spelling does not exist.
+        if !std.sys.Fs.exists("${root}/NOTES/x.html")? { return }
+        assert play.policy.readable("${root}/NOTES/a") is .Some(_)
+        assert play.policy.writable("${root}/NOTES/new") is .Some(_)
+        let opened = try {
+            let _ = play.policy.openable("${root}/NOTES/x.html")?
+            true
+        } catch { OpenRefused { .. } => false }
+        assert !opened
+    }
+}
+
+test "a path rule does not hand over its variable or neighbouring files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-perm-near-")?
+        defer { tmp.close_quiet() }
+        let root = std.sys.Fs.resolve(tmp.path())?
+        for file in ["notes-wal", "one.db", "one.db-wal"] { std.sys.write_text("${root}/${file}", "x")? }
+        let policy = playground(root, "read = [\"$$env:NOTES\", \"~/one.db\"]")?.policy
+        assert sandbox_ok(policy, "cat '${root}/notes/a' '${root}/one.db' '${root}/one.db-wal'")?
+        assert !sandbox_ok(policy, "cat '${root}/notes-wal'")?
+        assert !sandbox_ok(policy, "test -n \"$$NOTES\"")?
+    }
+}

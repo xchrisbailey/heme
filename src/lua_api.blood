@@ -93,6 +93,7 @@ priv fn child_failure(message: str, timed_out: bool) -> ChildRun {
 priv fn run_child_process(
     program: str,
     args: Vec<str>,
+    env: Option<Vec<str>>,
     stdin_data: [u8],
     timeout_ns: u64,
 ) -> ChildRun needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
@@ -101,6 +102,7 @@ priv fn run_child_process(
         cmd.args.push(arg.clone())
     }
     cmd.timeout_ns = timeout_ns
+    cmd.env = env.clone()
     let opts = std.sys.SpawnOptions.piped()
     let start_ns = std.sys.Clock.now()
     let child = try {
@@ -337,11 +339,27 @@ priv fn failure_pair(message: str) -> Vec<lua.Value> {
     [.Nil, .Str(std.bytes.of_str(message))]
 }
 
-priv fn host_run(args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { lua.Error } {
+priv fn denied(action: str, what: str, key: str) -> Vec<lua.Value> {
+    failure_pair("this extension may not ${action} ${what}; its extension.toml does not list it under permissions.${key}")
+}
+
+priv fn host_run(policy: ExtPolicy, args: [lua.Value]) -> Vec<lua.Value> needs {
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+} fails { lua.Error } {
     let req = parse_run_request(args) catch {
         HostArgError { message } => fail lua.Error.host(message)
     }
-    let run = run_child_process(req.cmd, req.args, req.stdin.view_of(), req.timeout_ns)
+    if !policy.may_run(req.cmd) { return denied("run", req.cmd, "run") }
+    let env: Option<Vec<str>> = .None
+    if policy.limited {
+        let entries: Vec<str> = []
+        for pair in policy.vars { entries.push("${pair.0}=${pair.1}") }
+        env = .Some(entries)
+    }
+    let (program, program_args) = policy.sandboxed(req.cmd, req.args)
+    let run = run_child_process(program, program_args, env, req.stdin.view_of(), req.timeout_ns)
     if !run.ok {
         return failure_pair(run.error)
     }
@@ -481,9 +499,10 @@ priv fn push_curl_line(mut cfg: std.bytes.Bytes, name: str, value: [u8]) fails {
     cfg.push_byte(10u8)
 }
 
-priv fn build_curl_config(req: HttpRequest, header_path: str) -> Vec<u8> fails { HostArgError } {
+priv fn build_curl_config(req: HttpRequest, header_path: str, follow: bool) -> Vec<u8> fails { HostArgError } {
     let cfg = std.bytes.Bytes.with_capacity(512u64)
-    cfg.push_str("silent\nshow-error\nlocation\ngloboff\nmax-redirs = \"5\"\nproto = \"=http,https\"\nproto-redir = \"=http,https\"\n")
+    cfg.push_str("silent\nshow-error\ngloboff\nproto = \"=http,https\"\nproto-redir = \"=http,https\"\n")
+    if follow { cfg.push_str("location\nmax-redirs = \"${HTTP_MAX_REDIRECTS}\"\n") }
     let url_bytes = std.bytes.of_str(req.url)
     push_curl_line(mut cfg, "url", url_bytes.view_of())?
     if req.method is .Some(m) {
@@ -575,7 +594,131 @@ priv fn parse_response_headers(text: str) -> HttpMeta fails { HostArgError } {
     HttpMeta { status, headers }
 }
 
-priv fn host_http(args: [lua.Value]) -> Vec<lua.Value> needs {
+priv struct HttpAnswer {
+    meta: HttpMeta
+    body: Vec<u8>
+}
+
+priv struct HttpFailure {
+    message: str
+}
+
+priv fn http_failure(message: str) -> HttpFailure {
+    HttpFailure { message: message.clone() }
+}
+
+/// Runs curl once. With `follow`, curl goes through redirects by itself.
+priv fn curl_once(req: HttpRequest, follow: bool, timeout_ns: u64) -> HttpAnswer needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+} fails { HttpFailure, HostArgError } {
+    let temp = std.fs_ops.TempFile.create("heme-http-") catch {
+        std.sys.IoError { .. } => fail http_failure("could not create a temporary file for response headers")
+    }
+    let header_path = std.fs_ops.TempFile.path(temp)
+    std.fs_ops.TempFile.close(move temp) catch {
+        std.sys.IoError { .. } => fail http_failure("could not create a temporary file for response headers")
+    }
+    defer {
+        try {
+            std.sys.Fs.remove(header_path)?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("heme: could not remove HTTP response header file")
+        }
+    }
+    let config = build_curl_config(req, header_path, follow)?
+    let curl_args: Vec<str> = ["-q", "--config", "-"]
+    let run = run_child_process("/usr/bin/curl", curl_args, .None, config.view_of(), timeout_ns)
+    if run.timed_out { fail http_failure("request timed out") }
+    if !run.ok { fail http_failure(run.error) }
+    if run.status != 0i64 {
+        let err_text = std.text.from_utf8_lossy(run.stderr.view_of()).trim()
+        fail http_failure(if err_text.is_empty() { "curl failed with status ${run.status}" } else { err_text })
+    }
+    let header_bytes = std.sys.Fs.read_regular_bounded(header_path, 1_048_576u64) catch {
+        std.sys.IoError { .. } => fail http_failure("could not read response headers")
+    }
+    let meta = parse_response_headers(std.text.from_utf8_lossy(header_bytes.view_of())) catch {
+        HostArgError { message } => fail http_failure(message)
+    }
+    HttpAnswer { meta, body: std.bytes.Bytes.into_vec(move run.stdout) }
+}
+
+priv fn header_value(meta: HttpMeta, name: str) -> str {
+    for pair in meta.headers {
+        if pair.0 == name { return pair.1.clone() }
+    }
+    ""
+}
+
+priv fn header_name(header: HttpHeader) -> str {
+    ascii_lower_str(std.text.from_utf8_lossy(header.name.view_of()))
+}
+
+/// The scheme, host and port of a URL that `request_host` accepted.
+priv fn request_origin(url: str) -> str {
+    let end = (url.find("://") catch { std.NotFound { .. } => return "" }) + 3u64
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end += 1u64 }
+    ascii_lower_str(url[0..end].clone())
+}
+
+/// Changes the request the way browsers do when a server redirects it.
+priv fn follow_redirect(mut req: HttpRequest, status: i64, target: str) {
+    let method = ascii_lower_str(req.method ?? if req.body is .Some(_) { "post" } else { "get" })
+    let becomes_get = method != "get" && method != "head" && (status == 303i64 || (method == "post" && status < 303i64))
+    if becomes_get {
+        req.method = .None
+        req.body = .None
+    }
+    let same_origin = request_origin(req.url) == request_origin(target)
+    let kept: Vec<HttpHeader> = []
+    for header in req.headers {
+        let name = header_name(header)
+        if becomes_get && name.starts_with("content-") { continue }
+        // Another server must not see credentials meant for the first one, and any header can hold
+        // one, so only headers known to be harmless are sent on.
+        if !same_origin && name != "accept" && name != "user-agent" { continue }
+        kept.push(HttpHeader { name: header.name.clone(), value: header.value.clone() })
+    }
+    req.headers = kept
+    req.url = target.clone()
+}
+
+/// Checks every address before contacting it, including the ones a server redirects to.
+priv fn limited_http(policy: ExtPolicy, move req: HttpRequest) -> HttpAnswer needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+} fails { HttpFailure, HostArgError } {
+    for header in req.headers {
+        if header_name(header) == "host" { fail http_failure("this extension may not set the Host header") }
+    }
+    let request = req
+    let start_ns = std.sys.Clock.now()
+    for _ in 0..HTTP_MAX_REDIRECTS + 1u64 {
+        if !policy.may_contact(request.url) {
+            let host = request_host(request.url)
+            let shown = if host.is_empty() { request.url.clone() } else { host }
+            fail http_failure("this extension may not contact ${shown}; its extension.toml does not list it under permissions.http")
+        }
+        let spent = std.sys.Clock.now() - start_ns
+        if spent >= request.timeout_ns { fail http_failure("request timed out") }
+        let answer = curl_once(request, false, request.timeout_ns - spent)?
+        let status = answer.meta.status
+        let location = header_value(answer.meta, "location")
+        let redirected = status == 301i64 || status == 302i64 || status == 303i64 || status == 307i64 || status == 308i64
+        if !redirected || location.is_empty() { return answer }
+        follow_redirect(mut request, status, redirect_target(request.url, location))
+    }
+    fail http_failure("too many redirects")
+}
+
+priv fn host_http(policy: ExtPolicy, args: [lua.Value]) -> Vec<lua.Value> needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
@@ -585,63 +728,23 @@ priv fn host_http(args: [lua.Value]) -> Vec<lua.Value> needs {
     let req = parse_http_request(args) catch {
         HostArgError { message } => fail lua.Error.host(message)
     }
-    let temp = try {
-        std.fs_ops.TempFile.create("heme-http-")?
+    let answer = try {
+        if policy.limited { limited_http(policy, move req)? } else { curl_once(req, true, req.timeout_ns)? }
     } catch {
-        std.sys.IoError { .. } => return failure_pair("could not create a temporary file for response headers")
-    }
-    let header_path = std.fs_ops.TempFile.path(temp)
-    try {
-        std.fs_ops.TempFile.close(move temp)?
-    } catch {
-        std.sys.IoError { .. } => return failure_pair("could not create a temporary file for response headers")
-    }
-    defer {
-        try {
-            std.sys.Fs.remove(header_path)?
-        } catch {
-            std.sys.IoError { .. } => std.sys.Stdio.eprintln("heme: could not remove HTTP response header file")
-        }
-    }
-    let config = build_curl_config(req, header_path) catch {
+        HttpFailure { message } => return failure_pair(message)
         HostArgError { message } => fail lua.Error.host(message)
     }
-    let curl_args: Vec<str> = ["-q", "--config", "-"]
-    let run = run_child_process("/usr/bin/curl", curl_args, config.view_of(), req.timeout_ns)
-    if run.timed_out {
-        return failure_pair("request timed out")
-    }
-    if !run.ok {
-        return failure_pair(run.error)
-    }
-    if run.status != 0i64 {
-        let err_text = std.text.from_utf8_lossy(run.stderr.view_of()).trim()
-        if err_text.is_empty() {
-            return failure_pair("curl failed with status ${run.status}")
-        }
-        return failure_pair(err_text)
-    }
-    let header_bytes = try {
-        std.sys.Fs.read_regular_bounded(header_path, 1_048_576u64)?
-    } catch {
-        std.sys.IoError { .. } => return failure_pair("could not read response headers")
-    }
-    let header_text = std.text.from_utf8_lossy(header_bytes.view_of())
-    let meta = parse_response_headers(header_text) catch {
-        HostArgError { message } => return failure_pair(message)
-    }
     let header_entries: Vec<lua.Entry> = []
-    for pair in meta.headers {
+    for pair in answer.meta.headers {
         header_entries.push(lua.Entry {
             key: .Str(std.bytes.of_str(pair.0))
             value: .Str(std.bytes.of_str(pair.1))
         })
     }
-    let body_bytes = std.bytes.Bytes.into_vec(move run.stdout)
     let entries: Vec<lua.Entry> = [
-        lua.Entry { key: lua.Value.from_str("status"), value: .Num(meta.status.to_f64()) },
+        lua.Entry { key: lua.Value.from_str("status"), value: .Num(answer.meta.status.to_f64()) },
         lua.Entry { key: lua.Value.from_str("headers"), value: .Table(move header_entries) },
-        lua.Entry { key: lua.Value.from_str("body"), value: .Str(body_bytes) },
+        lua.Entry { key: lua.Value.from_str("body"), value: .Str(answer.body) },
     ]
     [.Table(move entries)]
 }
@@ -656,22 +759,23 @@ priv fn require_str_arg(args: [lua.Value], index: u64, what: str) -> str fails {
     }
 }
 
-priv fn host_read_file(args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Fs } fails { lua.Error } {
-    let path = require_str_arg(args, 0u64, "heme.read_file")?
+priv fn host_read_file(policy: ExtPolicy, args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Fs } fails { lua.Error } {
+    let asked = require_str_arg(args, 0u64, "heme.read_file")?
+    let .Some(path) = policy.readable(asked) else { return denied("read", asked, "read") }
     let bytes = try {
         std.sys.Fs.read_regular_bounded(path, LUA_MAX_FILE_BYTES)?
     } catch {
-        std.sys.IoError { .. } => return failure_pair("could not read ${path}")
+        std.sys.IoError { .. } => return failure_pair("could not read ${asked}")
     }
     let content = std.bytes.Bytes.into_vec(move bytes)
     [.Str(content)]
 }
 
-priv fn host_write_file(args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Fs } fails { lua.Error } {
+priv fn host_write_file(policy: ExtPolicy, args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Fs } fails { lua.Error } {
     if args.len() < 2u64 {
         fail lua.Error.host("heme.write_file expects a path and contents")
     }
-    let path = match lua.Value.to_str(args[0]) {
+    let asked = match lua.Value.to_str(args[0]) {
         .Some(s) => s
         .None => fail lua.Error.host("heme.write_file expects a path string")
     }
@@ -679,10 +783,11 @@ priv fn host_write_file(args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Fs 
         .Some(bs) => bytes_clone(bs)
         .None => fail lua.Error.host("heme.write_file expects a contents string")
     }
+    let .Some(path) = policy.writable(asked) else { return denied("write", asked, "write") }
     try {
         std.sys.Fs.write_atomic(path, content.view_of())?
     } catch {
-        std.sys.IoError { .. } => return failure_pair("could not write ${path}")
+        std.sys.IoError { .. } => return failure_pair("could not write ${asked}")
     }
     [.Bool(true)]
 }
@@ -696,12 +801,13 @@ priv fn file_kind_name(kind: std.sys.FileKind) -> str {
     }
 }
 
-priv fn host_list_dir(args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Fs } fails { lua.Error } {
-    let path = require_str_arg(args, 0u64, "heme.list_dir")?
+priv fn host_list_dir(policy: ExtPolicy, args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Fs } fails { lua.Error } {
+    let asked = require_str_arg(args, 0u64, "heme.list_dir")?
+    let .Some(path) = policy.readable(asked) else { return denied("read", asked, "read") }
     let entries = try {
         std.sys.Fs.list(path)?
     } catch {
-        std.sys.IoError { .. } => return failure_pair("could not list ${path}")
+        std.sys.IoError { .. } => return failure_pair("could not list ${asked}")
     }
     entries.sort_by { a, b => compare_str_asc(a.name, b.name) }
     let items: Vec<lua.Entry> = []
@@ -745,8 +851,12 @@ priv fn host_json_decode(args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error 
     [value]
 }
 
-priv fn host_env(args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Env } fails { lua.Error } {
+priv fn host_env(policy: ExtPolicy, args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Env, std.sys.Stdio } fails { lua.Error } {
     let name = require_str_arg(args, 0u64, "heme.env")?
+    if !policy.may_read_env(name) {
+        std.sys.Stdio.eprintln("heme: ${name} is not listed under permissions.env")
+        return [.Nil]
+    }
     match std.sys.Env.var(name) {
         .Some(value) => [.Str(std.bytes.of_str(value))]
         .None => [.Nil]
@@ -771,7 +881,7 @@ priv fn host_log(args: [lua.Value]) -> Vec<lua.Value> needs { std.sys.Stdio } {
     []
 }
 
-pub layer LuaCallHost(): lua.Host needs {
+pub layer LuaCallHost(move policy: ExtPolicy): lua.Host needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Stdio,
@@ -779,14 +889,14 @@ pub layer LuaCallHost(): lua.Host needs {
     std.sys.Clock,
 } {
     fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
-        if name == "__heme_run" { return host_run(args)? }
-        if name == "__heme_http" { return host_http(args)? }
-        if name == "__heme_read_file" { return host_read_file(args)? }
-        if name == "__heme_write_file" { return host_write_file(args)? }
-        if name == "__heme_list_dir" { return host_list_dir(args)? }
+        if name == "__heme_run" { return host_run(policy, args)? }
+        if name == "__heme_http" { return host_http(policy, args)? }
+        if name == "__heme_read_file" { return host_read_file(policy, args)? }
+        if name == "__heme_write_file" { return host_write_file(policy, args)? }
+        if name == "__heme_list_dir" { return host_list_dir(policy, args)? }
         if name == "__heme_json_encode" { return host_json_encode(args)? }
         if name == "__heme_json_decode" { return host_json_decode(args)? }
-        if name == "__heme_env" { return host_env(args)? }
+        if name == "__heme_env" { return host_env(policy, args)? }
         if name == "__heme_now" { return host_now() }
         if name == "__heme_log" { return host_log(args) }
         fail lua.Error.host("unknown Lua host function '${name}'")

@@ -3,7 +3,7 @@ namespace heme
 pub const LUA_MAX_STEPS: u64 = 50_000_000u64
 pub const LUA_MAX_MEMORY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 
-pub const LUA_HOST_NAMES: [str; 13] = [
+pub const LUA_HOST_NAMES: [str; 14] = [
     "run",
     "http",
     "read_file",
@@ -17,6 +17,7 @@ pub const LUA_HOST_NAMES: [str; 13] = [
     "settings",
     "data_dir",
     "cache_dir",
+    "version",
 ]
 
 priv fn lua_prelude_source() -> str {
@@ -59,6 +60,8 @@ pub struct LuaHost {
     pub data_dir: str
     pub cache_dir: str
     pub should_exit: bool
+    pub limits: Option<ExtPermissions>
+    pub policy: ExtPolicy
 }
 
 priv fn dir_leaf(dir: str) -> str {
@@ -102,6 +105,8 @@ pub fn LuaHost.open(dir: str) -> LuaHost needs { std.sys.Fs } fails { ManifestEr
         data_dir: ""
         cache_dir: ""
         should_exit: false
+        limits: manifest.limits()
+        policy: ExtPolicy.unlimited()
     }
 }
 
@@ -218,6 +223,8 @@ priv fn LuaHost.handle_initialize(mut host: LuaHost, id: jsonrpc.Id, params: Opt
     host.settings_json = parsed.settings_json
     host.data_dir = parsed.data_dir
     host.cache_dir = parsed.cache_dir
+    let folders = PolicyFolders { code: host.dir.clone(), data: host.data_dir.clone(), cache: host.cache_dir.clone() }
+    host.policy = resolve_policy(host.limits, folders, "", host.settings_json, std.sys.Env.vars())
 
     let key = try {
         std.crypto.SipKey.random()?
@@ -257,6 +264,11 @@ priv fn LuaHost.handle_initialize(mut host: LuaHost, id: jsonrpc.Id, params: Opt
     } catch {
         lua.Error { message, .. } => return encode_error_line(id, jsonrpc.ERR_INTERNAL_ERROR, "${host.entry}: ${message}")
     }
+    try {
+        vm.set_global("__heme_version", .Str(std.bytes.of_str(parsed.heme_version)))?
+    } catch {
+        lua.Error { message, .. } => return encode_error_line(id, jsonrpc.ERR_INTERNAL_ERROR, "${host.entry}: ${message}")
+    }
     let prelude = lua_prelude_source()
     let prelude_bytes = std.bytes.of_str(prelude)
     let _prelude_value = try {
@@ -272,7 +284,7 @@ priv fn LuaHost.handle_initialize(mut host: LuaHost, id: jsonrpc.Id, params: Opt
     } catch {
         std.sys.IoError { .. } => return encode_error_line(id, jsonrpc.ERR_INTERNAL_ERROR, "${host.entry}: could not read the entry file")
     }
-    let load_outcome: Result<lua.Value, lua.Error> = provide { LuaCallHost() } {
+    let load_outcome: Result<lua.Value, lua.Error> = provide { LuaCallHost(host.policy.clone()) } {
         try { vm.eval_with_host(source.view_of())? }
     }
     let _ = vm.take_output()
@@ -377,7 +389,7 @@ priv fn LuaHost.run_callback(mut host: LuaHost, method: str, params: Option<str>
         host.vm = .Some(vm)
         fail rpc_fail(jsonrpc.ERR_INTERNAL_ERROR, "${entry} does not define ${signature}")
     }
-    let outcome: Result<lua.Value, lua.Error> = provide { LuaCallHost() } {
+    let outcome: Result<lua.Value, lua.Error> = provide { LuaCallHost(host.policy.clone()) } {
         try { vm.call_with_host(fn_name, args.view_of())? }
     }
     let _ = vm.take_output()

@@ -128,6 +128,52 @@ priv fn report_action_error(
     }
 }
 
+priv fn action_policy(host: ExtensionHost, ext_id: str) -> ExtPolicy needs { std.sys.Env, std.sys.Fs } fails { OpenRefused } {
+    match host.policy_for(ext_id) {
+        .Some(policy) => policy
+        .None => fail OpenRefused { message: "is switched off" }
+    }
+}
+
+priv fn launch_named_app(app: LauncherApp, host: ExtensionHost, name: str, ext_id: str) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    MacPlatform,
+} fails { OpenRefused } {
+    let policy = action_policy(host, ext_id)?
+    if policy.limited && !policy.launch.contains(name) {
+        fail OpenRefused { message: "may not open ${name}; its extension.toml does not list it under permissions.launch" }
+    }
+    let .Some((path, bundle_id)) = app.index.find_app(name) else {
+        fail OpenRefused { message: "could not open ${name}: no app with that name is installed" }
+    }
+    let _ = MacPlatform.launch_or_focus(path, bundle_id)
+}
+
+priv fn run_in_terminal(app: LauncherApp, host: ExtensionHost, args: Vec<str>, cwd: str, ext_id: str) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    MacPlatform,
+} fails { OpenRefused } {
+    let policy = action_policy(host, ext_id)?
+    if policy.limited && !policy.terminal.contains(args[0]) {
+        fail OpenRefused { message: "may not run ${args[0]} in a terminal; its extension.toml does not list it under permissions.terminal" }
+    }
+    let terminal = app.state.config.terminal
+    let .Some((app_path, bundle_id)) = app.index.find_app(terminal) else {
+        fail OpenRefused { message: "needs a terminal, but ${terminal} is not installed; change terminal in config.toml" }
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let folder = if cwd.is_empty() { home.clone() } else if cwd.starts_with("~") { "${home}${cwd[1..cwd.len()]}" } else { cwd.clone() }
+    let script = write_terminal_script(home, terminal_script(args, folder, host.shell_path())) catch {
+        std.sys.IoError { .. } => fail OpenRefused { message: "could not prepare the terminal command" }
+    }
+    if !MacPlatform.open_with(app_path, script, terminal_opens_scripts(bundle_id)) {
+        fail OpenRefused { message: "could not open ${terminal}" }
+    }
+}
+
 pub fn execute_extension_action(
     move act: LauncherAction,
     mut app: LauncherApp,
@@ -203,11 +249,33 @@ pub fn execute_extension_action(
             }
             .None
         }
-        .OpenTarget { target } => {
-            if !is_valid_open_target(target) {
-                report_action_error(mut app, mut sh, mut w, mut host, "Cannot open ${target}: not a URL or absolute path", "")
-            } else if !MacPlatform.open_target(target) {
-                report_action_error(mut app, mut sh, mut w, mut host, "Could not open ${target}", "")
+        .OpenTarget { target, ext_id } => {
+            let problem = if !is_valid_open_target(target) {
+                "Cannot open ${target}: not a URL or absolute path"
+            } else {
+                try {
+                    let allowed = if ext_id.is_empty() { target.clone() } else { action_policy(host, ext_id)?.openable(target)? }
+                    if MacPlatform.open_target(allowed) { "" } else { "Could not open ${target}" }
+                } catch {
+                    OpenRefused { message } => "'${ext_id}' ${message}"
+                }
+            }
+            if !problem.is_empty() { report_action_error(mut app, mut sh, mut w, mut host, problem, ext_id) }
+            .None
+        }
+        .RunInTerminal { args, cwd, ext_id } => {
+            try {
+                run_in_terminal(app, host, args, cwd, ext_id)?
+            } catch {
+                OpenRefused { message } => report_action_error(mut app, mut sh, mut w, mut host, "'${ext_id}' ${message}", ext_id)
+            }
+            .None
+        }
+        .LaunchNamedApp { app: name, ext_id } => {
+            try {
+                launch_named_app(app, host, name, ext_id)?
+            } catch {
+                OpenRefused { message } => report_action_error(mut app, mut sh, mut w, mut host, "'${ext_id}' ${message}", ext_id)
             }
             .None
         }

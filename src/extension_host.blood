@@ -445,6 +445,7 @@ pub linear struct ExtensionHost {
     priv events: std.sync.Channel<SessionEnvelope>
     priv snapshot: std.sync.Shared<std.sync.Mutex<HostSnapshot>>
     priv shutdown_flag: std.sync.Shared<std.sync.Atomic<u64>>
+    priv path_cache: std.sync.Shared<std.sync.Mutex<Option<str>>>
     priv table: SlotTable
     priv queued: Vec<HostEvent>
     priv scheduled: Vec<ScheduledQuery>
@@ -582,6 +583,26 @@ priv fn find_manifest_ix(manifests: Vec<ExtensionManifest>, ext_id: str) -> Opti
         }
     }
     .None
+}
+
+/// What an extension may do, or `.None` when it is not switched on.
+pub fn ExtensionHost.policy_for(h: ExtensionHost, ext_id: str) -> Option<ExtPolicy> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(life) = read_worker_life(h.snapshot, ext_id) else { return .None }
+    let vars = std.sys.Env.vars()
+    let paths = extension_paths(policy_var(vars, "HOME"), ext_id)
+    let folders = PolicyFolders { code: life.manifest.dir.clone(), data: paths.data, cache: paths.cache }
+    let settings_json = std.json.Value.encode(settings_for(life.settings, ext_id))
+    .Some(resolve_policy(life.manifest.limits(), folders, "", settings_json, vars))
+}
+
+/// The PATH of the user's login shell, or "" before the first extension has started.
+pub fn ExtensionHost.shell_path(h: ExtensionHost) -> str {
+    h.path_cache.with_mutex(|mut cell| -> str {
+        match cell {
+            .Some(path) => path.clone()
+            .None => ""
+        }
+    })
 }
 
 priv fn snapshot_has_manifest(h: ExtensionHost, ext_id: str) -> bool {
@@ -943,6 +964,7 @@ priv fn slot_worker_loop(
         let .Some(spec) = move launch.spec else { continue }
         if host_shutting_down(shutdown_flag) { break }
         let settings = settings_for(life.settings, ext_id)
+        let settings_json = std.json.Value.encode(settings)
         let init = ExtRequest.Initialize {
             api: PROTOCOL_API
             heme_version: host_cfg.heme_version.clone()
@@ -952,7 +974,20 @@ priv fn slot_worker_loop(
             cache_dir: paths.cache.clone()
             appearance: life.appearance.clone()
         }
-        let env = child_env(worker_env.vars, spec.path)
+        let vars = worker_env.vars.clone()
+        // The Lua host is part of Heme and applies the limits itself.
+        if life.manifest.runtime is .Exec || life.manifest.runtime is .TypeScript {
+            let folders = PolicyFolders { code: life.manifest.dir.clone(), data: paths.data.clone(), cache: paths.cache.clone() }
+            let engine = if life.manifest.runtime is .TypeScript { spec.program.clone() } else { "" }
+            let policy = resolve_policy(life.manifest.limits(), folders, engine, settings_json, worker_env.vars)
+            if policy.limited {
+                let (program, args) = policy.sandboxed(spec.program, spec.args)
+                spec.program = program
+                spec.args = args
+                vars = policy.vars.clone()
+            }
+        }
+        let env = child_env(vars, spec.path)
         let session_cfg = SessionConfig {
             ext_id: ext_id.clone()
             slot
@@ -1040,6 +1075,7 @@ pub fn with_extension_host<R>(
             events: move worker_events
             snapshot: snapshot_host
             shutdown_flag: flag_host
+            path_cache: std.sync.Shared.share<std.sync.Mutex<Option<str>>>(path_cache)
             table: SlotTable.new()
             queued: Vec.new<HostEvent>()
             scheduled: Vec.new<ScheduledQuery>()
@@ -1076,6 +1112,7 @@ pub fn with_extension_host<R>(
                 events: events_done
                 snapshot: snap_done
                 shutdown_flag: flag_done
+                path_cache: path_done
                 ..
             } = move host
             for sink in move cmds_done {
@@ -1083,6 +1120,7 @@ pub fn with_extension_host<R>(
             }
             std.sync.Channel.release(move events_done)
             std.sync.Shared.release_mutex<HostSnapshot>(move snap_done)
+            std.sync.Shared.release_mutex<Option<str>>(move path_done)
             std.sync.Shared.release_mutex<HostSnapshot>(move snapshot_base)
             std.sync.Shared.release_atomic<u64>(move flag_done)
             std.sync.Shared.release_atomic<u64>(move flag_base)

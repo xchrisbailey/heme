@@ -42,6 +42,17 @@ export interface PopEffect {
 export interface CloseEffect {
   type: "close";
 }
+/** Runs a program in the user's terminal. Heme quotes the arguments. */
+export interface TerminalEffect {
+  type: "terminal";
+  args: [string, ...string[]];
+  cwd?: string;
+}
+/** Opens an installed app by its name. */
+export interface LaunchEffect {
+  type: "launch";
+  app: string;
+}
 export type Effect =
   | OpenEffect
   | RevealEffect
@@ -49,6 +60,8 @@ export type Effect =
   | ToastEffect
   | PushEffect
   | PopEffect
+  | TerminalEffect
+  | LaunchEffect
   | CloseEffect;
 
 export interface Action {
