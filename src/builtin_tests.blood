@@ -735,11 +735,119 @@ test "store shows what each extension may use" {
     assert !limited.contains("Take care")
     assert access_page(",\"permissions\":{\"read\":[\"~/a\"],\"http\":[\"x.com\"]}").contains("Take care")
     assert access_page(",\"permissions\":{}").starts_with("None.")
-    assert access_page("").starts_with("**Full access.** This extension does not list")
+    assert access_page("").starts_with("**Full access.**") && access_page("").contains("does not list what it uses")
     assert access_page(",\"permissions\":{\"full_access\":\"Controls Notes\\n## Permissions\"}").contains("reason: Controls Notes ## Permissions\n")
     // Never shown as harmless when Heme cannot read the list.
     for bad in ["{\"camera\":true}", "{\"read\":\"~/a\"}", "{\"run\":[1]}", "null", "[]"] {
         assert access_page(",\"permissions\":${bad}").contains("Update Heme before you install it")
+    }
+}
+
+priv fn store_act(mut host: BuiltinHost, action: str) -> ExtReply needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock,
+} fails { ProtocolError } {
+    bt_call(mut host, "action", "{\"command\":\"browse\",\"action\":\"${action}\",\"item\":\"demo-ext\"}")?
+}
+
+/// The Markdown and action ids of a detail page.
+priv fn page_parts(view: ExtViewData) -> (str, Vec<str>) {
+    let ids: Vec<str> = []
+    let .Detail { markdown, actions, .. } = view else { return ("", ids) }
+    for a in actions { ids.push(a.id.clone()) }
+    (markdown.clone(), ids)
+}
+
+priv fn pushed_page(reply: ExtReply) -> (str, Vec<str>) {
+    if reply.effects.len() == 1u64 && reply.effects[0] is .Push { view } { return page_parts(std.Box.view(view)) }
+    ("", [])
+}
+
+/// Puts a version of demo-ext in a catalog and archive that agree on its permissions.
+priv fn store_publish(root: str, version: str, toml_lines: str, json: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let src = "${root}/repo/heme-extensions-main/extensions/demo-ext"
+    std.sys.Fs.make_dir_all(src)?
+    std.sys.write_text("${src}/main.lua", "return {}\n")?
+    std.sys.write_text("${src}/extension.toml", "api = 1\nid = \"demo-ext\"\nname = \"Demo\"\nruntime = \"lua\"\nentry = \"main.lua\"\n[permissions]\n${toml_lines}\n[[commands]]\nid = \"run\"\ntitle = \"Run\"\n")?
+    assert run_tool("/usr/bin/tar", ["-czf", "${root}/repo.tar.gz", "-C", "${root}/repo", "heme-extensions-main"], 5_000u64).ok
+    std.sys.write_text("${root}/extensions.json", "{\"extensions\":[{\"id\":\"demo-ext\",\"name\":\"Demo\",\"version\":\"${version}\",\"runtime\":\"lua\",\"permissions\":${json}}]}")?
+}
+
+test "store asks before full access and before an update that needs more" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-store-ask-")?
+        defer { tmp.close_quiet() }
+        let root = tmp.path()
+        std.sys.Fs.make_dir_all("${root}/cache")?
+        let env_map = try {
+            std.sys.EnvMap.empty()
+                .set("HOME", root)?
+                .set("XDG_CONFIG_HOME", "${root}/xdg")?
+                .set("HEME_STORE_CATALOG_URL", "${root}/extensions.json")?
+                .set("HEME_STORE_ARCHIVE_URL", "${root}/repo.tar.gz")?
+        } catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let meta = "${root}/xdg/heme/extensions/demo-ext/.heme-store.json"
+            store_publish(root, "0.1.0", "read = [\"~/.ssh\"]", "{\"read\":[\"~/.ssh\"]}")?
+            let host = bt_host("store", root, "${root}/cache")
+
+            // Installing from the list first shows a limited extension's page.
+            let (page, actions) = pushed_page(store_act(mut host, "install")?)
+            assert page.contains("Heme limits this extension to") && page.contains("`~/.ssh`")
+            assert !std.sys.Fs.exists(meta)?
+            let _ = store_act(mut host, actions[0])?
+            assert std.sys.Fs.read_text(meta)?.contains("0.1.0")
+
+            // An update that needs more shows only what is new, and Return does not accept it.
+            store_publish(root, "0.2.0", "write = [\"~/.ssh\"]\nread = [\"~/.ssh\"]\nhttp = [\"x.com\"]", "{\"write\":[\"~/.ssh\"],\"read\":[\"~/.ssh\"],\"http\":[\"x.com\"]}")?
+            let _ = store_act(mut host, "refresh")?
+            let (more, more_actions) = pushed_page(store_act(mut host, "install")?)
+            assert more.contains("**Read and change** `~/.ssh`") && more.contains("**Contact** `x.com`") && more.contains("Take care")
+            assert !more.contains("**Read** ")
+            assert more_actions[0] == "back"
+            assert std.sys.Fs.read_text(meta)?.contains("0.1.0")
+            let _ = store_act(mut host, more_actions[1])?
+            assert std.sys.Fs.read_text(meta)?.contains("0.2.0")
+
+            // Asking for less updates without a question; reading is part of the write access it has.
+            store_publish(root, "0.3.0", "read = [\"~/.ssh\"]", "{\"read\":[\"~/.ssh\"]}")?
+            let _ = store_act(mut host, "refresh")?
+            let _ = store_act(mut host, "install")?
+            assert std.sys.Fs.read_text(meta)?.contains("0.3.0")
+
+            // Full access is a question from the page too.
+            store_publish(root, "0.4.0", "full_access = \"Controls Notes\"", "{\"full_access\":\"Controls Notes\"}")?
+            let _ = store_act(mut host, "refresh")?
+            let (_, page_actions) = pushed_page(store_act(mut host, "detail")?)
+            let asked = store_act(mut host, page_actions[0])?
+            let .Some(question) = asked.view else { assert false; return }
+            let (full, full_actions) = page_parts(question)
+            assert full.contains("Give Demo full access?") && full.contains("Controls Notes")
+            assert full_actions[0] == "detail_show:demo-ext"
+
+            // An answer to a question that no longer matches the catalog is not used.
+            store_publish(root, "0.5.0", "full_access = \"Controls Mail\"", "{\"full_access\":\"Controls Mail\"}")?
+            let _ = store_act(mut host, "refresh")?
+            let late = store_act(mut host, full_actions[1])?
+            assert late.effects[0] is .Toast { message, tone: .Error } && message.contains("permissions changed")
+            assert std.sys.Fs.read_text(meta)?.contains("0.3.0")
+
+            // Taking it away and installing fresh asks as well; once given, updates do not ask again.
+            let _ = store_act(mut host, "uninstall")?
+            let (fresh, fresh_actions) = pushed_page(store_act(mut host, "install")?)
+            assert fresh.contains("Install Demo with full access?") && !std.sys.Fs.exists(meta)?
+            let _ = store_act(mut host, fresh_actions[1])?
+            store_publish(root, "0.6.0", "full_access = \"Controls Notes\"", "{\"full_access\":\"Controls Notes\"}")?
+            let _ = store_act(mut host, "refresh")?
+            let _ = store_act(mut host, "install")?
+            assert std.sys.Fs.read_text(meta)?.contains("0.6.0")
+
+            // A permission this Heme does not know is refused outright.
+            store_publish(root, "0.7.0", "camera = true", "{\"camera\":true}")?
+            let _ = store_act(mut host, "refresh")?
+            let newer = store_act(mut host, "install")?
+            assert newer.effects[0] is .Toast { message, tone: .Error } && message.contains("newer version of Heme")
+            assert std.sys.Fs.read_text(meta)?.contains("0.6.0")
+        }
     }
 }
 
@@ -756,7 +864,7 @@ test "store browses, installs with auto-enable, detects updates, verifies sha256
         std.sys.Fs.make_dir_all(cache)?
         std.sys.Fs.make_dir_all(pkg_src)?
 
-        let toml = "api = 1\nid = \"demo-ext\"\nname = \"Demo Ext\"\ndescription = \"Demo\"\nicon = \"star\"\nruntime = \"lua\"\nentry = \"main.lua\"\n[[commands]]\nid = \"run\"\ntitle = \"Run Demo\"\nkeyword = \"demo\"\n"
+        let toml = "api = 1\nid = \"demo-ext\"\nname = \"Demo Ext\"\ndescription = \"Demo\"\nicon = \"star\"\nruntime = \"lua\"\nentry = \"main.lua\"\n[permissions]\n[[commands]]\nid = \"run\"\ntitle = \"Run Demo\"\nkeyword = \"demo\"\n"
         std.sys.write_text("${pkg_src}/extension.toml", toml)?
         std.sys.write_text("${pkg_src}/main.lua", "return {}\n")?
 
@@ -768,7 +876,7 @@ test "store browses, installs with auto-enable, detects updates, verifies sha256
         let good_sha = sum_run.stdout.trim().split(" ")[0].trim()
 
         let catalog_path = "${root}/extensions.json"
-        let catalog_v1 = "{\"repo\":\"xchrisbailey/heme-extensions\",\"repo_url\":\"https://github.com/xchrisbailey/heme-extensions\",\"extensions\":[{\"id\":\"demo-ext\",\"name\":\"Demo Ext\",\"version\":\"0.1.0\",\"icon\":\"star\",\"description\":\"Demo extension\",\"category\":\"Utilities\",\"runtime\":\"lua\",\"requirements\":\"None\",\"download_url\":\"${tarball}\",\"sha256\":\"${good_sha}\",\"commands\":[{\"id\":\"run\",\"title\":\"Run Demo\",\"keyword\":\"demo\"}]}]}"
+        let catalog_v1 = "{\"repo\":\"xchrisbailey/heme-extensions\",\"repo_url\":\"https://github.com/xchrisbailey/heme-extensions\",\"extensions\":[{\"id\":\"demo-ext\",\"name\":\"Demo Ext\",\"version\":\"0.1.0\",\"icon\":\"star\",\"description\":\"Demo extension\",\"category\":\"Utilities\",\"runtime\":\"lua\",\"requirements\":\"None\",\"download_url\":\"${tarball}\",\"sha256\":\"${good_sha}\",\"permissions\":{},\"commands\":[{\"id\":\"run\",\"title\":\"Run Demo\",\"keyword\":\"demo\"}]}]}"
         std.sys.write_text(catalog_path, catalog_v1)?
 
         let bad_sha = "0000000000000000000000000000000000000000000000000000000000000000"
@@ -834,10 +942,11 @@ test "store browses, installs with auto-enable, detects updates, verifies sha256
             assert saw_err
 
             // A download that asks for something the page did not show is refused and the old copy stays.
-            let catalog_other = catalog_v2.replace("\"commands\"", "\"permissions\":{\"read\":[\"~/notes\"]},\"commands\"")
+            let catalog_other = catalog_v2.replace("\"permissions\":{}", "\"permissions\":{\"read\":[\"~/notes\"]}")
             std.sys.write_text(catalog_path, catalog_other)?
             let _ = bt_call(mut host, "action", "{\"command\":\"browse\",\"action\":\"refresh\",\"item\":\"demo-ext\"}")?
-            let other_r = bt_call(mut host, "action", "{\"command\":\"browse\",\"action\":\"install\",\"item\":\"demo-ext\"}")?
+            let (_, other_actions) = pushed_page(store_act(mut host, "install")?)
+            let other_r = store_act(mut host, other_actions[1])?
             assert other_r.effects.len() == 1u64
             assert other_r.effects[0] is .Toast { message, tone: .Error } && message.contains("different permissions than shown")
             assert std.sys.Fs.read_text("${inst_dir}/.heme-store.json")?.contains("0.1.0")

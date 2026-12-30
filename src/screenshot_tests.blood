@@ -654,6 +654,11 @@ test "writes store page screenshots when HEME_SHOTS is set" {
                 shot_open(mut app, "Extension Store", "", .Detail, store_detail_view(catalog, entry, .None))
                 let name = if theme is .Dark { "dark" } else { "light" }
                 assert shot(mut app, compute_panel_height(app.state), shot_join(dir, "store-${entry.id}-${name}.png"))
+                // Asked as an install when it wants full access, and as an update otherwise.
+                let had: Option<str> = if entry.access.unlimited() { .None } else { .Some("0.1.0") }
+                let ask = shot_app(theme, 8u64)
+                shot_open(mut ask, "Extension Store", "", .Detail, store_confirm_view(entry, entry.access, had, false))
+                assert shot(mut ask, compute_panel_height(ask.state), shot_join(dir, "store-ask-${entry.id}-${name}.png"))
             }
         }
     }

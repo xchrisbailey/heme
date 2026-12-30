@@ -406,29 +406,113 @@ priv fn store_list_view(state: StoreState) -> ExtViewData {
     }
 }
 
+priv const STORE_EVERYTHING: str = "It can use your files, the network, your Keychain and other apps."
+
+pub fn StoreAccess.unlimited(access: StoreAccess) -> bool {
+    match access {
+        .Unstated => true
+        .Unreadable => false
+        .Stated { permissions } => !permissions.full_access.is_empty()
+    }
+}
+
+priv fn store_access_list(p: ExtPermissions) -> str {
+    let md = std.text.Builder.new()
+    for line in p.describe() { md.push_str("- ${line}\n") }
+    md.finish()
+}
+
+/// A warning about permissions that are riskier together, or "".
+priv fn store_access_risk(p: ExtPermissions) -> str {
+    let reads = !p.read.is_empty() || !p.write.is_empty()
+    if !reads || (!p.network && p.http.is_empty()) { return "" }
+    "\n**Take care:** it can read files and use the network, so it could send what it reads elsewhere.\n"
+}
+
+priv fn store_access_reason(access: StoreAccess) -> str {
+    match access {
+        .Stated { permissions } => "The author's reason: ${permissions.full_access.replace("\r", " ").replace("\n", " ")}"
+        _ => "It does not list what it uses."
+    }
+}
+
 priv fn store_access_markdown(access: StoreAccess) -> str {
-    let everything = "It can use your files, the network, your Keychain and other apps."
-    let p = match access {
-        .Unstated => return "**Full access.** This extension does not list what it uses, so Heme does not limit it. ${everything}\n"
-        .Unreadable => return "This extension asks for something this version of Heme does not know. Update Heme before you install it.\n"
-        .Stated { permissions } => permissions
+    if access.unlimited() {
+        return "**Full access.** Heme does not limit this extension. ${STORE_EVERYTHING}\n\n${store_access_reason(access)}\n"
     }
-    if !p.full_access.is_empty() {
-        let reason = p.full_access.replace("\r", " ").replace("\n", " ")
-        return "**Full access.** Heme does not limit this extension. ${everything}\n\nThe author's reason: ${reason}\n"
+    let .Stated { permissions } = access else {
+        return "This extension asks for something this version of Heme does not know. Update Heme before you install it.\n"
     }
-    let lines = p.describe()
-    if lines.is_empty() {
+    if permissions == ExtPermissions.none() {
         return "None. It can only use its own files, copy text and open links.\n"
     }
-    let md = std.text.Builder.new()
-    md.push_str("Heme limits this extension to:\n\n")
-    for line in lines { md.push_str("- ${line}\n") }
-    let reads = !p.read.is_empty() || !p.write.is_empty()
-    if reads && (p.network || !p.http.is_empty()) {
-        md.push_str("\n**Take care:** it can read files and use the network, so it could send what it reads elsewhere.\n")
+    "Heme limits this extension to:\n\n${store_access_list(permissions)}${store_access_risk(permissions)}"
+}
+
+/// The access a page showed, carried by its buttons. A store process that restarted may have a newer catalog.
+priv fn store_access_key(access: StoreAccess) -> str {
+    match access {
+        .Unstated => "unstated"
+        .Unreadable => "unreadable"
+        .Stated { permissions } => "${std.text.join(permissions.describe(), "; ")}; ${permissions.full_access}"
     }
-    md.finish()
+}
+
+/// What an installed copy may use now.
+priv fn store_installed_access(id: str) -> StoreAccess needs { std.sys.Env, std.sys.Fs } {
+    let dir = join_path(extensions_root(), id)
+    let text = store_read_text(join_path(dir, "extension.toml")) ?? ""
+    let manifest = parse_manifest(text, id, dir) catch {
+        // A copy that cannot run has nothing to keep.
+        ManifestError { .. } => return .Stated { permissions: ExtPermissions.none() }
+    }
+    match manifest.permissions {
+        .Some(p) => .Stated { permissions: p.clone() }
+        .None => .Unstated
+    }
+}
+
+/// The part of wanted that granted does not cover, or `.None` when there is nothing to ask about.
+priv fn store_access_beyond(wanted: StoreAccess, granted: StoreAccess) -> Option<StoreAccess> {
+    if granted.unlimited() { return .None }
+    if wanted.unlimited() { return .Some(wanted.clone()) }
+    let .Stated { permissions: want } = wanted else { return .Some(wanted.clone()) }
+    let .Stated { permissions: have } = granted else { return .Some(wanted.clone()) }
+    let more = want.beyond(have)
+    if more == ExtPermissions.none() { return .None }
+    .Some(.Stated { permissions: more })
+}
+
+/// Asks before giving full access, or more access than the installed copy has. Return is the safe choice.
+priv fn store_confirm_view(entry: StoreEntry, ask: StoreAccess, installed_opt: Option<str>, from_page: bool) -> ExtViewData {
+    let updating = installed_opt.is_some()
+    let md = std.text.Builder.new()
+    if ask.unlimited() {
+        let verb = if updating { "Give" } else { "Install" }
+        md.push_str("# ${verb} ${entry.name} ${if updating { "full access" } else { "with full access" }}?\n\n")
+        if updating { md.push_str("Version ${entry.version} asks for full access. The one you have is limited.\n\n") }
+        md.push_str("Heme will not limit it. ${STORE_EVERYTHING}\n\n${store_access_reason(ask)}\n\nOnly go ahead if you trust the author.\n")
+    } else if ask is .Stated { permissions } {
+        md.push_str("# Allow ${entry.name} to do more?\n\nVersion ${entry.version} also asks to:\n\n${store_access_list(permissions)}")
+        if entry.access is .Stated { permissions: all } { md.push_str(store_access_risk(all)) }
+    }
+    if updating { md.push_str("\nThe version you have keeps working if you go back.\n") }
+    let go = if updating { "Allow and Update" } else { "Install with Full Access" }
+    // The footer names only the first action.
+    md.push_str("\nPress ⌘↵ to **${go}**, or ↵ to go back.\n")
+    let back = if from_page {
+        builtin_action("detail_show:${entry.id}", "Go Back")
+    } else {
+        builtin_effect_action("back", "Go Back", .Pop)
+    }
+    .Detail {
+        markdown: md.finish()
+        metadata: []
+        actions: [
+            back
+            builtin_action("confirm_install:${entry.id}:${store_access_key(entry.access)}", go)
+        ]
+    }
 }
 
 priv fn store_detail_view(catalog: StoreCatalog, entry: StoreEntry, installed_opt: Option<str>) -> ExtViewData {
@@ -481,7 +565,7 @@ priv fn store_detail_view(catalog: StoreCatalog, entry: StoreEntry, installed_op
         "Install & Enable"
     }
     let actions: Vec<ExtAction> = [
-        builtin_action("detail_install:${entry.id}", install_label)
+        builtin_action("detail_install:${entry.id}:${store_access_key(entry.access)}", install_label)
     ]
     if is_installed {
         actions.push(builtin_action("detail_uninstall:${entry.id}", "Uninstall"))
@@ -726,6 +810,61 @@ priv fn store_handle_install(
     }
 }
 
+enum StoreAsk {
+    /// From the list, which does not show permissions.
+    List
+    Page
+    /// The answer to store_confirm_view.
+    Confirmed
+}
+
+/// Installs, or first shows what the extension asks for when the person has not seen or allowed it yet.
+priv fn store_request_install(
+    mut state: StoreState,
+    ctx: BuiltinContext,
+    id: str,
+    from: StoreAsk,
+    shown: str,
+) -> ExtReply needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { RpcErrorOut } {
+    let .Some(entry) = store_find_entry(state.catalog, id) else {
+        fail builtin_fail("Extension '${id}' is not in the catalog")
+    }
+    if entry.access is .Unreadable {
+        return ExtReply { view: .None, effects: [builtin_toast("${entry.name} needs a newer version of Heme", .Error)] }
+    }
+    let installed = state.installed.lookup(id)
+    if !(from is .List) && shown != store_access_key(entry.access) {
+        return ExtReply {
+            view: .Some(store_detail_view(state.catalog, entry, installed))
+            effects: [builtin_toast("The permissions changed. Check them, then try again", .Error)]
+        }
+    }
+    if from is .Confirmed { return store_handle_install(mut state, ctx, id, true)? }
+
+    let granted: StoreAccess = if installed.is_some() {
+        store_installed_access(id)
+    } else {
+        .Stated { permissions: ExtPermissions.none() }
+    }
+    let .Some(ask) = store_access_beyond(entry.access, granted) else {
+        return store_handle_install(mut state, ctx, id, from is .Page)?
+    }
+    if installed.is_none() && !ask.unlimited() {
+        if from is .Page { return store_handle_install(mut state, ctx, id, true)? }
+        let page = store_detail_view(state.catalog, entry, installed)
+        return ExtReply { view: .None, effects: [.Push { view: std.Box.new(move page) }] }
+    }
+    let question = store_confirm_view(entry, ask, installed, from is .Page)
+    if from is .Page { return builtin_view(move question) }
+    ExtReply { view: .None, effects: [.Push { view: std.Box.new(move question) }] }
+}
+
+/// Splits `<id>:<access key>`; ids have no colon.
+priv fn store_action_parts(text: str) -> (str, str) {
+    let at = text.find(":") catch { std.NotFound { .. } => return (text.clone(), "") }
+    (text[0..at].clone(), text[(at + 1u64)..text.len()].clone())
+}
+
 priv fn store_handle_uninstall(
     mut state: StoreState,
     id: str,
@@ -811,14 +950,25 @@ pub fn store_reply(mut state: StoreState, ctx: BuiltinContext, req: ExtRequest) 
                 }
             }
             if action == "install" {
-                return store_handle_install(mut state, ctx, item ?? "", false)?
+                return store_request_install(mut state, ctx, item ?? "", .List, "")?
             }
             if action == "uninstall" {
                 return store_handle_uninstall(mut state, item ?? "", false)?
             }
             if action.starts_with("detail_install:") {
-                let id = action[15..action.len()].clone()
-                return store_handle_install(mut state, ctx, id, true)?
+                let (id, shown) = store_action_parts(action[15..action.len()].clone())
+                return store_request_install(mut state, ctx, id, .Page, shown)?
+            }
+            if action.starts_with("confirm_install:") {
+                let (id, shown) = store_action_parts(action[16..action.len()].clone())
+                return store_request_install(mut state, ctx, id, .Confirmed, shown)?
+            }
+            if action.starts_with("detail_show:") {
+                let id = action[12..action.len()].clone()
+                let .Some(entry) = store_find_entry(state.catalog, id) else {
+                    fail builtin_fail("Extension '${id}' not found")
+                }
+                return builtin_view(store_detail_view(state.catalog, entry, state.installed.lookup(id)))
             }
             if action.starts_with("detail_uninstall:") {
                 let id = action[17..action.len()].clone()

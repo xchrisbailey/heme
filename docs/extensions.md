@@ -212,7 +212,7 @@ network = false                          # any network access, for programs and 
 - **`$env:` in a path** does not pass that variable on. List it in `env` too if the extension reads it.
 - **An unknown key is an error**, unlike elsewhere in the manifest.
 
-The Extension Store shows this list before you install. If the download asks for something else, Heme refuses it.
+The Extension Store shows this list before you install, and asks again before it gives an extension full access or an update asks for more. If the download asks for something else, Heme refuses it.
 
 Lua functions check these rules themselves. Programs a Lua extension runs, and extensions written in TypeScript or as an executable, run under macOS's `sandbox-exec`, and so does anything they start. If it is missing, they do not run. Inside it:
 
