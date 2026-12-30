@@ -11,10 +11,10 @@ priv fn open_refused(message: str) -> OpenRefused {
 }
 
 /// Opening one of these runs it.
-priv const RUNNABLE_TYPES: [str; 26] = [
+priv const RUNNABLE_TYPES: [str; 28] = [
     "app", "command", "tool", "terminal", "term", "workflow", "action", "scpt", "scptd", "applescript", "jar", "jnlp", "pkg",
     "mpkg", "prefpane", "saver", "bundle", "plugin", "kext", "osax", "qlgenerator", "mobileconfig", "shortcut", "inetloc",
-    "fileloc", "appex",
+    "fileloc", "appex", "webloc", "url",
 ]
 
 /// The types an extension may open from a folder it can write to. It could have made the file itself,

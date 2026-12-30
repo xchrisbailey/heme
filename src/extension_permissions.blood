@@ -73,8 +73,15 @@ priv fn file_rule_problem(rule: str) -> str {
         if rule == "/" || rule == "~/" { return "is too broad" }
         rule.clone()
     }
-    for part in path.split("/") {
-        if part == ".." || part == "." { return "must not contain . or .." }
+    path_parts_problem(path)
+}
+
+/// A rule has to read as what it allows, so `~//` and `/etc/..` are refused.
+priv fn path_parts_problem(path: str) -> str {
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if parts[i] == ".." || parts[i] == "." { return "must not contain . or .." }
+        if parts[i].is_empty() && i > 0u64 && i + 1u64 < parts.len() { return "must not contain //" }
     }
     ""
 }
@@ -97,8 +104,12 @@ priv fn permission_list(key: str, value: toml.Value) -> Vec<str> fails { Permiss
                 fail permission_error("permissions.${key} \"${v}\" ${problem}")
             }
         }
-        if key == "run" && !v.starts_with("/") {
-            fail permission_error("permissions.run \"${v}\" must be the full path of a program")
+        if key == "run" {
+            if !v.starts_with("/") || v.ends_with("/") {
+                fail permission_error("permissions.run \"${v}\" must be the full path of a program")
+            }
+            let problem = path_parts_problem(v)
+            if !problem.is_empty() { fail permission_error("permissions.run \"${v}\" ${problem}") }
         }
         out.push(v.clone())
     }
@@ -215,6 +226,14 @@ priv fn push_resolved(mut out: Vec<str>, path: str) needs { std.sys.Fs } {
     out.push(full)
 }
 
+/// The whole home folder, or a folder that holds it, is only allowed when the person chose it in a setting.
+priv fn push_rule_path(mut out: Vec<str>, rule: str, path: str, home: str) needs { std.sys.Fs } {
+    if !rule.starts_with("$$setting:") && resolved_path(path) is .Some(full) && within_any([full], resolved_path(home) ?? home) {
+        return
+    }
+    push_resolved(mut out, path)
+}
+
 /// The text of a setting, or each text in a list setting.
 pub fn setting_texts(settings_json: str, key: str) -> Vec<str> {
     let out: Vec<str> = []
@@ -278,12 +297,12 @@ pub fn resolve_policy(
     push_resolved(mut own, folders.cache)
     let write: Vec<str> = own.clone()
     for rule in p.write {
-        for path in expand_file_rule(rule, vars, settings_json) { push_resolved(mut write, path) }
+        for path in expand_file_rule(rule, vars, settings_json) { push_rule_path(mut write, rule, path, home) }
     }
     let read: Vec<str> = write.clone()
     push_resolved(mut read, folders.code)
     for rule in p.read {
-        for path in expand_file_rule(rule, vars, settings_json) { push_resolved(mut read, path) }
+        for path in expand_file_rule(rule, vars, settings_json) { push_rule_path(mut read, rule, path, home) }
     }
     let kept = kept_variables(p, own, vars)
     let policy = ExtPolicy {
@@ -309,9 +328,31 @@ priv fn path_within(root: str, path: str) -> bool {
     path == root || (path.len() > root.len() && path.starts_with(root) && path.byte(root.len()) == '/')
 }
 
-priv fn within_any(roots: Vec<str>, path: str) -> bool {
+/// Which file or folder a path leads to, however it is spelled, or `.None` when nothing is there.
+priv fn file_identity(path: str) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    try {
+        let stat = std.sys.Fs.stat(path)?
+        if stat.inode == 0u64 { .None } else { .Some((stat.dev, stat.inode)) }
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Whether a resolved path is one of `roots` or inside one. macOS accepts other spellings of a name
+/// (case, accents), so each parent folder is also compared by identity.
+priv fn within_any(roots: Vec<str>, path: str) -> bool needs { std.sys.Fs } {
     for root in roots {
         if path_within(root, path) { return true }
+    }
+    let wanted: Vec<(u64, u64)> = []
+    for root in roots {
+        if file_identity(root) is .Some(id) { wanted.push(id) }
+    }
+    let end = path.len()
+    while end > 1u64 {
+        if file_identity(path[0..end].clone()) is .Some(id) && wanted.contains(id) { return true }
+        end -= 1u64
+        while end > 0u64 && path.byte(end) != '/' { end -= 1u64 }
     }
     false
 }
@@ -333,7 +374,7 @@ pub fn ExtPolicy.writable(policy: ExtPolicy, path: str) -> Option<str> needs { s
     for folder in policy.guarded {
         if path_within(ascii_lower_str(folder), ascii_lower_str(full)) { return .None }
     }
-    if !within_any(policy.write, full) { return .None }
+    if within_any(policy.guarded, full) || !within_any(policy.write, full) { return .None }
     .Some(full)
 }
 
@@ -421,20 +462,13 @@ priv fn kept_variables(p: ExtPermissions, own: Vec<str>, vars: Vec<(str, str)>) 
     for pair in vars {
         let name = pair.0
         if name == "TMPDIR" { continue }
-        if kept_variable(name) || p.env.contains(name) || names_variable(p.read, name) || names_variable(p.write, name) {
+        if kept_variable(name) || p.env.contains(name) {
             out.push((name.clone(), pair.1.clone()))
         }
     }
     // The shared temporary folder is off limits, so programs use the extension's cache folder.
     if own.len() > 1u64 { out.push(("TMPDIR", own[1].clone())) }
     move out
-}
-
-priv fn names_variable(rules: Vec<str>, name: str) -> bool {
-    for rule in rules {
-        if rule == "$$env:${name}" || rule.starts_with("$$env:${name}/") { return true }
-    }
-    false
 }
 
 /// The command that runs `program` under the policy's rules.
@@ -486,7 +520,13 @@ priv fn package_folders(program: str) -> Vec<str> {
         return ["/opt/homebrew/bin", "/opt/homebrew/lib", "/opt/homebrew/opt", "/opt/homebrew/Cellar", "/opt/homebrew/share"]
     }
     if program.starts_with("/nix/") || program.starts_with("/run/current-system/") { return ["/nix/store", "/run/current-system"] }
-    [program.clone()]
+    // Version managers such as mise keep libraries in a lib folder beside bin.
+    let at = std.text.rfind(program, "/bin/") catch { std.NotFound { .. } => 0u64 }
+    if at == 0u64 { [program.clone()] } else { [program.clone(), "${program[0..at]}/lib"] }
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.kind is .File } catch { std.sys.IoError { .. } => false }
 }
 
 priv fn sandbox_profile(policy: ExtPolicy, engine: str) -> str needs { std.sys.Fs } {
@@ -496,13 +536,15 @@ priv fn sandbox_profile(policy: ExtPolicy, engine: str) -> str needs { std.sys.F
     let programs = policy.run.clone()
     if !engine.is_empty() { programs.push(engine.clone()) }
     for program in programs {
+        // A folder is not a program, and listing one must not make its contents readable.
+        let .Some(full) = resolved_path(program) else { continue }
+        if !is_regular_file(full) { continue }
         for folder in package_folders(program) { push_rule(mut out, "(allow file-read*", "subpath", folder) }
-        if resolved_path(program) is .Some(full) && full != program {
-            for folder in package_folders(full) { push_rule(mut out, "(allow file-read*", "subpath", folder) }
-        }
+        for folder in package_folders(full) { push_rule(mut out, "(allow file-read*", "subpath", folder) }
     }
     for path in policy.read {
         push_rule(mut out, "(allow file-read*", "subpath", path)
+        if !is_regular_file(path) { continue }
         // SQLite keeps recent changes in two files beside the database.
         push_rule(mut out, "(allow file-read*", "literal", "${path}-wal")
         push_rule(mut out, "(allow file-read*", "literal", "${path}-shm")

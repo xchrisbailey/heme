@@ -32,7 +32,10 @@ test "permissions reject unknown keys, vague paths and empty reasons" {
     assert perms_problem("read = [\"notes\"]").contains("must start with")
     assert perms_problem("read = [\"~/\"]").contains("too broad")
     assert perms_problem("write = [\"~/a/../b\"]").contains("must not contain")
+    assert perms_problem("read = [\"~//\"]").contains("must not contain //")
     assert perms_problem("run = [\"git\"]").contains("full path")
+    assert perms_problem("run = [\"/\"]").contains("full path")
+    assert perms_problem("run = [\"/etc/..\"]").contains("must not contain")
     assert perms_problem("full_access = \" \"").contains("reason")
 }
 
@@ -254,17 +257,72 @@ test "network access covers other computers but not sockets on this Mac" {
 
         // macOS limits how long a socket's path can be, so both ends use a relative one.
         let folder = policy.own[0].clone()
-        let listen = std.sys.command("/usr/bin/nc")
-        listen.args = ["-lU", "s"]
-        listen.cwd = folder.clone()
-        let listener = std.sys.spawn_io(listen, std.sys.SpawnOptions.piped())?
+        let listen = "${tmp.path()}/listen.py"
+        std.sys.write_text(listen, """
+import os, socket
+os.chdir("${folder}")
+s = socket.socket(socket.AF_UNIX)
+s.bind("s")
+s.listen(5)
+print(1, flush=True)
+while True: s.accept()[0].close()
+""")?
+        let (listener, _) = start_http_fixture(listen)?
         defer { std.sys.IoChild.abort(move listener) }
-        for _ in 0..200 {
-            if std.sys.Fs.exists("${folder}/s")? { break }
-            std.time.sleep(std.time.millis(10i64))
-        }
         let connect = "cd '${folder}' && echo x | /usr/bin/nc -w 1 -U s"
         assert !sandbox_ok(policy, connect)?
         assert sandbox_ok(ExtPolicy.unlimited(), connect)?
+    }
+}
+
+test "listing a folder as a program, or all of home, opens nothing up" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-perm-broad-")?
+        defer { tmp.close_quiet() }
+        let real = std.sys.Fs.resolve(tmp.path())?
+        let as_program = playground(real, "run = [\"/bin/sh\", \"${real}\"]")?.policy
+        assert !sandbox_ok(as_program, "cat '${real}/secret'")?
+        for rule in ["$$env:HOME", "${real}"] {
+            let home_rule = resolve_policy(
+                .Some(perms_from("read = [\"${rule}\"]\nwrite = [\"${rule}\"]")?),
+                PolicyFolders { code: "${real}/code", data: "${real}/data", cache: "${real}/cache" },
+                "", "{}", [("HOME", real.clone())],
+            )
+            assert home_rule.readable("${real}/secret") is .None
+            assert home_rule.writable("${real}/new") is .None
+            assert !sandbox_ok(home_rule, "cat '${real}/secret'")?
+        }
+    }
+}
+
+test "another spelling of a folder's name gets the same answer" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-perm-case-")?
+        defer { tmp.close_quiet() }
+        let play = playground(tmp.path(), "write = [\"~/notes\"]")?
+        let root = play.root.clone()
+        std.sys.write_text("${root}/notes/x.html", "x")?
+        // On a case-sensitive disk the other spelling does not exist.
+        if !std.sys.Fs.exists("${root}/NOTES/x.html")? { return }
+        assert play.policy.readable("${root}/NOTES/a") is .Some(_)
+        assert play.policy.writable("${root}/NOTES/new") is .Some(_)
+        let opened = try {
+            let _ = play.policy.openable("${root}/NOTES/x.html")?
+            true
+        } catch { OpenRefused { .. } => false }
+        assert !opened
+    }
+}
+
+test "a path rule does not hand over its variable or neighbouring files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-perm-near-")?
+        defer { tmp.close_quiet() }
+        let root = std.sys.Fs.resolve(tmp.path())?
+        for file in ["notes-wal", "one.db", "one.db-wal"] { std.sys.write_text("${root}/${file}", "x")? }
+        let policy = playground(root, "read = [\"$$env:NOTES\", \"~/one.db\"]")?.policy
+        assert sandbox_ok(policy, "cat '${root}/notes/a' '${root}/one.db' '${root}/one.db-wal'")?
+        assert !sandbox_ok(policy, "cat '${root}/notes-wal'")?
+        assert !sandbox_ok(policy, "test -n \"$$NOTES\"")?
     }
 }

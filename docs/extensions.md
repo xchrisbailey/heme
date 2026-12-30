@@ -208,6 +208,8 @@ network = false                          # any network access, for programs and 
 - **Always allowed:** reading its own folder, using its data and cache folders, `HOME`, and opening web and mail links.
 - **Never allowed:** changing Heme's own folders, whatever `write` says.
 - **Paths** start with `/`, `~/`, `$setting:<key>` (one of the extension's settings, text or a list) or `$env:<NAME>`. Links are followed first, so a link inside an allowed folder does not open up what it points to. To allow a file that people often link from elsewhere, such as `~/.ssh/config`, list the file itself.
+- **Too broad:** your whole home folder only counts when it comes from a setting, which you control. A folder listed in `run` allows nothing.
+- **`$env:` in a path** does not pass that variable on. List it in `env` too if the extension reads it.
 - **An unknown key is an error**, unlike elsewhere in the manifest.
 
 Lua functions check these rules themselves. Programs a Lua extension runs, and extensions written in TypeScript or as an executable, run under macOS's `sandbox-exec`, and so does anything they start. If it is missing, they do not run. Inside it:
