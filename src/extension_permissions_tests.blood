@@ -252,16 +252,19 @@ test "network access covers other computers but not sockets on this Mac" {
         let policy = playground("${tmp.path()}/on", "network = true")?.policy
         assert sandbox_run(policy, web)? == .Some("final")
 
-        let sock = "${policy.own[0]}/s"
+        // macOS limits how long a socket's path can be, so both ends use a relative one.
+        let folder = policy.own[0].clone()
         let listen = std.sys.command("/usr/bin/nc")
-        listen.args = ["-lU", sock.clone()]
+        listen.args = ["-lU", "s"]
+        listen.cwd = folder.clone()
         let listener = std.sys.spawn_io(listen, std.sys.SpawnOptions.piped())?
         defer { std.sys.IoChild.abort(move listener) }
-        for _ in 0..100 {
-            if std.sys.Fs.exists(sock)? { break }
+        for _ in 0..200 {
+            if std.sys.Fs.exists("${folder}/s")? { break }
             std.time.sleep(std.time.millis(10i64))
         }
-        assert std.sys.Fs.exists(sock)?
-        assert !sandbox_ok(policy, "/usr/bin/nc -zU '${sock}'")?
+        let connect = "cd '${folder}' && echo x | /usr/bin/nc -w 1 -U s"
+        assert !sandbox_ok(policy, connect)?
+        assert sandbox_ok(ExtPolicy.unlimited(), connect)?
     }
 }
