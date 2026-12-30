@@ -3,10 +3,10 @@ title = "Heme"
 url = "https://heme.srcery.computer/"
 lang = "en"
 description = "A dead-fast, native Liquid Glass macOS launcher written in Blood — sub-millisecond fuzzy search, zero idle CPU, and scriptable extensions."
-version = "0.3.5"
+version = "0.3.6"
 repo = "https://github.com/xchrisbailey/heme"
 releases_url = "https://github.com/xchrisbailey/heme/releases/latest"
-dmg_url = "https://github.com/xchrisbailey/heme/releases/download/v0.3.5/Heme-0.3.5-arm64.dmg"
+dmg_url = "https://github.com/xchrisbailey/heme/releases/download/v0.3.6/Heme-0.3.6-arm64.dmg"
 blood_url = "https://blood-lang.org"
 
 [build]
