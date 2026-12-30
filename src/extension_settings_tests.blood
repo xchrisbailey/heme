@@ -168,6 +168,23 @@ test "extensions settings rows build from scan and store with on count and broke
     assert state.count_label == "1 on"
     assert state.selected_id == "alpha"
     assert ext_runtime_label(.Exec) == "Executable"
+    // Only what nothing limits is marked; Heme's own extensions are not.
+    let reasoned = ExtPermissions.none()
+    reasoned.full_access = "Controls Notes"
+    let cases: Vec<(Option<ExtPermissions>, bool, bool)> = [
+        (.None, false, true)
+        (.Some(reasoned), false, true)
+        (.Some(ExtPermissions.none()), false, false)
+        (.None, true, false)
+    ]
+    for (permissions, bundled, marked) in cases {
+        let m = xst_manifest("alpha", "Alpha", .Lua)
+        m.permissions = permissions.clone()
+        m.bundled = bundled
+        let rows = ExtSettingsState.from_scan(xst_scan([move m], []), store, "/cfg/extensions").rows
+        assert rows[0u64].full_access == marked
+        assert rows[0u64].a11y_label.contains("full access") == marked
+    }
     // A new extension is off until switched on even when another folder is enabled.
     let other_store = xst_store_enabled(["broken"])
     let scan2 = xst_scan([xst_manifest("alpha", "Alpha Extension", .Lua)], [])
@@ -542,7 +559,7 @@ test "extensions settings page renders rows, trust text, counts, icons, switches
     assert xst_text(w, root.child("xs_hdr").child("xs_hdr_left").child("xs_title")) == "Extensions"
     assert xst_text(w, root.child("xs_hdr").child("xs_hdr_left").child("xs_count")) == "1 on"
     assert xst_realized(w, root.child("xs_hdr").child("xs_back"))
-    assert xst_text(w, root.child("xs_body").child("xs_trust_box").child("xs_trust")) == "Extensions run with full access to your files and apps. Turn on only ones you trust."
+    assert xst_text(w, root.child("xs_body").child("xs_trust_box").child("xs_trust")) == "Heme does not limit extensions marked Full access. Turn on only ones you trust."
     let log_acts = xst_reduce(mut app, .OpenLog)
     assert log_acts.len() == 1u64
     match log_acts[0u64] {
@@ -557,6 +574,8 @@ test "extensions settings page renders rows, trust text, counts, icons, switches
     assert xst_text(w, xst_row(0u64).child("xs_main").child("xs_rt")) == "Lua"
     assert xst_text(w, xst_row(1u64).child("xs_main").child("xs_rt")) == "TypeScript"
     assert xst_text(w, xst_row(2u64).child("xs_main").child("xs_rt")) == ""
+    assert xst_text(w, xst_row(0u64).child("xs_main").child("xs_full")) == "Full access"
+    assert !xst_realized(w, xst_row(2u64).child("xs_main").child("xs_full"))
     assert xst_text(w, xst_row(2u64).child("xs_main").child("xs_txt").child("err")) == broken_msg
     assert !xst_realized(w, xst_row(2u64).child("xs_main").child("xs_txt").child("desc"))
     assert xst_icon_kind(w, xst_row(0u64).child("xs_main").child("ic_box").child("ic")) is .Some(.File)

@@ -1405,6 +1405,39 @@ test "a reply for a non-top view updates its body and applies effects detached" 
     assert app.state.ext_views.views[0].toast is .None
 }
 
+test "installing from a store page refreshes the list under it" {
+    let app = ext_test_app()
+    let token = open_ready_pr(mut app)
+    let _ = reduce_ext(mut app, .ExtReplied {
+        token
+        reply: reply_effects([.Push { view: std.Box.new(ext_detail_data([ext_act("go", "Install", .None)])) }])
+    })
+    let store = xst_manifest(BUNDLED_STORE_EXT_ID, "Extension Store", .Builtin)
+    store.bundled = true
+    app.state.ext_scan = xst_scan([move store], [])
+    for i in 0..2u64 { app.state.ext_views.views[i].ext_id = BUNDLED_STORE_EXT_ID.clone() }
+
+    let page_token = first_request_token(reduce_ext(mut app, .ActivateSelected))
+    let acts = reduce_ext(mut app, .ExtReplied {
+        token: page_token
+        reply: reply_detail([], [.SetExtensionEnabled { id: "demo", dir: "/cfg/extensions/demo", on: true }])
+    })
+    assert acts[0] is .SetExtensionEnabled { .. }
+    assert acts[1] is .SendExtRequest { req: .Open { .. }, .. }
+    let list_token = first_request_token(acts)
+
+    // The page stays open while the list changes below it.
+    let _ = reduce_ext(mut app, .ExtReplied { token: list_token, reply: reply_list([ext_item("fresh", "Installed", [])], []) })
+    assert app.state.ext_views.views.len() == 2u64
+    assert app.state.ext_views.views[1].body is .Some(.Detail { .. })
+    let _ = reduce_ext(mut app, .EscapePressed)
+    match app.state.ext_views.views[0].body {
+        .Some(.List { items, .. }) => assert items[0].id == "fresh"
+        _ => assert false
+    }
+    assert app.state.ext_views.views[0].status is .Ready
+}
+
 test "failed view with a body runs actions on Enter while Retry resends the failed request" {
     let app = ext_test_app()
     let _ = reduce_ext(mut app, .QueryChanged("issue"))

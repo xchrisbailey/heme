@@ -577,7 +577,7 @@ priv fn start_http_fixture(script_path: str) -> (std.sys.IoChild, u16) needs {
     errdefer std.sys.IoChild.abort(move c)
     std.sys.IoChild.close_stdin(mut c)
     let out = std.bytes.Bytes.with_capacity(64u64)
-    let n = std.sys.IoChild.read_stdout_within(mut c, mut out, 5_000_000_000u64)?
+    let n = std.sys.IoChild.read_stdout_within(mut c, mut out, 30_000_000_000u64)?
     if n == 0u64 {
         fail std.sys.IoError { kind: .Other { code: 1 }, path: script_path.clone() }
     }
