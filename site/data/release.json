@@ -1,8 +1,8 @@
 {
-  "version": "0.3.6",
-  "tag": "v0.3.6",
-  "dmg_url": "https://github.com/xchrisbailey/heme/releases/download/v0.3.6/Heme-0.3.6-arm64.dmg",
-  "zip_url": "https://github.com/xchrisbailey/heme/releases/download/v0.3.6/Heme-0.3.6-arm64.zip",
+  "version": "0.3.7",
+  "tag": "v0.3.7",
+  "dmg_url": "https://github.com/xchrisbailey/heme/releases/download/v0.3.7/Heme-0.3.7-arm64.dmg",
+  "zip_url": "https://github.com/xchrisbailey/heme/releases/download/v0.3.7/Heme-0.3.7-arm64.zip",
   "releases_url": "https://github.com/xchrisbailey/heme/releases/latest",
   "min_macos": "macOS 15+",
   "arch": "Apple Silicon"
