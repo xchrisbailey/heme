@@ -366,6 +366,40 @@
       }
     },
     {
+      "id": "apple-calendar",
+      "name": "Apple Calendar",
+      "description": "See today's schedule and upcoming events, repeating ones included, and open meeting links.",
+      "category": "Productivity",
+      "runtime": "lua",
+      "requirements": "Heme 0.3.8 and access to your calendar",
+      "commands": [
+        {
+          "id": "upcoming",
+          "title": "Upcoming Events",
+          "keyword": "cal"
+        },
+        {
+          "id": "today",
+          "title": "Today's Schedule",
+          "keyword": "today"
+        }
+      ],
+      "access": {
+        "level": "limited",
+        "reason": "",
+        "items": [
+          {
+            "label": "Open",
+            "text": "Calendar"
+          },
+          {
+            "label": "See your calendar events",
+            "text": "read only"
+          }
+        ]
+      }
+    },
+    {
       "id": "apple-reminders",
       "name": "Apple Reminders",
       "description": "View, complete, inspect, and create Apple Reminders directly from Heme.",
