@@ -364,6 +364,36 @@
         "reason": "Runs the Deadbolt command line tool, which needs your vault",
         "items": []
       }
+    },
+    {
+      "id": "apple-reminders",
+      "name": "Apple Reminders",
+      "description": "View, complete, inspect, and create Apple Reminders directly from Heme.",
+      "category": "Productivity",
+      "runtime": "lua",
+      "requirements": "macOS Reminders (Automation permission)",
+      "commands": [
+        {
+          "id": "list",
+          "title": "Reminders",
+          "keyword": "rem"
+        },
+        {
+          "id": "new",
+          "title": "New Reminder",
+          "keyword": "nrem"
+        },
+        {
+          "id": "lists",
+          "title": "Reminder Lists",
+          "keyword": "remlists"
+        }
+      ],
+      "access": {
+        "level": "full",
+        "reason": "Controls the Reminders app with AppleScript",
+        "items": []
+      }
     }
   ]
 }
