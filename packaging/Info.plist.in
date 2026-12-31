@@ -32,6 +32,8 @@
     <string>NSApplication</string>
     <key>NSAppleEventsUsageDescription</key>
     <string>Extensions you turn on, such as Google Chrome, use this to list and switch between another app's windows and tabs.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Extensions you allow, such as Apple Calendar, use this to show your events. Heme does not change them.</string>
     <key>BSparkleFeedURL</key>
     <string>@BSPARKLE_FEED_URL@</string>
     <key>BSparklePublicKey</key>

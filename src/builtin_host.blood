@@ -215,6 +215,7 @@ pub fn extension_host_cli(args: [str]) -> Option<u8> needs {
     std.sys.Process,
     std.sys.Clock,
     std.sys.Random,
+    CalendarSource,
 } {
     if args.is_empty() || args[0] != "--extension-host" {
         return .None

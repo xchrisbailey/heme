@@ -406,7 +406,7 @@ priv fn store_list_view(state: StoreState) -> ExtViewData {
     }
 }
 
-priv const STORE_EVERYTHING: str = "It can use your files, the network, your Keychain and other apps."
+priv const STORE_EVERYTHING: str = "It can use your files, the network, your calendar, your Keychain and other apps."
 
 pub fn StoreAccess.unlimited(access: StoreAccess) -> bool {
     match access {
@@ -424,9 +424,10 @@ priv fn store_access_list(p: ExtPermissions) -> str {
 
 /// A warning about permissions that are riskier together, or "".
 priv fn store_access_risk(p: ExtPermissions) -> str {
-    let reads = !p.read.is_empty() || !p.write.is_empty()
-    if !reads || (!p.network && p.http.is_empty()) { return "" }
-    "\n**Take care:** it can read files and use the network, so it could send what it reads elsewhere.\n"
+    let files = !p.read.is_empty() || !p.write.is_empty()
+    if !(files || p.calendar) || (!p.network && p.http.is_empty()) { return "" }
+    let seen = if !files { "see your calendar" } else if p.calendar { "read files, see your calendar" } else { "read files" }
+    "\n**Take care:** it can ${seen} and use the network, so it could send what it reads elsewhere.\n"
 }
 
 priv fn store_access_reason(access: StoreAccess) -> str {

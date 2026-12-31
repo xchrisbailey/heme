@@ -47,6 +47,7 @@ Runtime errors and `error("message")` report the message plus the entry file nam
 | `heme.json_encode` | `value` | JSON string |
 | `heme.json_decode` | `text` | Lua value, or `nil, message` |
 | `heme.env` | `name` | string value, or `nil` |
+| `heme.calendar_events` | `{ days }` | array of events, or `nil, message, reason` |
 | `heme.now` | none | Unix epoch seconds as a number |
 | `heme.log` | any values | nothing; writes one line to stderr |
 | `heme.version` | value | Heme's version as text, or `nil` before 0.3.5 |
@@ -67,6 +68,21 @@ Runtime errors and `error("message")` report the message plus the entry file nam
 For an extension with [permissions](/docs/extensions/#permissions), a file, program, or site it does not list returns `nil, message`, and `heme.env` returns `nil`. `cmd` must match an entry in `run` exactly, and `heme.http` checks each redirect and refuses a `Host` header.
 
 Wrong argument types raise Lua errors; runtime failures (missing file, timeout, network error, bad JSON) return `nil, message`.
+
+## Calendar events
+
+`heme.calendar_events` returns the events from the start of today through `days` days (1 to 366, default 14), soonest first, with each occurrence of a repeating event listed separately. It needs `calendar = true` under `[permissions]` and Heme 0.3.8; it is `nil` in older versions. It only reads. Each event has:
+
+| Field | Value |
+| --- | --- |
+| `id` | text, different for each occurrence |
+| `title`, `calendar`, `location`, `url`, `notes` | text, empty when not set; `notes` is cut at about 4,000 characters |
+| `starts`, `ends` | local time as text, such as `"2026-12-30T14:00"` |
+| `starts_at`, `ends_at` | seconds since the Unix epoch |
+| `day` | days from today: `0` is today, and an event that began earlier is negative |
+| `all_day`, `repeats`, `declined`, `canceled` | `true` or `false` |
+
+`reason` is `"waiting"` while macOS is still asking the person, `"denied"` when they said no (**System Settings → Privacy & Security → Calendars**), `"permission"` when the extension does not list `calendar`, and `"failed"` otherwise. The first call waits up to 5 seconds for an answer.
 
 ## Limits
 

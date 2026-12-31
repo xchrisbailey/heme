@@ -863,6 +863,44 @@ priv fn host_env(policy: ExtPolicy, args: [lua.Value]) -> Vec<lua.Value> needs {
     }
 }
 
+/// `nil, message, reason`: an extension shows a different page while macOS is still asking.
+priv fn calendar_failure(message: str, reason: str) -> Vec<lua.Value> {
+    let out = failure_pair(message)
+    out.push(.Str(std.bytes.of_str(reason)))
+    move out
+}
+
+priv fn calendar_days(args: [lua.Value]) -> u64 fails { HostArgError } {
+    if args.is_empty() || args[0] is .Nil { return CALENDAR_DEFAULT_DAYS }
+    if !(args[0] is .Table(_)) { fail host_arg("heme.calendar_events expects a table") }
+    let .Some(value) = lua.Value.get_view(args[0], "days") else { return CALENDAR_DEFAULT_DAYS }
+    let days = lua.Value.as_num(value) ?? 0.0
+    if !std.f64.is_finite(days) || days < 1.0 || days > CALENDAR_MAX_DAYS.to_f64() {
+        fail host_arg("heme.calendar_events.days must be a number from 1 to ${CALENDAR_MAX_DAYS}")
+    }
+    days.to_u64()
+}
+
+priv fn host_calendar_events(policy: ExtPolicy, args: [lua.Value]) -> Vec<lua.Value> needs { CalendarSource } fails { lua.Error } {
+    let days = calendar_days(args) catch { HostArgError { message } => fail lua.Error.host(message) }
+    if !policy.calendar {
+        return calendar_failure("this extension may not see your calendar; its extension.toml does not set permissions.calendar", "permission")
+    }
+    let json = match CalendarSource.events(days.to_u32()) {
+        .Events { json } => json
+        .Waiting => return calendar_failure("macOS is asking whether Heme may see your calendar", "waiting")
+        .Denied => return calendar_failure("macOS does not let Heme see your calendar", "denied")
+        .TooLarge => return calendar_failure("there are too many events; ask for fewer days", "failed")
+        .Failed => return calendar_failure("could not read the calendar", "failed")
+    }
+    let root = std.json.Value.parse(json) catch {
+        std.json.Bad { .. } => return calendar_failure("could not read the calendar", "failed")
+    }
+    let value = try { json_to_lua_value(root, "", 0u64)? } catch {
+        JsonFailure { message } => return calendar_failure(message, "failed")
+    }
+    [value]
+}
 priv fn host_now() -> Vec<lua.Value> needs { std.sys.Clock } {
     let seconds = std.time.wall_ns().to_f64() / 1_000_000_000.0
     [.Num(seconds)]
@@ -887,6 +925,7 @@ pub layer LuaCallHost(move policy: ExtPolicy): lua.Host needs {
     std.sys.Stdio,
     std.sys.Process,
     std.sys.Clock,
+    CalendarSource,
 } {
     fn call(name: str, args: [lua.Value]) -> Vec<lua.Value> fails { lua.Error } {
         if name == "__heme_run" { return host_run(policy, args)? }
@@ -897,6 +936,7 @@ pub layer LuaCallHost(move policy: ExtPolicy): lua.Host needs {
         if name == "__heme_json_encode" { return host_json_encode(args)? }
         if name == "__heme_json_decode" { return host_json_decode(args)? }
         if name == "__heme_env" { return host_env(policy, args)? }
+        if name == "__heme_calendar_events" { return host_calendar_events(policy, args)? }
         if name == "__heme_now" { return host_now() }
         if name == "__heme_log" { return host_log(args) }
         fail lua.Error.host("unknown Lua host function '${name}'")

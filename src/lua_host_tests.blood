@@ -103,6 +103,7 @@ priv fn send(mut host: LuaHost, line: str) -> Vec<str> needs {
     std.sys.Process,
     std.sys.Clock,
     std.sys.Random,
+    CalendarSource,
 } {
     let bytes = std.bytes.of_str(line)
     host.handle_line(bytes.view_of())
@@ -173,6 +174,7 @@ priv fn init_ok(mut host: LuaHost) needs {
     std.sys.Process,
     std.sys.Clock,
     std.sys.Random,
+    CalendarSource,
 } {
     let lines = send(mut host, INIT_LINE)
     let raw = reply_raw(lines, 1i64)
@@ -184,7 +186,7 @@ priv fn test_extension(dir: str) -> str {
 }
 
 test "lua host initializes, runs every callback, and encodes empty arrays" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FixedCalendar(.Denied) } {
         let tmp = std.r#test.TempDir.with_prefix("heme-lua-callbacks-")?
         defer { tmp.close_quiet() }
         let dir = test_extension(tmp.path())
@@ -257,7 +259,7 @@ end
 }
 
 test "lua host allows action and submit to return nothing and requires returns from open and query" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FixedCalendar(.Denied) } {
         let tmp = std.r#test.TempDir.with_prefix("heme-lua-noreturn-")?
         defer { tmp.close_quiet() }
         let dir = test_extension(tmp.path())
@@ -290,7 +292,7 @@ end
 }
 
 test "lua host reports missing callbacks, Lua errors, load errors, and bad api versions" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FixedCalendar(.Denied) } {
         let tmp = std.r#test.TempDir.with_prefix("heme-lua-errors-")?
         defer { tmp.close_quiet() }
 
@@ -347,7 +349,7 @@ end
 }
 
 test "lua host enforces step and memory limits and recovers on the next request" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FixedCalendar(.Denied) } {
         let tmp = std.r#test.TempDir.with_prefix("heme-lua-limits-")?
         defer { tmp.close_quiet() }
         let dir = test_extension(tmp.path())
@@ -379,7 +381,7 @@ end
 }
 
 test "lua host JSON encoding and decoding follow the strict rules" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FixedCalendar(.Denied) } {
         let tmp = std.r#test.TempDir.with_prefix("heme-lua-json-")?
         defer { tmp.close_quiet() }
         let dir = test_extension(tmp.path())
@@ -457,7 +459,7 @@ end
 }
 
 test "lua host file, env, time, and settings helpers" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FixedCalendar(.Denied) } {
         let tmp = std.r#test.TempDir.with_prefix("heme-lua-files-")?
         defer { tmp.close_quiet() }
         let ext_dir = test_extension(tmp.path())
@@ -509,7 +511,7 @@ end
 }
 
 test "lua host run helper executes programs directly, caps output, and reports failures" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FixedCalendar(.Denied) } {
         let tmp = std.r#test.TempDir.with_prefix("heme-lua-run-")?
         defer { tmp.close_quiet() }
         let dir = test_extension(tmp.path())
@@ -628,7 +630,7 @@ end
 }
 
 test "lua host http helper works against a local fixture" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FixedCalendar(.Denied) } {
         let tmp = std.r#test.TempDir.with_prefix("heme-lua-http-")?
         defer { tmp.close_quiet() }
         let script = "${tmp.path()}/server.py"
@@ -661,6 +663,7 @@ test "lua host logs bad JSON, answers unknown methods, ignores cancel, and exits
         std.sys.Clock.Live,
         std.sys.Random.Live,
         std.sys.Stdio.Capture,
+        FixedCalendar(.Denied),
     } {
         let tmp = std.r#test.TempDir.with_prefix("heme-lua-proto-")?
         defer { tmp.close_quiet() }
@@ -706,6 +709,7 @@ test "lua host prints and logs to stderr with one line per call, and writes only
         std.sys.Clock.Live,
         std.sys.Random.Live,
         std.sys.Stdio.Capture,
+        FixedCalendar(.Denied),
     } {
         let tmp = std.r#test.TempDir.with_prefix("heme-lua-stdio-")?
         defer { tmp.close_quiet() }
@@ -744,7 +748,7 @@ end
 }
 
 test "lua host turns replies over 4 MiB into error replies" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FixedCalendar(.Denied) } {
         let tmp = std.r#test.TempDir.with_prefix("heme-lua-big-")?
         defer { tmp.close_quiet() }
         let dir = test_extension(tmp.path())
@@ -1008,7 +1012,7 @@ test "a redirect to another server drops credentials and turns a POST into a GET
 }
 
 test "lua host limits an extension that states its permissions" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, FixedCalendar(.Denied) } {
         let tmp = std.r#test.TempDir.with_prefix("heme-lua-limits-")?
         defer { tmp.close_quiet() }
         let root = std.sys.Fs.resolve(tmp.path())?
@@ -1068,5 +1072,57 @@ end
             _ => ()
         }
         assert detail_markdown(reply_raw(lines, 2i64))? == "ok"
+    }
+}
+
+priv const CALENDAR_TEST_LUA: str = """
+function open(command)
+  local events, message, reason = heme.calendar_events { days = 7 }
+  if not events then return { view = { type = "detail", markdown = tostring(reason) .. "|" .. message } } end
+  local e = events[1]
+  return { view = { type = "detail", markdown = #events .. "|" .. e.title .. "|" .. e.day .. "|" .. tostring(e.all_day) } }
+end
+function query(command, text)
+  local ok, why = pcall(heme.calendar_events, { days = tonumber(text) })
+  return { view = { type = "detail", markdown = tostring(ok) .. "|" .. tostring(why) } }
+end
+"""
+
+priv fn calendar_open(dir: str) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random, CalendarSource,
+} fails { ManifestError, ProtocolError } {
+    let host = LuaHost.open(dir)?
+    init_ok(mut host)
+    let lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"open\",\"params\":{\"command\":\"c\",\"query\":\"\"},\"id\":2}")
+    detail_markdown(reply_raw(lines, 2i64))?
+}
+
+test "calendar events reach only an extension that asks, and each failure says why" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("heme-lua-calendar-")?
+        defer { tmp.close_quiet() }
+        let dir = test_extension(tmp.path())
+        write_extension(dir, CALENDAR_TEST_LUA)?
+        let base = std.sys.Fs.read_text("${dir}/extension.toml")?
+        let json = "[{\"title\":\"Standup\",\"day\":0,\"all_day\":false}]"
+
+        std.sys.write_text("${dir}/extension.toml", "${base}\n[permissions]\nrun = [\"/bin/sh\"]\n")?
+        provide { FixedCalendar(.Events { json: json.clone() }) } {
+            assert calendar_open(dir)?.starts_with("permission|this extension may not see your calendar")
+        }
+        std.sys.write_text("${dir}/extension.toml", "${base}\n[permissions]\ncalendar = true\n")?
+        provide { FixedCalendar(.Events { json: json.clone() }) } {
+            assert calendar_open(dir)? == "1|Standup|0|false"
+            let host = LuaHost.open(dir)?
+            init_ok(mut host)
+            for days in ["0", "367", "x"] {
+                let lines = send(mut host, "{\"jsonrpc\":\"2.0\",\"method\":\"query\",\"params\":{\"command\":\"c\",\"text\":\"${days}\"},\"id\":3}")
+                let said = detail_markdown(reply_raw(lines, 3i64))?
+                assert if days == "x" { said.starts_with("true|") } else { said.contains("must be a number from 1 to 366") }
+            }
+        }
+        provide { FixedCalendar(.Waiting) } { assert calendar_open(dir)?.starts_with("waiting|") }
+        provide { FixedCalendar(.Denied) } { assert calendar_open(dir)?.starts_with("denied|") }
+        provide { FixedCalendar(.Events { json: "nope" }) } { assert calendar_open(dir)?.starts_with("failed|") }
     }
 }

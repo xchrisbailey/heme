@@ -3,7 +3,7 @@ namespace heme
 pub const LUA_MAX_STEPS: u64 = 50_000_000u64
 pub const LUA_MAX_MEMORY_BYTES: u64 = 64u64 * 1024u64 * 1024u64
 
-pub const LUA_HOST_NAMES: [str; 14] = [
+pub const LUA_HOST_NAMES: [str; 15] = [
     "run",
     "http",
     "read_file",
@@ -12,6 +12,7 @@ pub const LUA_HOST_NAMES: [str; 14] = [
     "json_encode",
     "json_decode",
     "env",
+    "calendar_events",
     "now",
     "log",
     "settings",
@@ -117,6 +118,7 @@ pub fn lua_host_cli(args: [str]) -> Option<u8> needs {
     std.sys.Process,
     std.sys.Clock,
     std.sys.Random,
+    CalendarSource,
 } {
     if args.is_empty() || args[0] != "--extension-host" {
         return .None
@@ -143,6 +145,7 @@ pub fn run_lua_host_stdio(mut host: LuaHost) -> u8 needs {
     std.sys.Process,
     std.sys.Clock,
     std.sys.Random,
+    CalendarSource,
 } {
     run_protocol_stdio(|line| {
         let lines = host.handle_line(line)
@@ -157,6 +160,7 @@ pub fn LuaHost.handle_line(mut host: LuaHost, line: [u8]) -> Vec<str> needs {
     std.sys.Process,
     std.sys.Clock,
     std.sys.Random,
+    CalendarSource,
 } {
     match read_host_line(line) {
         .Request { request } => [host.handle_request(move request)]
@@ -182,6 +186,7 @@ priv fn LuaHost.handle_request(mut host: LuaHost, move request: jsonrpc.Request)
     std.sys.Process,
     std.sys.Clock,
     std.sys.Random,
+    CalendarSource,
 } {
     let id = request.id
     let method = request.method
@@ -210,6 +215,7 @@ priv fn LuaHost.handle_initialize(mut host: LuaHost, id: jsonrpc.Id, params: Opt
     std.sys.Process,
     std.sys.Clock,
     std.sys.Random,
+    CalendarSource,
 } {
     if host.initialized {
         return encode_error_line(id, jsonrpc.ERR_INVALID_REQUEST, "the extension is already initialized")
@@ -320,6 +326,7 @@ priv fn LuaHost.run_callback(mut host: LuaHost, method: str, params: Option<str>
     std.sys.Stdio,
     std.sys.Process,
     std.sys.Clock,
+    CalendarSource,
 } fails { RpcErrorOut } {
     let raw = match params {
         .Some(s) => s

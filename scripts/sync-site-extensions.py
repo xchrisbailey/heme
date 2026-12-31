@@ -34,7 +34,7 @@ def values_text(values, noun):
 
 def access(permissions):
     # A permission this script does not know must stop the update, not go missing from the page.
-    unknown = set(permissions) - set(LABELS) - {"network", "full_access"}
+    unknown = set(permissions) - set(LABELS) - {"network", "calendar", "full_access"}
     if unknown:
         raise SystemExit(f"unknown permissions: {', '.join(sorted(unknown))}")
     if "full_access" in permissions:
@@ -44,6 +44,8 @@ def access(permissions):
         for key, (label, noun) in LABELS.items()
         if permissions.get(key)
     ]
+    if permissions.get("calendar"):
+        items.append({"label": "See your calendar events", "text": "read only"})
     if permissions.get("network"):
         items.append({"label": "Use the network", "text": "any site"})
     return {"level": "limited" if items else "none", "reason": "", "items": items}

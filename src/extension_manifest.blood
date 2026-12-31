@@ -336,6 +336,9 @@ pub fn parse_manifest(text: str, folder: str, dir: str) -> ExtensionManifest fai
         })
         .None => .None
     }
+    if permissions is .Some(p) && p.calendar && !(runtime is .Lua) {
+        fail ext_manifest_err(folder, dir, "permissions.calendar only works with runtime \"lua\"")
+    }
 
     let Some(commands_val) = ext_field(doc, "commands") else {
         fail ext_manifest_err(folder, dir, "extension.toml must have at least one [[commands]] entry")

@@ -326,3 +326,19 @@ test "a path rule does not hand over its variable or neighbouring files" {
         assert !sandbox_ok(policy, "test -n \"$$NOTES\"")?
     }
 }
+
+test "calendar access is asked for in words, counts as an addition, and needs the Lua runtime" {
+    let p = perms_from("calendar = true")?
+    assert p.calendar && p.describe().len() == 1u64 && p.describe()[0] == "**See your calendar events**"
+    assert p.beyond(ExtPermissions.none()) == p && p.beyond(p) == ExtPermissions.none()
+    let wrong = perms_from("calendar = \"yes\"") catch { ManifestError { message, .. } => {
+        assert message.contains("permissions.calendar must be true or false")
+        ExtPermissions.none()
+    } }
+    assert !wrong.calendar
+    let refused = try {
+        let _ = parse_manifest("api = 1\nid = \"demo\"\nname = \"Demo\"\nruntime = \"typescript\"\nentry = \"main.ts\"\n\n[permissions]\ncalendar = true\n\n[[commands]]\nid = \"c\"\ntitle = \"C\"\n", "demo", "/x/demo")?
+        ""
+    } catch { ManifestError { message, .. } => message.clone() }
+    assert refused.contains("only works with runtime \"lua\"")
+}

@@ -6,7 +6,7 @@ out="$(mktemp -d "${TMPDIR:-/tmp}/heme-native-tests.XXXXXX")"
 trap 'rm -rf "$out"' EXIT
 
 frameworks=()
-for name in AppKit ApplicationServices Carbon Foundation CoreServices CoreGraphics ImageIO ServiceManagement; do
+for name in AppKit ApplicationServices Carbon Foundation CoreServices CoreGraphics EventKit ImageIO ServiceManagement; do
   frameworks+=(-framework "$name")
 done
 clang -fobjc-arc -Wall -DHEME_CLIPBOARD_TESTS -I "$ROOT/native" \

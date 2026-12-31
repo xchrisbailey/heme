@@ -201,6 +201,7 @@ env = ["GITHUB_TOKEN"]                   # environment variables
 terminal = ["ssh"]                       # programs it may run in your terminal
 launch = ["OpenCode", "obsidian:"]       # apps, $setting:<key>, and links other than web and mail
 network = false                          # any network access, for programs and executables
+calendar = true                          # your calendar events, to read only (Lua only)
 ```
 
 - **Without the table, nothing is limited.** The extension runs as you, with your full access to files, the network, environment variables and the Keychain. Only turn on code you trust.
@@ -210,6 +211,7 @@ network = false                          # any network access, for programs and 
 - **Paths** start with `/`, `~/`, `$setting:<key>` (one of the extension's settings, text or a list) or `$env:<NAME>`. Links are followed first, so a link inside an allowed folder does not open up what it points to. To allow a file that people often link from elsewhere, such as `~/.ssh/config`, list the file itself.
 - **Too broad:** your whole home folder only counts when it comes from a setting, which you control. A folder listed in `run` allows nothing.
 - **`$env:` in a path** does not pass that variable on. List it in `env` too if the extension reads it.
+- **`calendar`** needs Heme 0.3.8. macOS asks the person once, for Heme as a whole. After that, Heme decides which limited extensions see events.
 - **An unknown key is an error**, unlike elsewhere in the manifest.
 
 The Extension Store shows this list before you install, and asks again before it gives an extension full access or an update asks for more. If the download asks for something else, Heme refuses it.
@@ -218,7 +220,7 @@ Lua functions check these rules themselves. Programs a Lua extension runs, and e
 
 - `http` does not apply, because macOS cannot limit access by site. Use `network = true`.
 - Most environment variables are removed. `TMPDIR` points to the extension's cache folder, but `mktemp` ignores it; pass it a path.
-- The clipboard, the Keychain, notifications, other apps and `open` are out of reach. Use effects instead.
+- The clipboard, the Keychain, notifications, the calendar, other apps and `open` are out of reach. Use effects instead.
 
 Two permissions deserve care. A program in `terminal` runs outside the sandbox with arguments the extension picks, and `ssh` can be told to run other programs. An app in `launch` runs normally too.
 

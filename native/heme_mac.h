@@ -119,6 +119,13 @@ int32_t  heme_mac_accessibility_trusted(void);
 int32_t  heme_mac_paste_if_frontmost(int32_t target_pid, uint32_t timeout_ms);
 void     heme_mac_paste_cancel(void);
 int32_t  heme_mac_exclude_from_backup(const uint8_t *path, size_t path_len);
+#define HEME_CALENDAR_WAITING   (-1)
+#define HEME_CALENDAR_DENIED    (-2)
+#define HEME_CALENDAR_TOO_LARGE (-3)
+#define HEME_CALENDAR_FAILED    (-4)
+// Writes the events from today through `days` days as a JSON array and returns its length, or a code above.
+// The first call makes macOS ask the person, and waits up to wait_ms for the answer.
+int64_t  heme_mac_calendar_events(uint32_t days, uint32_t wait_ms, uint8_t *out_buf, size_t out_cap);
 #ifdef HEME_CLIPBOARD_TESTS
 void     heme_mac_clipboard_test_override_secure(int32_t value);
 #endif
