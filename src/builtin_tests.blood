@@ -734,6 +734,8 @@ test "store shows what each extension may use" {
     assert limited.contains("- **Open** `obsidian:` links, or any app you set as `app`\n")
     assert !limited.contains("Take care")
     assert access_page(",\"permissions\":{\"read\":[\"~/a\"],\"http\":[\"x.com\"]}").contains("Take care")
+    let calendar = access_page(",\"permissions\":{\"calendar\":true,\"http\":[\"x.com\"]}")
+    assert calendar.contains("See your calendar events") && calendar.contains("it can see your calendar and use the network")
     assert access_page(",\"permissions\":{}").starts_with("None.")
     assert access_page("").starts_with("**Full access.**") && access_page("").contains("does not list what it uses")
     assert access_page(",\"permissions\":{\"full_access\":\"Controls Notes\\n## Permissions\"}").contains("reason: Controls Notes ## Permissions\n")

@@ -62,6 +62,7 @@ pub shareable extern service HemeMacSys {
     fn paste_if_frontmost(pid: i32, timeout_ms: u32) -> i32 = "heme_mac_paste_if_frontmost"
     fn paste_cancel() = "heme_mac_paste_cancel"
     fn exclude_from_backup(path: [u8]) -> i32 = "heme_mac_exclude_from_backup"
+    fn calendar_events(days: u32, wait_ms: u32, mut out_buf: [u8]) -> i64 = "heme_mac_calendar_events"
 }
 
 @derive(Copy, Eq)

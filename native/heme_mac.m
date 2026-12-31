@@ -5,6 +5,7 @@
 #import <Carbon/Carbon.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreServices/CoreServices.h>
+#import <EventKit/EventKit.h>
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <ServiceManagement/ServiceManagement.h>
@@ -1781,5 +1782,123 @@ int32_t heme_mac_exclude_from_backup(const uint8_t *path, size_t path_len) {
         NSError *err = nil;
         BOOL ok = [url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:&err];
         return ok ? 1 : 0;
+    }
+}
+
+// Longest notes text returned for one event; invitations can carry whole email threads.
+#define HEME_CALENDAR_NOTES_MAX 4000u
+
+static NSString *calendar_text(NSString *text, NSUInteger max) {
+    if (!text) {
+        return @"";
+    }
+    if (max == 0u || text.length <= max) {
+        return text;
+    }
+    // Cutting inside an emoji would leave text that cannot be written as UTF-8.
+    NSRange edge = [text rangeOfComposedCharacterSequenceAtIndex:max];
+    return [text substringToIndex:edge.location];
+}
+
+// Asks macOS once per process, then waits. The question stays on screen after the wait ends.
+static int64_t calendar_access(uint32_t wait_ms) {
+    static dispatch_group_t answered;
+    static dispatch_once_t once;
+    static EKEventStore *asking;
+    if ([EKEventStore authorizationStatusForEntityType:EKEntityTypeEvent] == EKAuthorizationStatusNotDetermined) {
+        dispatch_once(&once, ^{
+            answered = dispatch_group_create();
+            asking = [[EKEventStore alloc] init];
+            dispatch_group_enter(answered);
+            [asking requestFullAccessToEventsWithCompletion:^(BOOL granted, NSError *error) {
+                (void)granted;
+                (void)error;
+                dispatch_group_leave(answered);
+            }];
+        });
+        if (dispatch_group_wait(answered, dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_ms * (int64_t)NSEC_PER_MSEC)) != 0) {
+            return HEME_CALENDAR_WAITING;
+        }
+    }
+    return [EKEventStore authorizationStatusForEntityType:EKEntityTypeEvent] == EKAuthorizationStatusFullAccess
+        ? 0 : HEME_CALENDAR_DENIED;
+}
+
+static BOOL calendar_declined(EKEvent *event) {
+    for (EKParticipant *person in event.attendees) {
+        if (person.isCurrentUser) {
+            return person.participantStatus == EKParticipantStatusDeclined;
+        }
+    }
+    return NO;
+}
+
+int64_t heme_mac_calendar_events(uint32_t days, uint32_t wait_ms, uint8_t *out_buf, size_t out_cap) {
+    if (days == 0u || !out_buf || out_cap == 0u) {
+        return HEME_CALENDAR_FAILED;
+    }
+    @autoreleasepool {
+        int64_t access = calendar_access(wait_ms);
+        if (access != 0) {
+            return access;
+        }
+        // Gregorian whatever calendar the Mac shows, so the dates read the same for every extension.
+        NSCalendar *gregorian = [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+        gregorian.timeZone = [NSTimeZone localTimeZone];
+        NSDateFormatter *local = [[NSDateFormatter alloc] init];
+        local.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        local.calendar = gregorian;
+        local.timeZone = gregorian.timeZone;
+        local.dateFormat = @"yyyy-MM-dd'T'HH:mm";
+
+        NSDate *today = [gregorian startOfDayForDate:[NSDate date]];
+        NSDate *until = [gregorian dateByAddingUnit:NSCalendarUnitDay value:(NSInteger)days toDate:today options:0];
+        // A store made before access was granted keeps returning nothing.
+        EKEventStore *store = [[EKEventStore alloc] init];
+        NSPredicate *range = [store predicateForEventsWithStartDate:today endDate:until calendars:nil];
+        NSArray<EKEvent *> *events = [[store eventsMatchingPredicate:range]
+            sortedArrayUsingSelector:@selector(compareStartDateWithEvent:)];
+
+        NSMutableArray *rows = [NSMutableArray arrayWithCapacity:events.count];
+        for (EKEvent *event in events) {
+            NSDate *start = event.startDate;
+            NSDate *end = event.endDate ?: start;
+            // The search also returns what ended at midnight today or starts at the final midnight.
+            if (!start || [start compare:until] != NSOrderedAscending
+                || ([start compare:today] == NSOrderedAscending && [end compare:today] != NSOrderedDescending)) {
+                continue;
+            }
+            NSInteger day = [gregorian components:NSCalendarUnitDay fromDate:today
+                                           toDate:[gregorian startOfDayForDate:start] options:0].day;
+            // Every occurrence of a repeating event has the same identifier.
+            NSString *ident = [NSString stringWithFormat:@"%@@%.0f",
+                               event.eventIdentifier ?: event.calendarItemIdentifier, start.timeIntervalSince1970];
+            [rows addObject:@{
+                @"id": ident,
+                @"title": calendar_text(event.title, 0u),
+                @"calendar": calendar_text(event.calendar.title, 0u),
+                @"starts_at": @(floor(start.timeIntervalSince1970)),
+                @"ends_at": @(floor(end.timeIntervalSince1970)),
+                @"starts": [local stringFromDate:start],
+                @"ends": [local stringFromDate:end],
+                @"day": @(day),
+                @"all_day": event.allDay ? @YES : @NO,
+                @"repeats": event.hasRecurrenceRules ? @YES : @NO,
+                @"declined": calendar_declined(event) ? @YES : @NO,
+                @"canceled": event.status == EKEventStatusCanceled ? @YES : @NO,
+                @"location": calendar_text(event.location, 0u),
+                @"url": calendar_text(event.URL.absoluteString, 0u),
+                @"notes": calendar_text(event.hasNotes ? event.notes : nil, HEME_CALENDAR_NOTES_MAX),
+            }];
+        }
+        NSData *json = [NSJSONSerialization dataWithJSONObject:rows options:0 error:NULL];
+        if (!json) {
+            return HEME_CALENDAR_FAILED;
+        }
+        if (json.length > out_cap) {
+            return HEME_CALENDAR_TOO_LARGE;
+        }
+        memcpy(out_buf, json.bytes, json.length);
+        return (int64_t)json.length;
     }
 }

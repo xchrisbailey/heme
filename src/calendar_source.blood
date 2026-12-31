@@ -1,0 +1,56 @@
+namespace heme
+
+pub const CALENDAR_MAX_DAYS: u64 = 366u64
+pub const CALENDAR_DEFAULT_DAYS: u64 = 14u64
+priv const CALENDAR_MAX_BYTES: u64 = 8u64 * 1024u64 * 1024u64
+/// Below the time an extension has to answer, so it can say that macOS is asking.
+priv const CALENDAR_WAIT_MS: u32 = 5_000u32
+
+pub enum CalendarReply {
+    /// A JSON array, soonest first.
+    Events { json: str }
+    /// macOS is asking the person and has no answer yet.
+    Waiting
+    Denied
+    TooLarge
+    Failed
+}
+
+pub fn CalendarReply.from_code(code: i64) -> CalendarReply {
+    match code {
+        -1 => .Waiting
+        -2 => .Denied
+        -3 => .TooLarge
+        _ => .Failed
+    }
+}
+
+/// The person's calendars on this Mac, for extensions that ask for them.
+pub service CalendarSource {
+    fn events(days: u32) -> CalendarReply
+}
+
+pub layer MacCalendar: CalendarSource needs { HemeMacSys } {
+    fn events(days: u32) -> CalendarReply {
+        let buf: Vec<u8> = Vec.filled(CALENDAR_MAX_BYTES, 0u8)
+        let code = HemeMacSys.calendar_events(days, CALENDAR_WAIT_MS, mut buf.items.slice_mut(0u64, CALENDAR_MAX_BYTES))
+        if code < 0i64 { return CalendarReply.from_code(code) }
+        let len = code.to_u64()
+        if len > CALENDAR_MAX_BYTES { return .Failed }
+        let all = buf.view_of()
+        try { .Events { json: std.text.from_utf8_slice(all[0u64..len])? } } catch { std.Malformed { .. } => .Failed }
+    }
+}
+
+/// Answers without touching the Mac's calendars.
+pub layer FixedCalendar(move reply: CalendarReply): CalendarSource {
+    fn events(_days: u32) -> CalendarReply {
+        match reply {
+            .Events { json } => .Events { json: json.clone() }
+            .Waiting => .Waiting
+            .Denied => .Denied
+            .TooLarge => .TooLarge
+            .Failed => .Failed
+        }
+    }
+}

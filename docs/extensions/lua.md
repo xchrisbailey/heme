@@ -23,6 +23,7 @@ These parts of standard Lua are not available: `require`, `io`, `os`, `coroutine
 | `heme.json_encode` | `value` | JSON string |
 | `heme.json_decode` | `text` | Lua value, or `nil, message` |
 | `heme.env` | `name` | string value, or `nil` |
+| `heme.calendar_events` | `{ days }` | array of events, or `nil, message, reason` |
 | `heme.now` | none | seconds since the Unix epoch as a number |
 | `heme.log` | any values | nothing; writes one line to stderr |
 | `heme.settings` | none (value) | settings table from `initialize` |
@@ -33,6 +34,19 @@ These parts of standard Lua are not available: `require`, `io`, `os`, `coroutine
 `heme.run` runs a program directly, with no shell. `cmd` is a program name looked up on `PATH` or a path; `args` is an array of strings; `stdin` is an optional string; `timeout` is in seconds (default 30). `status` is the exit code (`128 + signal` when killed by a signal). Each of `stdout` and `stderr` is capped at 8 MiB. A program that cannot start or times out returns `nil, message`.
 
 `heme.http` uses `/usr/bin/curl`. `url` must use `http` or `https`; `method` is optional (for example `"GET"`, `"POST"`, `"HEAD"`); `headers` is a table mapping header names to values; `body` is an optional string; `timeout` is in seconds (default 30). It follows at most 5 redirects and returns only the last response's headers, with lowercase header names. A POST body without a `Content-Type` header is sent as `application/x-www-form-urlencoded`. The response body is capped at 8 MiB. Network and transport failures return `nil, message`; invalid arguments (such as a header value containing a newline) raise a Lua error.
+
+`heme.calendar_events` returns the events from the start of today through `days` days (1 to 366, default 14), soonest first, with each occurrence of a repeating event listed separately. It needs `calendar = true` under `[permissions]` and Heme 0.3.8; it is `nil` in older versions. It only reads. Each event has:
+
+| Field | Value |
+|---|---|
+| `id` | text, different for each occurrence |
+| `title`, `calendar`, `location`, `url`, `notes` | text, empty when not set; `notes` is cut at about 4,000 characters |
+| `starts`, `ends` | local time as text, such as `"2026-12-30T14:00"` |
+| `starts_at`, `ends_at` | seconds since the Unix epoch |
+| `day` | days from today: `0` is today, and an event that began earlier is negative |
+| `all_day`, `repeats`, `declined`, `canceled` | `true` or `false` |
+
+`reason` is `"waiting"` while macOS is still asking the person, `"denied"` when they said no (**System Settings → Privacy & Security → Calendars**), `"permission"` when the extension does not list `calendar`, and `"failed"` otherwise. The first call waits up to 5 seconds for an answer.
 
 `heme.read_file` reads regular files up to 64 MiB. `heme.write_file` writes atomically and does not create parent folders. `heme.list_dir` returns entries sorted by name with `kind` one of `"file"`, `"dir"`, `"symlink"` or `"other"`.
 

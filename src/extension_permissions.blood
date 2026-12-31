@@ -14,6 +14,7 @@ pub struct ExtPermissions {
     pub terminal: Vec<str>
     pub launch: Vec<str>
     pub network: bool
+    pub calendar: bool
     /// The author's reason for turning every limit off, or "".
     pub full_access: str
 }
@@ -32,6 +33,7 @@ pub fn ExtPermissions.none() -> ExtPermissions {
         terminal: []
         launch: []
         network: false
+        calendar: false
         full_access: ""
     }
 }
@@ -144,6 +146,11 @@ pub fn parse_permissions(table: toml.Value) -> ExtPermissions fails { Permission
                 fail permission_error("permissions.network must be true or false")
             }
             out.network = v
+        } else if key == "calendar" {
+            let toml.Value.Bool { v } = value else {
+                fail permission_error("permissions.calendar must be true or false")
+            }
+            out.calendar = v
         } else if key == "full_access" {
             let toml.Value.Str { v } = value else {
                 fail permission_error("permissions.full_access must be the reason, as text")
@@ -214,6 +221,7 @@ pub fn ExtPermissions.describe(p: ExtPermissions) -> Vec<str> {
     if !p.read.is_empty() { out.push("**Read** ${permission_values(p.read, "path")}") }
     if !p.write.is_empty() { out.push("**Read and change** ${permission_values(p.write, "path")}") }
     if !p.http.is_empty() { out.push("**Contact** ${permission_values(p.http, "site")}") }
+    if p.calendar { out.push("**See your calendar events**") }
     if p.network { out.push("**Use the network** without a limit on sites") }
     if !p.run.is_empty() { out.push("**Run** ${permission_values(p.run, "program")}, within the same limits") }
     if !p.terminal.is_empty() { out.push("**Run in your terminal**, without limits: ${permission_values(p.terminal, "program")}") }
@@ -244,6 +252,7 @@ pub fn ExtPermissions.beyond(p: ExtPermissions, granted: ExtPermissions) -> ExtP
         terminal: values_beyond(p.terminal, granted.terminal)
         launch: values_beyond(p.launch, granted.launch)
         network: p.network && !granted.network
+        calendar: p.calendar && !granted.calendar
         full_access: if granted.full_access.is_empty() { p.full_access.clone() } else { "" }
     }
 }
@@ -266,6 +275,7 @@ pub struct ExtPolicy {
     pub terminal: Vec<str>
     pub launch: Vec<str>
     pub network: bool
+    pub calendar: bool
     /// The environment variables a limited extension's programs are given.
     pub vars: Vec<(str, str)>
     /// Rules for sandbox-exec, used for every program a limited extension runs.
@@ -291,6 +301,7 @@ pub fn ExtPolicy.unlimited() -> ExtPolicy {
         terminal: []
         launch: []
         network: true
+        calendar: true
         vars: []
         profile: ""
     }
@@ -414,6 +425,7 @@ pub fn resolve_policy(
         terminal: p.terminal.clone()
         launch
         network: p.network
+        calendar: p.calendar
         vars: kept
         profile: ""
     }
