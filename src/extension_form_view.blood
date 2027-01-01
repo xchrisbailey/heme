@@ -27,6 +27,7 @@ pub enum ExtFormMsg {
     DocKey { pub field: u64, pub key: ui.KeyIn, pub mods: ui.Mods }
     DocPaste { pub field: u64, pub text: str }
     DocCompose { pub field: u64, pub text: str }
+    DocEditor { pub field: u64, pub change: ui.EditorChange }
 }
 
 @derive(std.Eq, Copy)
@@ -644,6 +645,11 @@ pub fn LauncherState.reduce_ext_form(mut state: LauncherState, move msg: ExtForm
                 }
             }
         }
+        .DocEditor { field, change } => {
+            if !form.state.submitting && field < field_count && form.state.fields[field].kind is .Multiline {
+                ext_form_doc_editor(mut form, field, change)
+            }
+        }
         .Escape => ()
     }
     if form.focus_dirty {
@@ -788,19 +794,13 @@ pub fn draw_extension_form(app: LauncherApp, view: ExtensionView, pal: HemePalet
                                             let doc = form.docs[dix]
                                             let doc_comp = doc.composing
                                             let box_st = ext_form_box_style(theme, pal, is_empty_text, mut v)
-                                            v.editor_in_styled("control", f.label, .Fill, .Fixed { pt: 76.0 }, box_st, doc.book, doc.pane)
+                                            v.editor("control", f.label, doc.book, doc.pane, ui.EditorSpec { w: .Fill, h: .Fixed { pt: 76.0 }, style: box_st }, |move change| .ExtForm { msg: .DocEditor { field: i, change: move change } })
                                             v.on_input(|move ev| {
                                                 let mods = ev.mods
                                                 let plain = !mods.cmd && !mods.ctrl && !mods.opt
                                                 match move ev.kind {
-                                                    .Wheel { dy, .. } => ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .Scroll { dy } }),
-                                                    .Down { .. } => if i != focused {
-                                                        ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .FocusField { field: i } })
-                                                    } else {
-                                                        ui.Reply<LauncherMsg>.Pass
-                                                    },
-                                                    .Composing { text, .. } => ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .DocCompose { field: i, text } }),
                                                     .Text { text } => ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .DocInsert { field: i, text } }),
+                                                    .Composing { text, .. } => ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .DocCompose { field: i, text } }),
                                                     .Key { key, repeat: _ } => {
                                                         if doc_comp && key is .Enter && plain {
                                                             return ui.Reply<LauncherMsg>.Take
@@ -831,8 +831,14 @@ pub fn draw_extension_form(app: LauncherApp, view: ExtensionView, pal: HemePalet
                                                                 _ => .Pass
                                                             }
                                                         }
-                                                        .Send(.ExtForm { msg: .DocKey { field: i, key, mods } })
-                                                    }
+                                                        ui.Reply<LauncherMsg>.Pass
+                                                    },
+                                                    .Wheel { dy, .. } => ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .Scroll { dy } }),
+                                                    .Down { .. } => if i != focused {
+                                                        ui.Reply<LauncherMsg>.Send(.ExtForm { msg: .FocusField { field: i } })
+                                                    } else {
+                                                        ui.Reply<LauncherMsg>.Pass
+                                                    },
                                                     _ => ui.Reply<LauncherMsg>.Pass
                                                 }
                                             })

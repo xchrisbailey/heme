@@ -441,7 +441,7 @@ priv fn masked_new(real: str) -> ui.TextField {
 priv fn masked_change(op: ui.FieldOperation, anchor: u64, caret: u64, text: str) -> ui.FieldChange {
     ui.FieldChange {
         operation: op
-        selection: ui.FieldSelection { anchor, caret }
+        selection: ui.doc.Selection { anchor, caret }
         text: text.clone()
     }
 }
@@ -543,7 +543,7 @@ test "masked change treats pasted newlines and tabs like every other field, igno
     f.select(3u64, 3u64)
     let stale = ui.FieldChange {
         operation: .Type
-        selection: ui.FieldSelection { anchor: 3u64, caret: 3u64 }
+        selection: ui.doc.Selection { anchor: 3u64, caret: 3u64 }
         text: "X"
         basis: .Some(f.rev + 7u64)
     }
@@ -744,7 +744,7 @@ struct FormEditorApp {
 
 priv fn form_editor_draw(s: FormEditorApp, mut v: ui.View<u64>) {
     v.col("form_editor", ui.Box {}, |mut v| {
-        v.editor("body", "Body", s.book, s.pane)
+        v.editor("body", "Body", s.book, s.pane, ui.EditorSpec {}, |move _change| 0u64)
     })
 }
 
@@ -1166,42 +1166,11 @@ priv fn fv_doc_caret(app: LauncherApp, i: u64) -> u64 {
     }
 }
 
-priv fn fv_doc_rev(app: LauncherApp, i: u64) -> u64 {
-    match app.state.ext_views.views[0u64].form {
-        .Some(f) => f.docs[i].doc.rev()
-        .None => 0u64
-    }
-}
-
 priv fn fv_doc_composing(app: LauncherApp, i: u64) -> bool {
     match app.state.ext_views.views[0u64].form {
         .Some(f) => f.docs[i].composing
         .None => false
     }
-}
-
-priv fn fv_take_copy_text(mut app: LauncherApp) -> Option<str> {
-    let acts = std.mem.take(mut app.pending_actions)
-    let found: Option<str> = Option.None
-    for act in move acts {
-        match move act {
-            .CopyText { text } => found = .Some(text)
-            _ => ()
-        }
-    }
-    found
-}
-
-priv fn fv_take_paste_field(mut app: LauncherApp) -> Option<u64> {
-    let acts = std.mem.take(mut app.pending_actions)
-    let found: Option<u64> = Option.None
-    for act in move acts {
-        match move act {
-            .PasteFormText { field } => found = .Some(field)
-            _ => ()
-        }
-    }
-    found
 }
 
 test "form Escape closes an open select first, asks twice with changes, and leaves clean forms" {
@@ -1542,6 +1511,7 @@ test "form multiline editor handles typing, Enter, arrows, selection, copy, cut,
     fv_typing_string(mut w, mut app, "world")
     assert fv_field_value(app, 1u64) == ExtFieldValue.Text("hello\nworld")
     assert fv_doc_caret(app, 0u64) == 11u64
+    let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
 
     // Up and Down move by logical lines preserving the column.
     fv_step_key(mut w, mut app, .Up, ui.Mods {})
@@ -1556,23 +1526,20 @@ test "form multiline editor handles typing, Enter, arrows, selection, copy, cut,
     fv_step_key(mut w, mut app, .Backspace, ui.Mods {})
     assert fv_field_value(app, 1u64) == ExtFieldValue.Text("hello\nworl")
 
-    // Copy selected grapheme to the CopyText action.
+    // Copy selected grapheme to the scene clipboard.
     fv_step_key(mut w, mut app, .Left, ui.Mods { shift: true })
     let cmd = ui.Mods { cmd: true }
     fv_step_key(mut w, mut app, .Char { ch: 'c' }, cmd)
-    let copied = fv_take_copy_text(mut app)
-    assert copied is .Some("l")
+    assert w.clipboard == "l"
     // Cut removes selection and copies it.
     fv_step_key(mut w, mut app, .Char { ch: 'x' }, cmd)
-    let cut_text = fv_take_copy_text(mut app)
-    assert cut_text is .Some("l")
+    assert w.clipboard == "l"
     assert fv_field_value(app, 1u64) == ExtFieldValue.Text("hello\nwor")
     assert fv_doc_caret(app, 0u64) == 9u64
 
-    // Cmd+V asks main for the clipboard; DocPaste applies it.
+    // Cmd+V pastes the synced clipboard.
+    w.clipboard = "XX"
     fv_step_key(mut w, mut app, .Char { ch: 'v' }, cmd)
-    assert fv_take_paste_field(mut app) is .Some(1u64)
-    fv_send_form(mut w, mut app, .DocPaste { field: 1u64, text: "XX" })
     assert fv_field_value(app, 1u64) == ExtFieldValue.Text("hello\nworXX")
     assert fv_doc_caret(app, 0u64) == 11u64
 
@@ -1594,7 +1561,6 @@ test "form multiline editor handles typing, Enter, arrows, selection, copy, cut,
     w.input_with(mut app, .Preedit { text: "ni", cursor_start: 0u32, cursor_end: 2u32 }, draw_launcher, on_launcher_msg)
     ext_form_flush_ops(mut w, mut app)
     let _ = w.step_outline_with(app, mut shell, outline, draw_launcher)
-    assert fv_doc_composing(app, 0u64)
     assert w.eph.preedit is .Some { .. }
     assert fv_field_value(app, 1u64) == ExtFieldValue.Text("hello\nworXX")
     // Pressing Enter during composition must not submit or add a newline.

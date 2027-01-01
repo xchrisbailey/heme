@@ -41,57 +41,70 @@ pub fn ext_form_doc_index(form: ExtFormUi, id: str) -> Option<u64> {
 priv fn doc_select(mut form: ExtFormUi, dix: u64, sel: ui.doc.Selection) {
     form.docs[dix].selection = sel
     let pane = form.docs[dix].pane
-    let rev = form.docs[dix].doc.rev()
+    let rev = form.docs[dix].book.rev()
     let _ = form.docs[dix].book.position(pane, rev, sel, 0.0)
 }
 
-priv fn clone_doc_edit(edit: ui.doc.Edit) -> ui.doc.Edit {
-    match edit {
-        .Replace { selection, text } => .Replace { selection, text: text.clone() }
-        .Undo => .Undo
-        .Redo => .Redo
+priv fn sync_doc_from_book(mut form: ExtFormUi, field: u64, dix: u64, text_changed: bool) {
+    let pane = form.docs[dix].pane
+    let sel = match form.docs[dix].book.session(pane) {
+        .Some(session) => session.selection
+        .None => form.docs[dix].selection
     }
+    let new_text = form.docs[dix].book.text().to_owned()
+    form.docs[dix].doc = ui.doc.Document.new(new_text.clone(), ui.doc.HistoryLimit {})
+    form.docs[dix].selection = sel
+    if text_changed {
+        form.docs[dix].composing = false
+        form.docs[dix].composing_text = ""
+        let _ = form.state.set_text(field, new_text)
+    }
+}
+
+priv fn apply_doc_change(mut form: ExtFormUi, field: u64, dix: u64, change: ui.EditorChange) -> bool {
+    let delta = form.docs[dix].book.apply_change(change)
+    let changed = delta is .Some(_)
+    sync_doc_from_book(mut form, field, dix, changed)
+    changed
 }
 
 priv fn ext_form_doc_apply(
     mut form: ExtFormUi,
     field: u64,
-    edit: ui.doc.Edit,
+    move edit: ui.doc.Edit,
 ) -> bool {
     if form.state.submitting || field >= form.state.fields.len() { return false }
     if !(form.state.fields[field].kind is .Multiline) { return false }
     let id = form.state.fields[field].id.clone()
     let .Some(dix) = ext_form_doc_index(form, id) else { return false }
-    let old_sel = form.docs[dix].selection
-    let base_rev = form.docs[dix].doc.rev()
-    let edit_copy = clone_doc_edit(edit)
-    let delta_opt = form.docs[dix].doc.apply(base_rev, edit)
-    let .Some(delta) = delta_opt else { return false }
-    let new_text = form.docs[dix].doc.to_str()
-    let new_sel: ui.doc.Selection = match edit_copy {
+    let (op, selection, text): (ui.FieldOperation, ui.doc.Selection, str) = match move edit {
         .Replace { selection, text } => {
-            let (start, _) = ordered_sel(selection)
-            let snapped = ui.doc.boundary(new_text, start + text.len, .After)
-            ui.doc.Selection { anchor: snapped, caret: snapped }
+            let op: ui.FieldOperation = if text.is_empty() && selection.anchor != selection.caret {
+                ui.FieldOperation.Cut
+            } else {
+                ui.FieldOperation.Type
+            }
+            (op, selection, text)
         }
-        .Undo | .Redo => {
-            let mapped = ui.doc.remap_selection(old_sel, delta)
-            let a = ui.doc.boundary(new_text, mapped.anchor, .Before)
-            let c = ui.doc.boundary(new_text, mapped.caret, .After)
-            ui.doc.Selection { anchor: a, caret: c }
+        .Undo => (ui.FieldOperation.Undo, ui.doc.Selection {}, "")
+        .Redo => (ui.FieldOperation.Redo, ui.doc.Selection {}, "")
+    }
+    let pane = form.docs[dix].pane
+    let owner = form.docs[dix].book.owner
+    let rev = form.docs[dix].book.rev()
+    let .Some(right) = form.docs[dix].book.lifetimes.right(pane.key) else { return false }
+    let change = ui.EditorChange {
+        document: owner
+        target: right.target
+        change: ui.FieldChange {
+            operation: op
+            selection
+            text
+            time_ns: 0u64
+            basis: .Some(rev)
         }
     }
-    form.docs[dix].selection = new_sel
-    let was_composing = form.docs[dix].composing
-    form.docs[dix].composing = false
-    form.docs[dix].composing_text = ""
-    let _ = form.state.set_text(field, new_text)
-    let field_id = ext_form_focus_id(field, .Multiline)
-    form.ops.push(.Edit { id: id.clone(), field_id, base_rev, edit: edit_copy, selection: new_sel })
-    if was_composing {
-        form.ops.push(.Compose { id, field_id, text: "" })
-    }
-    true
+    apply_doc_change(mut form, field, dix, change)
 }
 
 priv fn ext_form_selected_text(form: ExtFormUi, dix: u64) -> str {
@@ -103,9 +116,16 @@ priv fn ext_form_selected_text(form: ExtFormUi, dix: u64) -> str {
 
 pub fn ext_form_doc_insert(mut form: ExtFormUi, field: u64, text: str) {
     if text.is_empty() { return }
+    if form.state.submitting || field >= form.state.fields.len() { return }
+    if !(form.state.fields[field].kind is .Multiline) { return }
     let id = form.state.fields[field].id.clone()
     let .Some(dix) = ext_form_doc_index(form, id) else { return }
-    let (a, b) = ordered_sel(form.docs[dix].selection)
+    let pane = form.docs[dix].pane
+    let sel = match form.docs[dix].book.session(pane) {
+        .Some(session) => session.selection
+        .None => form.docs[dix].selection
+    }
+    let (a, b) = ordered_sel(sel)
     let edit = ui.doc.Edit.Replace { selection: ui.doc.Selection { anchor: a, caret: b }, text: text.clone() }
     let _ = ext_form_doc_apply(mut form, field, edit)
 }
@@ -205,6 +225,14 @@ pub fn ext_form_doc_key(mut form: ExtFormUi, field: u64, key: ui.KeyIn, mods: ui
     }
 }
 
+pub fn ext_form_doc_editor(mut form: ExtFormUi, field: u64, change: ui.EditorChange) {
+    if form.state.submitting || field >= form.state.fields.len() { return }
+    if !(form.state.fields[field].kind is .Multiline) { return }
+    let id = form.state.fields[field].id.clone()
+    let .Some(dix) = ext_form_doc_index(form, id) else { return }
+    let _ = apply_doc_change(mut form, field, dix, change)
+}
+
 pub fn ext_form_flush_ops(mut w: ui.Scene<LauncherMsg>, mut app: LauncherApp) {
     if !(app.state.mode is .Extension) { return }
     let n = app.state.ext_views.views.len()
@@ -257,4 +285,3 @@ pub fn ext_form_flush_ops(mut w: ui.Scene<LauncherMsg>, mut app: LauncherApp) {
     }
     put_form(mut app.state.ext_views.views[ix], move form)
 }
-

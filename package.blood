@@ -2,10 +2,13 @@ Package {
     name: "heme"
     version: "0.3.8"
     entry: "heme.main"
-    toolchain: "0.0.25"
+    toolchain: "0.0.30"
     deps: [
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
         Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "ui.doc", source: .Blood }
+        Dep { name: "ui.authority", source: .Blood }
+        Dep { name: "motion", source: .Blood }
         Dep { name: "fuzzy", source: .Blood }
         Dep { name: "toml", source: .Blood }
         Dep { name: "jsonrpc", source: .Blood }
@@ -17,12 +20,12 @@ Package {
         }
         Dep { name: "lua", source: .Blood }
         Dep { name: "md", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
     grants: [
-        Grant { via: ["bsparkle", "http"], caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Grant { via: ["bsparkle", "http", "schedule"], caps: [.Clock] }
-        Grant { via: ["bsparkle", "http", "tls"], caps: [.Fs] }
-        Grant { via: ["bsparkle", "http", "tls.io"], caps: [.Fs, .Net] }
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
     ]
     ffi: .Some { value: Ffi {
         symbols: ["heme_mac_*"]

@@ -647,7 +647,7 @@ priv fn md_line_height(size_pt: f32) -> f32 {
     size_pt * 1.45
 }
 
-/// ui.Font 0.0.25 has no oblique or variation flag. Italic uses the light weight;
+/// ui.Font has no oblique or variation flag. Italic uses the light weight;
 /// bold+italic keeps bold emphasis since losing weight is worse than losing the slant.
 priv fn md_font(size_pt: f32, style: MarkdownStyle, force_bold: bool) -> ui.Font {
     let bold = style.bold || force_bold
