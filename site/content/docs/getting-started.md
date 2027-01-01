@@ -11,7 +11,7 @@ next_title: Shortcuts & Search
 ## Requirements
 
 - **macOS 15+ (Sequoia)** on **Apple Silicon (`arm64`)**
-- Building from source additionally requires **Blood `0.0.25`** (`~/.blood/bin/blood`) and Xcode Command Line Tools
+- Building from source additionally requires **Blood `0.0.30`** (`~/.blood/bin/blood`) and Xcode Command Line Tools
 
 ## Install a Prebuilt Release
 

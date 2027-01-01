@@ -4,7 +4,7 @@
 
 # Heme
 
-A dead-fast, native-feeling macOS application launcher written in [Blood](https://blood-lang.org/) (`0.0.25`) using Blood's GPU-accelerated `pkg/ui` library.
+A dead-fast, native-feeling macOS application launcher written in [Blood](https://blood-lang.org/) (`0.0.30`) using Blood's GPU-accelerated `pkg/ui` library.
 
 - **Liquid Glass / Vibrancy overlay:** Non-activating borderless `FloatingPanel` that appears over any Space (including fullscreen apps) via `NSGlassEffectView` / `NSVisualEffectView`. Shows a compact search bar until you start typing, then expands results smoothly downward.
 - **Sub-millisecond search:** Warm, zero-alloc-per-candidate fuzzy + frecency ranker (`~1 µs` median over 250 apps via `blood bench`) backed by `pkg/fuzzy`.
@@ -29,7 +29,7 @@ An extension is a folder in `~/.config/heme/extensions/` with an `extension.toml
 ## Requirements
 
 - macOS 15+ on Apple Silicon (`arm64`)
-- Blood `0.0.25` (`~/.blood/bin/blood`)
+- Blood `0.0.30` (`~/.blood/bin/blood`)
 - Xcode Command Line Tools
 
 ## Development

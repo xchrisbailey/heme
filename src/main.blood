@@ -970,7 +970,7 @@ priv fn run_launcher() -> u8 needs {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, bsparkle.Live, ui.WindowHost, HemeMacSys, MacPlatformLive, MacCalendar, HostClipboard.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, bsparkle.Live, tls.Unaudited, ui.WindowHost, HemeMacSys, MacPlatformLive, MacCalendar, HostClipboard.Live } {
         let args = std.os.args()
         if extension_host_cli(args.view_of()) is .Some(code) {
             return code
