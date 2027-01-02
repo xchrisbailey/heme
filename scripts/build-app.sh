@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-0.3.9}"
+VERSION="${VERSION:-0.3.10}"
 BUILD_VERSION="${BUILD_VERSION:-$VERSION}"
 BUNDLE_ID="${BUNDLE_ID:-com.xchrisbailey.heme}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
