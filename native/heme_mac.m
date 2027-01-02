@@ -1330,9 +1330,11 @@ static void heme_clip_png_dims(NSData *data, uint32_t *out_w, uint32_t *out_h) {
 
 uint64_t heme_mac_clipboard_capture_image(const uint8_t *name, size_t name_len,
                                           uint8_t *out_buf, size_t out_cap,
-                                          uint32_t *out_w, uint32_t *out_h) {
-    if (out_w) *out_w = 0u;
-    if (out_h) *out_h = 0u;
+                                          uint32_t *out_dims) {
+    if (out_dims) {
+        out_dims[0] = 0u;
+        out_dims[1] = 0u;
+    }
     @autoreleasepool {
         NSPasteboard *pb = heme_clipboard_for_name(name, name_len);
         if (!pb) {
@@ -1389,8 +1391,10 @@ uint64_t heme_mac_clipboard_capture_image(const uint8_t *name, size_t name_len,
             return heme_clip_pack((uint32_t)HEME_CLIP_SKIP_ERROR, 0u);
         }
         memcpy(out_buf, chosen.bytes, chosen.length);
-        if (out_w) *out_w = w;
-        if (out_h) *out_h = h;
+        if (out_dims) {
+            out_dims[0] = w;
+            out_dims[1] = h;
+        }
         return heme_clip_pack((uint32_t)HEME_CLIP_SKIP_NONE, chosen.length);
     }
 }

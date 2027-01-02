@@ -98,7 +98,7 @@ uint64_t heme_mac_clipboard_capture_text(const uint8_t *name, size_t name_len,
                                          uint8_t *out_buf, size_t out_cap);
 uint64_t heme_mac_clipboard_capture_image(const uint8_t *name, size_t name_len,
                                           uint8_t *out_buf, size_t out_cap,
-                                          uint32_t *out_w, uint32_t *out_h);
+                                          uint32_t *out_dims);
 uint64_t heme_mac_clipboard_capture_files(const uint8_t *name, size_t name_len,
                                           uint8_t *out_buf, size_t out_cap);
 int32_t  heme_mac_clipboard_write_text(const uint8_t *name, size_t name_len,
