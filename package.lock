@@ -19,10 +19,10 @@ Lock {
     LockedDep {
       name: "bsparkle"
       url: "https://github.com/xchrisbailey/bsparkle.git"
-      version: "0.1.2"
-      ref: "refs/tags/v0.1.2"
-      commit: "2b2b1f633e58d03262392174426abefb5825b36d"
-      hash: "blake3:137c7ab2b392b4906f32dfc3531072a9f7ffafc251dc3e1ff509d2731608fd35"
+      version: "0.1.3"
+      ref: "refs/tags/v0.1.3"
+      commit: "30473ab21691f3d87fddd58da21787d8a1a5fa72"
+      hash: "blake3:26dbd2ec9dc0383b4daa025db6550a868364328351fa9682f0fddb47a8624ce3"
       deps: ["http", "semver"]
       caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
       allow_ffi: true
