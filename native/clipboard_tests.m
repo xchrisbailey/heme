@@ -104,12 +104,12 @@ static void test_image_round_trip(void) {
 
         uint8_t *buf = (uint8_t *)malloc(20u * 1024u * 1024u);
         CHECK(buf != NULL);
-        uint32_t w = 0, h = 0;
+        uint32_t dims[2] = {0, 0};
         uint64_t ret = heme_mac_clipboard_capture_image((const uint8_t *)n, strlen(n),
                                                         buf, 20u * 1024u * 1024u,
-                                                        &w, &h);
+                                                        dims);
         CHECK(packed_status(ret) == HEME_CLIP_SKIP_NONE);
-        CHECK(w == 2 && h == 1);
+        CHECK(dims[0] == 2 && dims[1] == 1);
         uint64_t len = packed_len(ret);
         CHECK(len > 0 && len <= png.length + 64);
         if (len > 0 && packed_status(ret) == HEME_CLIP_SKIP_NONE) {
